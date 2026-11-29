@@ -10,20 +10,21 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     net::TcpStream,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
-type CachedConfig = OnceLock<Result<Arc<ClientConfig>, String>>;
+const SYSTEM_CONFIG_TTL: Duration = Duration::from_secs(60);
 
-static SYSTEM_CONFIG: CachedConfig = OnceLock::new();
+static SYSTEM_CONFIG: Mutex<Option<(Instant, Arc<ClientConfig>)>> = Mutex::new(None);
 
 /// The certificate authorities that verify servers.
 #[derive(Clone)]
 pub struct Trust {
     authorities: Authorities,
-    config: Option<Arc<CachedConfig>>,
+    config: Option<Arc<Mutex<Option<Arc<ClientConfig>>>>>,
 }
 
 #[derive(Clone)]
@@ -72,10 +73,27 @@ impl Trust {
     }
 
     pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>> {
-        let lock = self.config.as_deref().unwrap_or(&SYSTEM_CONFIG);
-        lock.get_or_init(|| self.build().map_err(|error| format!("{error:#}")))
-            .clone()
-            .map_err(anyhow::Error::msg)
+        if let Some(cache) = &self.config {
+            if let Some(existing) = crate::sync::LockExt::lock_unpoisoned(cache.as_ref()).clone() {
+                return Ok(existing);
+            }
+            let built = self.build()?;
+            let mut slot = crate::sync::LockExt::lock_unpoisoned(cache.as_ref());
+            Ok(slot.get_or_insert(built).clone())
+        } else {
+            {
+                let slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+                if let Some((loaded_at, config)) = slot.as_ref()
+                    && (cfg!(windows) || loaded_at.elapsed() < SYSTEM_CONFIG_TTL)
+                {
+                    return Ok(config.clone());
+                }
+            }
+            let built = self.build()?;
+            let mut slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+            *slot = Some((Instant::now(), built.clone()));
+            Ok(built)
+        }
     }
 
     fn build(&self) -> Result<Arc<ClientConfig>> {

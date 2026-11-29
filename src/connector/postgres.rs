@@ -615,22 +615,29 @@ impl PostgresSession {
                         .await?
                     {
                         if let SimpleQueryMessage::Row(row) = message {
-                            let row_values = [
-                                row.get(0)
-                                    .context("Missing Postgres DateStyle setting")?
-                                    .to_owned(),
-                                row.get(1)
-                                    .context("Missing Postgres IntervalStyle setting")?
-                                    .to_owned(),
-                                row.get(2)
-                                    .context("Missing Postgres TimeZone setting")?
-                                    .to_owned(),
-                            ];
+                            let date_style = row
+                                .try_get(0)
+                                .context("Invalid Postgres DateStyle setting")?
+                                .context("Missing Postgres DateStyle setting")?;
+                            let interval_style = row
+                                .try_get(1)
+                                .context("Invalid Postgres IntervalStyle setting")?
+                                .context("Missing Postgres IntervalStyle setting")?;
+                            let time_zone = row
+                                .try_get(2)
+                                .context("Invalid Postgres TimeZone setting")?
+                                .context("Missing Postgres TimeZone setting")?;
                             anyhow::ensure!(
-                                row_values.iter().all(|value| value.len() <= 64 * 1024),
+                                date_style.len() <= 64 * 1024
+                                    && interval_style.len() <= 64 * 1024
+                                    && time_zone.len() <= 64 * 1024,
                                 "Postgres export settings exceed their metadata limit"
                             );
-                            values = Some(row_values);
+                            values = Some([
+                                date_style.to_owned(),
+                                interval_style.to_owned(),
+                                time_zone.to_owned(),
+                            ]);
                         }
                     }
                     let [date_style, interval_style, time_zone] =

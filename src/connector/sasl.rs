@@ -273,7 +273,7 @@ pub fn negotiate<S: Read + Write>(
 }
 
 fn send_handshake(stream: &mut impl Write, status: u8, payload: &[u8]) -> io::Result<()> {
-    let mut packet = Vec::with_capacity(5 + payload.len());
+    let mut packet = Zeroizing::new(Vec::with_capacity(5 + payload.len()));
     packet.push(status);
     packet.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     packet.extend_from_slice(payload);

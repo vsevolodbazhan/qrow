@@ -13,7 +13,7 @@ use reqwest::{
 };
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -29,7 +29,10 @@ pub(super) struct Control {
     pub timeout: Duration,
     pub threads: Arc<super::segment_threads::Threads>,
     runtime: Arc<OnceLock<Arc<Runtime>>>,
-    client: Arc<OnceLock<Client>>,
+    /// Single-origin pooled client so keep-alive connections are reused across
+    /// segments on the same storage origin without accumulating idle sockets
+    /// across origins against `Transport`'s socket limit.
+    client: Arc<Mutex<Option<(String, Client)>>>,
 }
 impl Control {
     pub fn new(
@@ -50,7 +53,7 @@ impl Control {
             timeout,
             threads,
             runtime: Arc::new(OnceLock::new()),
-            client: Arc::new(OnceLock::new()),
+            client: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -63,13 +66,18 @@ impl Control {
         Ok(self.runtime.get().expect("initialized runtime").clone())
     }
 
-    fn pooled_client(&self) -> Result<Client> {
-        if let Some(client) = self.client.get() {
+    fn pooled_client(&self, url: &url::Url) -> Result<Client> {
+        let origin = url.origin().ascii_serialization();
+        let mut slot = crate::sync::LockExt::lock_unpoisoned(&*self.client);
+        if let Some((cached_origin, client)) = slot.as_ref()
+            && cached_origin == &origin
+        {
             return Ok(client.clone());
         }
+        *slot = None;
         let created = self.client()?;
-        let _ = self.client.set(created);
-        Ok(self.client.get().expect("initialized client").clone())
+        *slot = Some((origin, created.clone()));
+        Ok(created)
     }
     pub fn check(&self) -> Result<()> {
         ensure!(
@@ -107,6 +115,7 @@ impl Control {
                 Ok(Arc::new((lease, allowance.clone())) as Arc<dyn Send + Sync>)
             })
             .http1_max_buf_size(1024 * 1024)
+            .pool_max_idle_per_host(1)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .use_preconfigured_tls((*self.trust.client_config()?).clone())
@@ -175,7 +184,6 @@ impl Control {
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, Failure> {
         let runtime = self.runtime().map_err(Failure::terminal)?;
-        let client = self.pooled_client().map_err(Failure::terminal)?;
         runtime
             .block_on(self.scope.run(async {
                 let result = async {
@@ -186,6 +194,7 @@ impl Control {
                         if remaining.is_zero() {
                             return Err(Failure::retry("Trino segment request timed out"));
                         }
+                        let client = self.pooled_client(&url).map_err(Failure::terminal)?;
                         let mut response = client
                             .get(url.clone())
                             .headers(headers.clone())

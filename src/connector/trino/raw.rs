@@ -122,6 +122,8 @@ pub(super) struct Rows {
     source: RawSource,
     offset: usize,
     validate_end: bool,
+    has_read_row: bool,
+    finished: bool,
 }
 
 impl Rows {
@@ -135,6 +137,8 @@ impl Rows {
             source: RawSource::Raw(raw),
             offset,
             validate_end: false,
+            has_read_row: false,
+            finished: false,
         })
     }
 
@@ -149,21 +153,16 @@ impl Rows {
             source: RawSource::Owned(text),
             offset,
             validate_end: true,
+            has_read_row: false,
+            finished: false,
         })
     }
 
     pub fn next(&mut self, width: usize, direct: bool) -> Result<Option<Row>> {
+        if self.finished {
+            return Ok(None);
+        }
         let source = self.source.as_str();
-        while source
-            .as_bytes()
-            .get(self.offset)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.offset += 1;
-        }
-        if source.as_bytes().get(self.offset) == Some(&b',') {
-            self.offset += 1;
-        }
         while source
             .as_bytes()
             .get(self.offset)
@@ -178,7 +177,26 @@ impl Rows {
                     "Unexpected trailing Trino JSON data"
                 );
             }
+            self.finished = true;
             return Ok(None);
+        }
+        if self.has_read_row {
+            anyhow::ensure!(
+                source.as_bytes().get(self.offset) == Some(&b','),
+                "Expected ',' between Trino JSON rows"
+            );
+            self.offset += 1;
+            while source
+                .as_bytes()
+                .get(self.offset)
+                .is_some_and(u8::is_ascii_whitespace)
+            {
+                self.offset += 1;
+            }
+            anyhow::ensure!(
+                source.as_bytes().get(self.offset) != Some(&b']'),
+                "Unexpected trailing comma in Trino JSON rows"
+            );
         }
         let mut sequence =
             serde_json::Deserializer::from_str(&source[self.offset..]).into_iter::<&RawValue>();
@@ -187,6 +205,7 @@ impl Rows {
         let mut deserializer = serde_json::Deserializer::from_str(raw.get());
         let row = RowSeed { width, direct }.deserialize(&mut deserializer)?;
         deserializer.end()?;
+        self.has_read_row = true;
         Ok(Some(row))
     }
 }
@@ -377,6 +396,33 @@ mod tests {
         let mut rows = Rows::new(serde_json::from_str(&page)?)?;
         assert_eq!(rows.next(1, true)?, Some(vec![None]));
         assert!(rows.next(2, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn from_json_bytes_rejects_malformed_row_separators() -> Result<()> {
+        for bad in ["[[1][2]]", "[[1],]", "[,]", "[[1]], [2]", "[[1]] extra"] {
+            let mut rows = Rows::from_json_bytes(bad.as_bytes().to_vec())?;
+            let mut outcome = Ok(());
+            loop {
+                match rows.next(1, true) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(err) => {
+                        outcome = Err(err);
+                        break;
+                    }
+                }
+            }
+            assert!(outcome.is_err(), "expected error for malformed JSON {bad}");
+        }
+        let mut empty = Rows::from_json_bytes(b" [ ] ".to_vec())?;
+        assert_eq!(empty.next(1, true)?, None);
+        assert_eq!(empty.next(1, true)?, None);
+        let mut valid = Rows::from_json_bytes(b"[[1], [2]]".to_vec())?;
+        assert_eq!(valid.next(1, true)?, Some(vec![Some("1".into())]));
+        assert_eq!(valid.next(1, true)?, Some(vec![Some("2".into())]));
+        assert_eq!(valid.next(1, true)?, None);
         Ok(())
     }
 }

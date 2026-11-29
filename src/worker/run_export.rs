@@ -414,9 +414,11 @@ impl Runner {
                     "Invalid export fetch count"
                 );
                 let mut batch = self.session_mut()?.fetch(requested)?;
-                request
-                    .download
-                    .set_progress_percentage(self.session_ref()?.progress_percentage());
+                let percentage = self.session_ref()?.progress_percentage();
+                request.download.set_progress_percentage(percentage);
+                if percentage != last_percentage {
+                    progress_dirty = true;
+                }
                 export::check_cancelled(request.download.cancelled())?;
                 anyhow::ensure!(
                     batch.rows.len() <= requested,
@@ -424,6 +426,18 @@ impl Runner {
                 );
                 if batch.rows.is_empty() {
                     if self.session_mut()?.commit_export_rows(0)? {
+                        if percentage != last_percentage {
+                            last_progress = Some(Instant::now());
+                            last_percentage = percentage;
+                            progress_dirty = false;
+                            self.emit(Event::DownloadProgress {
+                                execution: request.execution,
+                                rows: count,
+                                bytes: spool.bytes(),
+                                elapsed: started.elapsed(),
+                                percentage,
+                            });
+                        }
                         continue;
                     }
                     break;
@@ -482,7 +496,7 @@ impl Runner {
             self.session_mut()?.close_operation()?;
             Ok(())
         })();
-        if progress_dirty {
+        if progress_dirty || request.download.progress_percentage() != last_percentage {
             self.emit(Event::DownloadProgress {
                 execution: request.execution,
                 rows: count,
