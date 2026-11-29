@@ -139,6 +139,14 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) -> io::Result<(ExecutionId, Arc<crate::worker::Download>)> {
         self.check_export_intent(tab_id, intent)?;
+        // The current profile has the same session as the captured one, and
+        // its newer settings, for example Read-only and the keep-alive query.
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == intent.profile.id)
+            .cloned()
+            .ok_or_else(|| io::Error::other("The export connection was removed."))?;
         let index = self
             .tabs
             .iter()
@@ -169,7 +177,7 @@ impl Qrow {
         }
         let execution = Self::allocate_execution_id(tab);
         let download = tab.worker.as_ref().unwrap().run_and_export(
-            intent.profile.clone(),
+            profile.clone(),
             intent.sql.clone(),
             execution,
             intent.expected,
@@ -179,7 +187,7 @@ impl Qrow {
         Self::start_result(
             tab,
             intent.sql.clone(),
-            Some(&intent.profile),
+            Some(&profile),
             Some("Waiting for query results…"),
             cx,
         );
@@ -199,7 +207,7 @@ impl Qrow {
             LogKind::Submitted,
             format!("Submitted query:\n{}", intent.sql),
         )
-        .with_connection(intent.profile.name.clone())
+        .with_connection(profile.name.clone())
         .with_sql(intent.sql.clone());
         let entry = crate::activity::from_tab(&submission, tab.saved.id, &tab.saved.title);
         Self::record_log(tab, submission);
@@ -210,7 +218,7 @@ impl Qrow {
         Ok((execution, download))
     }
 
-    fn check_export_intent(&self, tab_id: Uuid, intent: &Intent) -> io::Result<()> {
+    pub(super) fn check_export_intent(&self, tab_id: Uuid, intent: &Intent) -> io::Result<()> {
         let tab = self
             .tabs
             .iter()
@@ -226,6 +234,11 @@ impl Qrow {
                 "The connection changed. Close this form and review the export again.",
             ));
         }
+        // The current profile: Read-only can change after the export starts,
+        // without a change of the session of Kyuubi or Trino.
+        profile
+            .check_read_only(&intent.sql)
+            .map_err(io::Error::other)?;
         let generation = tab
             .worker
             .as_ref()

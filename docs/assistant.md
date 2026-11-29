@@ -374,7 +374,9 @@ an assistant query starts. The request shows in the pane of its conversation.
 Select **Run** or **Cancel**. An SQL edit does not
 need approval. In **Run automatically**, assistant queries start without this
 card. SQL can change or delete data and schema. Qrow cannot prove that SQL is
-read-only. Select **Run automatically** only if you accept this risk. After the
+read-only. Select **Run automatically** only if you accept this risk. To block
+SQL that can change data, make the connection
+[read-only](connections.md#make-a-connection-read-only). After the
 assistant searches the web in a turn, the queries of that turn always wait for
 your approval.
 

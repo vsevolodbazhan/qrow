@@ -48,6 +48,9 @@ pub struct ConnectionContext {
     pub name: String,
     pub connector: &'static str,
     pub initial_database: String,
+    /// Qrow blocks SQL that can change data on this connection.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     pub state: ConnectionState,
 }
 

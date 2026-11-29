@@ -1,0 +1,501 @@
+//! The statement check of read-only connections.
+//!
+//! The check reads tokens, not a parse tree, so it allows only statements
+//! whose first keyword is on a short list of reading statements. It then
+//! rejects the keywords that let such a statement change data, for example a
+//! `DELETE` in a common table expression. A statement that the check cannot
+//! confirm is blocked. Functions with side effects stay outside the check;
+//! the Postgres session setting of the connection covers most of them.
+use super::{Kind, tokens_for};
+use crate::model::DatabaseType;
+
+/// Statements that only read data, or that change only session state.
+const ALLOWED_FIRST: &[&str] = &[
+    "SELECT",
+    "WITH",
+    "VALUES",
+    "TABLE",
+    "FROM",
+    "SHOW",
+    "DESCRIBE",
+    "DESC",
+    "EXPLAIN",
+    "USE",
+    "SET",
+    "RESET",
+    "BEGIN",
+    "START",
+    "COMMIT",
+    "ROLLBACK",
+    "END",
+    "ABORT",
+    "SAVEPOINT",
+    "RELEASE",
+];
+
+/// Statements that show metadata. Their names can contain other keywords,
+/// for example `SHOW CREATE TABLE`.
+const METADATA_FIRST: &[&str] = &["SHOW", "DESCRIBE", "DESC", "USE"];
+
+/// Keywords that let an allowed statement change data, schema, or settings.
+const WRITE_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "UPSERT",
+    "INTO",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "TRUNCATE",
+    "RENAME",
+    "GRANT",
+    "REVOKE",
+    "COPY",
+    "CALL",
+    "EXECUTE",
+    "SET_CONFIG",
+];
+
+/// Words between `EXPLAIN` and the statement that it explains.
+const EXPLAIN_OPTIONS: &[&str] = &[
+    "ANALYZE",
+    "ANALYSE",
+    "VERBOSE",
+    "EXTENDED",
+    "CODEGEN",
+    "COST",
+    "FORMATTED",
+    "LOGICAL",
+];
+
+/// Postgres settings that keep the session read-only, or that keep the
+/// strings of the server the same as the strings that this check reads.
+pub(crate) const PROTECTED_SETTINGS: &[&str] =
+    &["transaction_read_only", "standard_conforming_strings"];
+
+/// Functions that change settings. A quoted name also calls them.
+const WRITE_FUNCTIONS: &[&str] = &["set_config"];
+
+const TURN_OFF: &str = "Turn off Read-only in Connection Settings to run it.";
+
+/// Returns an error when a statement of `sql` can change data on a
+/// read-only connection.
+pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
+    // Spark replaces `${name}` before it reads the SQL, also in strings
+    // and comments, so the text that this check reads is not the SQL that
+    // runs.
+    anyhow::ensure!(
+        database_type != DatabaseType::Kyuubi || !sql.contains("${"),
+        "The connection is read-only. Qrow cannot check SQL with ${{...}} substitution. {TURN_OFF}"
+    );
+    let mut statement: Vec<(&str, Kind)> = vec![];
+    let mut previous: Option<(std::ops::Range<usize>, Kind)> = None;
+    for (range, kind) in tokens_for(sql, database_type) {
+        let text = &sql[range.clone()];
+        anyhow::ensure!(
+            !ambiguous(sql, previous.as_ref(), (&range, kind), database_type),
+            "The connection is read-only. Qrow cannot confirm where a string or comment of this statement ends. {TURN_OFF}"
+        );
+        previous = Some((range, kind));
+        match kind {
+            Kind::Separator => {
+                check_statement(&statement, database_type)?;
+                statement.clear();
+            }
+            Kind::Comment => {}
+            Kind::Plain if text.trim().is_empty() => {}
+            _ => statement.push((text, kind)),
+        }
+    }
+    check_statement(&statement, database_type)
+}
+
+/// Returns whether the server can split a token at another place than the
+/// lexer of Qrow. A prefix can change the escape rules of a string, for
+/// example Spark `r'\'` and `X'..'`, and a name can contain `$` in Postgres,
+/// so a string right after a name is ambiguous. Postgres `E'..'` is the one
+/// prefix that the lexer knows. Trino does not nest comments.
+fn ambiguous(
+    sql: &str,
+    previous: Option<&(std::ops::Range<usize>, Kind)>,
+    (range, kind): (&std::ops::Range<usize>, Kind),
+    database_type: DatabaseType,
+) -> bool {
+    let text = &sql[range.clone()];
+    if kind == Kind::Comment {
+        // The servers also end a line comment at a carriage return. A
+        // comment before CR LF ends with the CR, which hides nothing.
+        return text.starts_with("--") && text.trim_end_matches('\r').contains('\r')
+            || database_type == DatabaseType::Trino
+                && text.starts_with("/*")
+                && text[2..].contains("/*");
+    }
+    let Some((previous_range, previous_kind)) = previous else {
+        return false;
+    };
+    let prefix = &sql[previous_range.clone()];
+    kind == Kind::String
+        && previous_range.end == range.start
+        && matches!(previous_kind, Kind::Plain | Kind::Number)
+        && prefix
+            .chars()
+            .last()
+            // Postgres names can contain any character that is not ASCII,
+            // for example U+0301.
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || !c.is_ascii())
+        && !(database_type == DatabaseType::Postgres
+            && prefix.eq_ignore_ascii_case("e")
+            && text.starts_with('\''))
+}
+
+fn is_word(text: &str, kind: Kind) -> bool {
+    kind == Kind::Plain
+        && text
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+}
+
+/// The text of a quoted name without its quotes, or `None` when the name
+/// has no closing quote.
+fn quoted_name(text: &str) -> Option<&str> {
+    let quote = text.chars().next()?;
+    text.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+/// The statement after `EXPLAIN` and its options, for example
+/// `(ANALYZE, FORMAT JSON)` or `ANALYZE VERBOSE`.
+fn explained<'a, 'b>(mut tokens: &'b [(&'a str, Kind)]) -> &'b [(&'a str, Kind)] {
+    loop {
+        match tokens.first() {
+            Some(&("(", _)) => {
+                let mut depth = 0usize;
+                let end = tokens
+                    .iter()
+                    .position(|&(text, _)| {
+                        match text {
+                            "(" => depth += 1,
+                            ")" => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map_or(tokens.len(), |end| end + 1);
+                tokens = &tokens[end..];
+            }
+            Some(&(text, kind))
+                if is_word(text, kind)
+                    && EXPLAIN_OPTIONS.contains(&text.to_ascii_uppercase().as_str()) =>
+            {
+                tokens = &tokens[1..];
+            }
+            _ => return tokens,
+        }
+    }
+}
+
+fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyhow::Result<()> {
+    let Some(first) = tokens.iter().position(|&(text, _)| text != "(") else {
+        return Ok(());
+    };
+    let words: Vec<String> = tokens
+        .iter()
+        .filter(|&&(text, kind)| is_word(text, kind))
+        .map(|(text, _)| text.to_ascii_uppercase())
+        .collect();
+    let (text, kind) = tokens[first];
+    if !is_word(text, kind) {
+        anyhow::bail!(
+            "The connection is read-only. Qrow cannot confirm that this statement only reads data. {TURN_OFF}"
+        );
+    }
+    let keyword = text.to_ascii_uppercase();
+    let starts_transaction =
+        keyword != "START" || words.get(1).is_some_and(|word| word == "TRANSACTION");
+    if !ALLOWED_FIRST.contains(&keyword.as_str()) || !starts_transaction {
+        anyhow::bail!(
+            "The connection is read-only. Qrow cannot confirm that {keyword} only reads data. {TURN_OFF}"
+        );
+    }
+    if METADATA_FIRST.contains(&keyword.as_str()) {
+        return Ok(());
+    }
+    // `EXPLAIN ANALYZE` runs the statement that it explains.
+    if keyword == "EXPLAIN" {
+        check_statement(explained(&tokens[first + 1..]), database_type)?;
+    }
+    // Escapes can spell any name, for example `U&"set\005fconfig"`.
+    anyhow::ensure!(
+        !tokens.iter().any(|&(text, kind)| {
+            kind == Kind::Identifier && text.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("u&"))
+        }),
+        "The connection is read-only. Qrow cannot confirm what a name with Unicode escapes means. {TURN_OFF}"
+    );
+    // A quoted name calls the same function, for example
+    // `pg_catalog."set_config"(…)`. Quoted keywords are only names.
+    if tokens.iter().any(|&(text, kind)| {
+        kind == Kind::Identifier
+            && quoted_name(text).is_some_and(|name| {
+                WRITE_FUNCTIONS
+                    .iter()
+                    .any(|function| name.eq_ignore_ascii_case(function))
+            })
+    }) {
+        anyhow::bail!(
+            "The connection is read-only, and SET_CONFIG can change data or settings. {TURN_OFF}"
+        );
+    }
+    // A string cannot name a setting: `set_config` is a write keyword.
+    let changes_setting = tokens.iter().any(|&(text, kind)| {
+        matches!(kind, Kind::Plain | Kind::Identifier) && {
+            let text = text.to_ascii_lowercase();
+            PROTECTED_SETTINGS
+                .iter()
+                .any(|setting| text.contains(setting))
+        }
+    }) || words
+        .windows(2)
+        .any(|pair| pair[0] == "READ" && pair[1] == "WRITE")
+        || (database_type == DatabaseType::Postgres
+            && keyword == "RESET"
+            && words.get(1).is_some_and(|word| word == "ALL"));
+    anyhow::ensure!(
+        !changes_setting,
+        "The connection is read-only. SQL cannot turn off its read-only setting."
+    );
+    if let Some(word) = words
+        .iter()
+        .find(|word| WRITE_KEYWORDS.contains(&word.as_str()))
+    {
+        anyhow::bail!(
+            "The connection is read-only, and {word} can change data or settings. {TURN_OFF}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(sql: &str, database_type: DatabaseType) -> bool {
+        check(sql, database_type).is_ok()
+    }
+
+    #[test]
+    fn reading_statements_are_allowed_in_each_dialect() {
+        for database_type in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            for sql in [
+                "SELECT 1",
+                "  -- note\n select * from t where a = 'delete'",
+                "(SELECT 1) UNION (SELECT 2)",
+                "WITH x AS (SELECT 1) SELECT * FROM x",
+                "VALUES (1), (2)",
+                "SHOW TABLES",
+                "SHOW CREATE TABLE t",
+                "DESCRIBE t",
+                "desc t",
+                "EXPLAIN SELECT * FROM t",
+                "EXPLAIN ANALYZE VERBOSE SELECT 1",
+                "EXPLAIN (ANALYZE, FORMAT JSON) WITH x AS (SELECT 1) SELECT * FROM x",
+                "EXPLAIN EXTENDED SELECT 1",
+                "EXPLAIN (SELECT 1)",
+                "USE analytics",
+                "SET search_path = public",
+                "RESET search_path",
+                "SELECT 1; SELECT 2;",
+                "",
+                "-- only a comment",
+                "SELECT created, updated_at FROM t",
+                "SELECT \"update\", \"Delete\" FROM t",
+            ] {
+                assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_control_is_allowed_without_read_write() {
+        let postgres = DatabaseType::Postgres;
+        for sql in [
+            "BEGIN",
+            "START TRANSACTION",
+            "START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "COMMIT",
+            "ROLLBACK",
+            "END",
+            "SAVEPOINT a",
+            "RELEASE a",
+        ] {
+            assert!(allowed(sql, postgres), "{sql}");
+        }
+        for sql in [
+            "BEGIN READ WRITE",
+            "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ /* x */ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "START something",
+        ] {
+            assert!(!allowed(sql, postgres), "{sql}");
+        }
+    }
+
+    #[test]
+    fn statements_that_write_are_blocked() {
+        for database_type in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            for sql in [
+                "INSERT INTO t VALUES (1)",
+                "update t set a = 1",
+                "DELETE FROM t",
+                "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE",
+                "CREATE TABLE t (a int)",
+                "DROP TABLE t",
+                "ALTER TABLE t ADD COLUMN b int",
+                "TRUNCATE t",
+                "GRANT SELECT ON t TO r",
+                "VACUUM t",
+                "ANALYZE t",
+                "CALL p()",
+                "COPY t FROM '/tmp/x'",
+                "REFRESH MATERIALIZED VIEW v",
+                "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+                "SELECT * INTO new_table FROM t",
+                "SELECT * FROM t FOR UPDATE",
+                "EXPLAIN ANALYZE DELETE FROM t",
+                "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
+                "EXPLAIN ANALYZE REFRESH MATERIALIZED VIEW c.s.mv",
+                "EXPLAIN (TYPE IO) VACUUM t",
+                "EXPLAIN ANALYZE VERBOSE OPTIMIZE t",
+                "FROM s INSERT OVERWRITE TABLE t SELECT *",
+                "SELECT 1; DELETE FROM t",
+                "\"quoted\" stuff",
+                "(DELETE FROM t)",
+            ] {
+                assert!(!allowed(sql, database_type), "{database_type:?}: {sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn sql_cannot_turn_off_the_postgres_setting() {
+        let postgres = DatabaseType::Postgres;
+        for sql in [
+            "SET default_transaction_read_only = off",
+            "SET LOCAL transaction_read_only TO off",
+            "RESET default_transaction_read_only",
+            "RESET ALL",
+            "SELECT set_config('search_path', 'x', false)",
+            "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)",
+            "SET \"default_transaction_read_only\" = off",
+            "SELECT pg_catalog.\"set_config\"('default_transaction_read_only', 'off', false)",
+            "SELECT \"SET_CONFIG\"('x', 'y', false)",
+            "SELECT U&\"set\\005fconfig\"('default_transaction_read_only', 'off', false)",
+            "SET U&\"default\\005ftransaction_read_only\" = off",
+        ] {
+            assert!(!allowed(sql, postgres), "{sql}");
+        }
+        assert!(allowed("RESET ALL", DatabaseType::Kyuubi));
+        assert!(allowed("SHOW default_transaction_read_only", postgres));
+        assert!(allowed(
+            "SELECT current_setting('default_transaction_read_only')",
+            postgres
+        ));
+    }
+
+    #[test]
+    fn sql_that_the_server_can_split_differently_is_blocked() {
+        let postgres = DatabaseType::Postgres;
+        for (sql, database_type) in [
+            ("SELECT * FROM t WHERE a = '${x}'", DatabaseType::Kyuubi),
+            ("WITH x AS (SELECT 1) ${command}", DatabaseType::Kyuubi),
+            (
+                "SELECT name'\\', set_config($$default_transaction_read_only$$, $$off$$, false), name'x'",
+                postgres,
+            ),
+            (
+                "SELECT 1 AS a$x$, set_config($q$x$q$, $q$y$q$, false) AS b$x$",
+                postgres,
+            ),
+            ("SELECT r'\\', 1 FROM t --'", DatabaseType::Kyuubi),
+            ("SELECT X'0f'", DatabaseType::Trino),
+            (
+                "EXPLAIN ANALYZE /* /* */ INSERT INTO t VALUES (1) /* */",
+                DatabaseType::Trino,
+            ),
+            ("SET standard_conforming_strings = off", postgres),
+            (
+                "EXPLAIN ANALYZE -- note\rINSERT INTO t VALUES (1)",
+                DatabaseType::Trino,
+            ),
+            ("SELECT 1 -- x\r, set_config('a', 'b', false)", postgres),
+            (
+                "SELECT 1 AS a\u{301}$q$, set_config('x', 'y', false) AS b\u{301}$q$",
+                postgres,
+            ),
+            ("SELECT 1 AS \u{301}'x'", postgres),
+        ] {
+            assert!(!allowed(sql, database_type), "{database_type:?}: {sql}");
+        }
+        for (sql, database_type) in [
+            ("SELECT E'it\\'s', 'a''b'", postgres),
+            ("SELECT * FROM t WHERE a = 'b' AND c = $1", postgres),
+            ("SELECT $$x$$, $tag$y$tag$", postgres),
+            ("SELECT 1 /* outer /* inner */ still */", postgres),
+            ("SELECT 1 /* a */ /* b */", DatabaseType::Trino),
+            ("SELECT 'x' || 'y', 1", DatabaseType::Kyuubi),
+            ("SELECT '$5'", DatabaseType::Kyuubi),
+            ("SHOW standard_conforming_strings", postgres),
+            ("SELECT 1 -- note\r\nFROM t", postgres),
+        ] {
+            assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn unfinished_sql_does_not_panic() {
+        for database_type in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            for sql in [
+                "SELECT \"é",
+                "SELECT `é",
+                "SELECT 'é",
+                "SELECT U&\"é",
+                "EXPLAIN (",
+                "(",
+            ] {
+                let _ = check(sql, database_type);
+            }
+        }
+        assert!(allowed("SELECT \"é", DatabaseType::Postgres));
+    }
+
+    #[test]
+    fn the_message_names_the_keyword() {
+        let error = check("drop table t", DatabaseType::Trino).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The connection is read-only. Qrow cannot confirm that DROP only reads data. \
+             Turn off Read-only in Connection Settings to run it."
+        );
+        let error =
+            check("WITH d AS (delete from t) SELECT 1", DatabaseType::Postgres).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The connection is read-only, and DELETE can change data or settings. \
+             Turn off Read-only in Connection Settings to run it."
+        );
+    }
+}
