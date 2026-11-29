@@ -1483,3 +1483,65 @@ fn context_keywords_cast_types_and_dialect_functions_follow_keyword_case() {
     let empty_where = suggest(Some(&catalog), "SELECT * FROM avia.bookings WHERE |");
     assert_eq!(names(&empty_where), ["booking_id", "status", "amount"]);
 }
+
+#[test]
+fn deep_branching_cte_chain_resolves_in_linear_time() {
+    let catalog = catalog(NOW - 60);
+    // Each CTE selects two columns from its predecessor; without memoization
+    // resolving 30 layers would blow up exponentially (~2^30 calls).
+    let mut sql =
+        String::from("WITH c0 AS (SELECT booking_id AS a, amount AS b FROM avia.bookings)");
+    for i in 1..30 {
+        sql.push_str(&format!(", c{i} AS (SELECT a, b FROM c{})", i - 1));
+    }
+    sql.push_str(" SELECT c29.| FROM c29");
+    let completion = suggest(Some(&catalog), &sql);
+    assert_eq!(names(&completion), ["a", "b"]);
+    assert_eq!(completion.items[0].detail, "bigint");
+    assert_eq!(completion.items[1].detail, "decimal(12,2)");
+}
+
+#[test]
+fn correlated_outer_cte_keeps_its_defining_scope_when_shadowed() {
+    let sql = "WITH c AS (SELECT 1 AS outer_col) \
+               SELECT * FROM c x \
+               WHERE EXISTS (WITH c AS (SELECT 2 AS inner_col) SELECT x.|)";
+    let completion = suggest(None, sql);
+    assert_eq!(names(&completion), ["outer_col"]);
+
+    // Unqualified completion inside the inner query keeps both inner `y`
+    // (bound to inner `c`) and outer `x` (bound to outer `c`).
+    let unqualified = "WITH c AS (SELECT 1 AS outer_col) \
+                       SELECT * FROM c x \
+                       WHERE EXISTS (WITH c AS (SELECT 2 AS inner_col) SELECT | FROM c y)";
+    let completion = suggest(None, unqualified);
+    assert_eq!(names(&completion), ["inner_col", "outer_col"]);
+    assert_eq!(completion.items[0].source.as_deref(), Some("y"));
+    assert_eq!(completion.items[1].source.as_deref(), Some("x"));
+}
+
+#[test]
+fn parenthesized_joins_expose_all_joined_sources() {
+    let catalog = catalog(NOW - 60);
+    let sql = "SELECT b.| FROM (avia.bookings a JOIN avia.flight_events b ON a.booking_id = b.booking_id)";
+    let completion = suggest(Some(&catalog), sql);
+    assert_eq!(
+        names(&completion),
+        ["booking_id", "status", "station_code", "scheduled_at"]
+    );
+
+    let nested = "SELECT | FROM ((avia.bookings a JOIN avia.flight_events b ON a.booking_id = b.booking_id))";
+    let completion = suggest(Some(&catalog), nested);
+    assert_eq!(
+        names(&completion),
+        [
+            "a.booking_id",
+            "b.booking_id",
+            "a.status",
+            "b.status",
+            "amount",
+            "station_code",
+            "scheduled_at"
+        ]
+    );
+}

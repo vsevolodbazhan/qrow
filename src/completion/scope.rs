@@ -123,6 +123,14 @@ pub enum ClauseContext {
     },
 }
 
+/// An outer named source visible to a correlated subquery, paired with the
+/// CTEs that were visible where the source was declared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OuterSource {
+    pub source: Source,
+    pub visible_ctes: Vec<usize>,
+}
+
 /// Full scope analysis of one SQL statement at a cursor offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeAnalysis {
@@ -133,7 +141,7 @@ pub struct ScopeAnalysis {
     /// Order of `sources` and `subqueries` in the active query block.
     pub scope_order: Vec<ScopeSource>,
     /// Outer named sources visible to a correlated subquery at the cursor.
-    pub outer_sources: Vec<Source>,
+    pub outer_sources: Vec<OuterSource>,
     /// Outer derived subqueries visible to a correlated subquery at the cursor.
     pub outer_subqueries: Vec<VirtualRelation>,
     /// All CTE definitions parsed in the statement.
@@ -503,7 +511,7 @@ struct ActiveScope {
     sources: Vec<Source>,
     subqueries: Vec<VirtualRelation>,
     scope_order: Vec<ScopeSource>,
-    outer_sources: Vec<Source>,
+    outer_sources: Vec<OuterSource>,
     outer_subqueries: Vec<VirtualRelation>,
     visible_ctes: Vec<usize>,
 }
@@ -567,7 +575,7 @@ impl<'a> Analyzer<'a> {
         start: usize,
         end: usize,
         visible: &mut Vec<usize>,
-        outer_sources: &[Source],
+        outer_sources: &[OuterSource],
         outer_subqueries: &[VirtualRelation],
         track_cursor: bool,
     ) -> usize {
@@ -759,7 +767,7 @@ impl<'a> Analyzer<'a> {
         start: usize,
         end: usize,
         visible: &mut Vec<usize>,
-        outer_sources: &[Source],
+        outer_sources: &[OuterSource],
         outer_subqueries: &[VirtualRelation],
     ) {
         if start >= end {
@@ -863,7 +871,7 @@ impl<'a> Analyzer<'a> {
         start: usize,
         end: usize,
         visible: &[usize],
-        outer_sources: &[Source],
+        outer_sources: &[OuterSource],
         outer_subqueries: &[VirtualRelation],
     ) {
         // Unwrap parenthesized branch `(SELECT ...)`.
@@ -903,6 +911,7 @@ impl<'a> Analyzer<'a> {
             &mut scope_order,
             true,
             &mut nested_cursor_parens,
+            false,
         );
         if self.active.is_some() {
             return;
@@ -913,7 +922,14 @@ impl<'a> Analyzer<'a> {
         // `COALESCE((SELECT | FROM ...), 0)`), descend with this branch's
         // sources added to `outer_sources` for correlated references.
         if !nested_cursor_parens.is_empty() {
-            let mut next_outer_sources = sources.clone();
+            let mut next_outer_sources: Vec<OuterSource> = sources
+                .iter()
+                .cloned()
+                .map(|source| OuterSource {
+                    source,
+                    visible_ctes: visible.to_vec(),
+                })
+                .collect();
             next_outer_sources.extend(outer_sources.iter().cloned());
             let mut next_outer_subqueries = subqueries.clone();
             next_outer_subqueries.extend(outer_subqueries.iter().cloned());
@@ -950,7 +966,7 @@ impl<'a> Analyzer<'a> {
         open: usize,
         close: usize,
         visible: &[usize],
-        outer_sources: &[Source],
+        outer_sources: &[OuterSource],
         outer_subqueries: &[VirtualRelation],
     ) -> bool {
         if self.is_query_paren(open, close + usize::from(close < self.significant.len())) {
@@ -992,7 +1008,9 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Collects all `FROM`/`JOIN` (and `UPDATE`) sources and derived subqueries
-    /// at depth 0 of `start..end`.
+    /// at depth 0 of `start..end`. When `expect_leading_source` is `true`, the
+    /// first token at `start` begins a source directly (for parenthesized join
+    /// expressions like `FROM (a JOIN b ON ...)`).
     #[allow(clippy::too_many_arguments)]
     fn collect_branch_sources(
         &mut self,
@@ -1004,33 +1022,41 @@ impl<'a> Analyzer<'a> {
         scope_order: &mut Vec<ScopeSource>,
         track_cursor: bool,
         nested_cursor_parens: &mut Vec<(usize, Option<usize>)>,
+        expect_leading_source: bool,
     ) {
-        let mut in_from = false;
+        let mut in_from = expect_leading_source;
+        let mut leading = expect_leading_source;
         let mut index = start;
         while index < end {
-            let token = self.significant[index];
+            if leading {
+                leading = false;
+            } else {
+                let token = self.significant[index];
 
-            // Non-FROM parenthesized expressions: skip in O(1), recording if
-            // the cursor is inside so correlated subqueries can be visited.
-            if token.kind == Kind::Plain && token.text == "(" {
-                let close_opt = self.match_end[index].filter(|&c| c < end);
-                if track_cursor && self.paren_contains_cursor(index, close_opt) {
-                    nested_cursor_parens.push((index, close_opt));
+                // Non-FROM parenthesized expressions: skip in O(1), recording if
+                // the cursor is inside so correlated subqueries can be visited.
+                if token.kind == Kind::Plain && token.text == "(" {
+                    let close_opt = self.match_end[index].filter(|&c| c < end);
+                    if track_cursor && self.paren_contains_cursor(index, close_opt) {
+                        nested_cursor_parens.push((index, close_opt));
+                    }
+                    index = close_opt.map_or(end, |c| c + 1);
+                    continue;
                 }
-                index = close_opt.map_or(end, |c| c + 1);
-                continue;
-            }
 
-            let starts = token.is(&["FROM", "JOIN", "UPDATE"])
-                || (in_from && token.kind == Kind::Plain && token.text == ",");
-            if token.is(&["FROM", "JOIN"]) {
-                in_from = true;
-            } else if token.is(&CLAUSE_WORDS) || (token.kind == Kind::Plain && token.text == ")") {
-                in_from = false;
-            }
-            index += 1;
-            if !starts {
-                continue;
+                let starts = token.is(&["FROM", "JOIN", "UPDATE"])
+                    || (in_from && token.kind == Kind::Plain && token.text == ",");
+                if token.is(&["FROM", "JOIN"]) {
+                    in_from = true;
+                } else if token.is(&CLAUSE_WORDS)
+                    || (token.kind == Kind::Plain && token.text == ")")
+                {
+                    in_from = false;
+                }
+                index += 1;
+                if !starts {
+                    continue;
+                }
             }
 
             // Skip optional `LATERAL` before a derived subquery.
@@ -1050,16 +1076,28 @@ impl<'a> Analyzer<'a> {
                 if self.is_query_paren(open, end) {
                     if track_cursor && self.paren_contains_cursor(open, close_opt) {
                         let mut inner_visible = visible.to_vec();
-                        let (outer_s, outer_q) = if lateral {
-                            (sources.as_slice(), subqueries.as_slice())
+                        let outer_s: Vec<OuterSource> = if lateral {
+                            sources
+                                .iter()
+                                .cloned()
+                                .map(|source| OuterSource {
+                                    source,
+                                    visible_ctes: visible.to_vec(),
+                                })
+                                .collect()
                         } else {
-                            (&[][..], &[][..])
+                            Vec::new()
+                        };
+                        let outer_q = if lateral {
+                            subqueries.as_slice()
+                        } else {
+                            &[][..]
                         };
                         self.analyze_cursor_block(
                             open + 1,
                             close,
                             &mut inner_visible,
-                            outer_s,
+                            &outer_s,
                             outer_q,
                         );
                         return;
@@ -1082,7 +1120,21 @@ impl<'a> Analyzer<'a> {
                     continue;
                 }
                 // Parenthesized join expression like `FROM (a JOIN b ON ...)`:
-                // recurse into it if it has inner `JOIN`s, otherwise skip.
+                // collect its inner join sources into the same scope.
+                self.collect_branch_sources(
+                    open + 1,
+                    close,
+                    visible,
+                    sources,
+                    subqueries,
+                    scope_order,
+                    track_cursor,
+                    nested_cursor_parens,
+                    true,
+                );
+                if self.active.is_some() {
+                    return;
+                }
                 index = close_opt.map_or(end, |c| c + 1);
                 continue;
             }
@@ -1178,6 +1230,7 @@ impl<'a> Analyzer<'a> {
             &mut scope_order,
             false,
             &mut unused_parens,
+            false,
         );
         let sources: Vec<SourceRef> = scope_order
             .into_iter()

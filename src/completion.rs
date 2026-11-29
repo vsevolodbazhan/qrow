@@ -17,8 +17,8 @@ mod dialect;
 mod scope;
 mod statements;
 pub use scope::{
-    Clause, ClauseContext, ColumnOrigin, Projection, ScopeSource, SourceRef, VirtualKind,
-    VirtualRelation,
+    Clause, ClauseContext, ColumnOrigin, OuterSource, Projection, ScopeSource, SourceRef,
+    VirtualKind, VirtualRelation,
 };
 pub use statements::Statements;
 
@@ -77,8 +77,9 @@ pub struct Request {
     pub subqueries: Vec<VirtualRelation>,
     /// Order of `sources` and `subqueries` in the active query block.
     pub scope_order: Vec<ScopeSource>,
-    /// Named relations from enclosing query blocks (for correlated subqueries).
-    pub outer_sources: Vec<Source>,
+    /// Named relations from enclosing query blocks (for correlated subqueries),
+    /// with the CTEs visible where each relation was declared.
+    pub outer_sources: Vec<OuterSource>,
     /// Derived subqueries from enclosing query blocks (for correlated
     /// subqueries).
     pub outer_subqueries: Vec<VirtualRelation>,
@@ -615,6 +616,7 @@ pub fn complete(
         bound: None,
         found: 0,
         completion: Completion::default(),
+        cte_cache: HashMap::new(),
     };
     match &request.place {
         Place::Relation => {
@@ -936,6 +938,9 @@ struct Builder<'a> {
     /// The names that the builder looked at.
     found: usize,
     completion: Completion,
+    /// Memoized resolved columns per `(cte_id, record_needs)` so chained CTEs
+    /// resolve in linear time rather than re-expanding predecessors per column.
+    cte_cache: HashMap<(usize, bool), Vec<ResolvedColumn>>,
 }
 
 impl<'a> Builder<'a> {
@@ -1125,20 +1130,57 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Resolves a CTE by index with per-request memoization and cycle protection.
+    /// Returns `(columns, hit_cycle)`.
+    fn resolve_cte(
+        &mut self,
+        cte_id: usize,
+        default_schema: &str,
+        visiting_ctes: &mut Vec<usize>,
+        record_needs: bool,
+    ) -> (Vec<ResolvedColumn>, bool) {
+        if visiting_ctes.contains(&cte_id) {
+            return (Vec::new(), true);
+        }
+        if let Some(cached) = self.cte_cache.get(&(cte_id, record_needs)).or_else(|| {
+            (!record_needs)
+                .then(|| self.cte_cache.get(&(cte_id, true)))
+                .flatten()
+        }) {
+            return (cached.clone(), false);
+        }
+        let Some(cte) = self.request.ctes.get(cte_id) else {
+            return (Vec::new(), false);
+        };
+        visiting_ctes.push(cte_id);
+        let (cols, hit_cycle) =
+            self.resolve_virtual(cte, default_schema, visiting_ctes, record_needs);
+        visiting_ctes.pop();
+        if !hit_cycle {
+            self.cte_cache.insert((cte_id, record_needs), cols.clone());
+        }
+        (cols, hit_cycle)
+    }
+
     /// Resolves the projected columns of a CTE or derived subquery.
+    /// Returns `(columns, hit_cycle)`.
     fn resolve_virtual(
         &mut self,
         vrel: &VirtualRelation,
         default_schema: &str,
         visiting_ctes: &mut Vec<usize>,
         record_needs: bool,
-    ) -> Vec<ResolvedColumn> {
+    ) -> (Vec<ResolvedColumn>, bool) {
         let mut raw: Vec<ResolvedColumn> = Vec::new();
+        let mut hit_cycle = false;
+        // Cache each source's columns once for `origin` lookups across all
+        // projected columns of this virtual relation.
+        let mut origin_cache: Vec<Option<Vec<ResolvedColumn>>> = vec![None; vrel.sources.len()];
         for projection in &vrel.projections {
             match projection {
                 Projection::All => {
                     for source in &vrel.sources {
-                        let cols = self.resolve_source_ref(
+                        let (cols, cycle) = self.resolve_source_ref(
                             source,
                             &vrel.subqueries,
                             &vrel.visible_ctes,
@@ -1146,6 +1188,7 @@ impl<'a> Builder<'a> {
                             visiting_ctes,
                             record_needs,
                         );
+                        hit_cycle |= cycle;
                         raw.extend(cols);
                     }
                 }
@@ -1154,7 +1197,7 @@ impl<'a> Builder<'a> {
                         if !self.source_ref_matches(source, schema.as_deref(), qualifier) {
                             continue;
                         }
-                        let cols = self.resolve_source_ref(
+                        let (cols, cycle) = self.resolve_source_ref(
                             source,
                             &vrel.subqueries,
                             &vrel.visible_ctes,
@@ -1162,20 +1205,24 @@ impl<'a> Builder<'a> {
                             visiting_ctes,
                             record_needs,
                         );
+                        hit_cycle |= cycle;
                         raw.extend(cols);
                         break;
                     }
                 }
                 Projection::Column { name, origin } => {
                     let meta = origin.as_ref().and_then(|origin| {
-                        self.lookup_origin_column(
+                        let (found, cycle) = self.lookup_origin_column(
                             origin,
                             &vrel.sources,
                             &vrel.subqueries,
                             &vrel.visible_ctes,
                             default_schema,
                             visiting_ctes,
-                        )
+                            &mut origin_cache,
+                        );
+                        hit_cycle |= cycle;
+                        found
                     });
                     let (data_type, relation, comment) = match meta {
                         Some(found) => (found.data_type, found.relation, found.comment),
@@ -1221,7 +1268,7 @@ impl<'a> Builder<'a> {
                 deduped.push(col);
             }
         }
-        deduped
+        (deduped, hit_cycle)
     }
 
     fn source_ref_matches(
@@ -1255,11 +1302,11 @@ impl<'a> Builder<'a> {
         default_schema: &str,
         visiting_ctes: &mut Vec<usize>,
         record_needs: bool,
-    ) -> Vec<ResolvedColumn> {
+    ) -> (Vec<ResolvedColumn>, bool) {
         match source {
             SourceRef::Subquery { subquery, .. } => {
                 let Some(sub) = subqueries.get(*subquery) else {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 };
                 self.resolve_virtual(sub, default_schema, visiting_ctes, record_needs)
             }
@@ -1267,21 +1314,13 @@ impl<'a> Builder<'a> {
                 if src.schema.is_none()
                     && let Some(cte_id) = self.find_cte(visible_ctes, &src.name)
                 {
-                    if visiting_ctes.contains(&cte_id) {
-                        return Vec::new();
-                    }
-                    visiting_ctes.push(cte_id);
-                    let cte = &self.request.ctes[cte_id];
-                    let cols =
-                        self.resolve_virtual(cte, default_schema, visiting_ctes, record_needs);
-                    visiting_ctes.pop();
-                    return cols;
+                    return self.resolve_cte(cte_id, default_schema, visiting_ctes, record_needs);
                 }
                 let schema = src.schema.as_deref().unwrap_or(default_schema);
                 let Some((schema_name, schema_node, name, relation)) =
                     self.relation(schema, &src.name, record_needs)
                 else {
-                    return Vec::new();
+                    return (Vec::new(), false);
                 };
                 let Some(columns) = &relation.columns else {
                     if record_needs {
@@ -1290,24 +1329,28 @@ impl<'a> Builder<'a> {
                             relation.error.clone(),
                         );
                     }
-                    return Vec::new();
+                    return (Vec::new(), false);
                 };
                 self.mark_stale(schema_name, schema_node.fetched_at.min(relation.fetched_at));
-                columns
-                    .iter()
-                    .map(|col| ResolvedColumn {
-                        name: col.name.clone(),
-                        data_type: col.data_type.clone(),
-                        relation: Some((schema_name.clone(), name.clone())),
-                        comment: col.comment.clone(),
-                    })
-                    .collect()
+                (
+                    columns
+                        .iter()
+                        .map(|col| ResolvedColumn {
+                            name: col.name.clone(),
+                            data_type: col.data_type.clone(),
+                            relation: Some((schema_name.clone(), name.clone())),
+                            comment: col.comment.clone(),
+                        })
+                        .collect(),
+                    false,
+                )
             }
         }
     }
 
     /// Best-effort lookup of a projected column's origin type/comment/relation
     /// from its `FROM`/`JOIN` sources without triggering catalog fetches.
+    #[allow(clippy::too_many_arguments)]
     fn lookup_origin_column(
         &mut self,
         origin: &ColumnOrigin,
@@ -1316,29 +1359,36 @@ impl<'a> Builder<'a> {
         visible_ctes: &[usize],
         default_schema: &str,
         visiting_ctes: &mut Vec<usize>,
-    ) -> Option<ResolvedColumn> {
-        for source in sources {
+        origin_cache: &mut [Option<Vec<ResolvedColumn>>],
+    ) -> (Option<ResolvedColumn>, bool) {
+        let mut hit_cycle = false;
+        for (idx, source) in sources.iter().enumerate() {
             if let Some(qualifier) = origin.qualifier.as_deref()
                 && !self.source_ref_matches(source, None, qualifier)
             {
                 continue;
             }
-            let cols = self.resolve_source_ref(
-                source,
-                subqueries,
-                visible_ctes,
-                default_schema,
-                visiting_ctes,
-                false,
-            );
-            if let Some(found) = cols
-                .into_iter()
-                .find(|col| same_ident(&col.name, &origin.column, self.database_type))
+            if origin_cache[idx].is_none() {
+                let (cols, cycle) = self.resolve_source_ref(
+                    source,
+                    subqueries,
+                    visible_ctes,
+                    default_schema,
+                    visiting_ctes,
+                    false,
+                );
+                hit_cycle |= cycle;
+                origin_cache[idx] = Some(cols);
+            }
+            if let Some(cols) = origin_cache[idx].as_ref()
+                && let Some(found) = cols
+                    .iter()
+                    .find(|col| same_ident(&col.name, &origin.column, self.database_type))
             {
-                return Some(found);
+                return (Some(found.clone()), hit_cycle);
             }
         }
-        None
+        (None, hit_cycle)
     }
 
     fn push_virtual_columns(
@@ -1407,59 +1457,94 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Resolves a qualified single-part alias/source in `sources` + `subqueries`.
-    /// Returns `true` if a matching source was found (and handled).
-    fn qualified_from_scope(
+    /// Resolves a qualified single-part alias/source in active `sources` +
+    /// `subqueries`. Returns `true` if a matching source was found (and handled).
+    fn qualified_from_active(
         &mut self,
         last: &str,
         sources: &'a [Source],
         subqueries: &'a [VirtualRelation],
+        visible_ctes: &[usize],
         default_schema: &str,
     ) -> bool {
-        // Derived subquery matching `last`.
         if let Some(sub) = subqueries
             .iter()
             .find(|sub| sub.name.eq_ignore_ascii_case(last))
         {
             let mut visiting = Vec::new();
-            let cols = self.resolve_virtual(sub, default_schema, &mut visiting, true);
+            let (cols, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
             self.push_virtual_columns(cols, |_| None);
             return true;
         }
-        // Named source (CTE or catalog relation) matching `last`.
         if let Some(source) = sources
             .iter()
             .find(|source| source.qualifier().eq_ignore_ascii_case(last))
         {
-            if source.schema.is_none()
-                && let Some(cte_id) = self.find_cte(&self.request.visible_ctes, &source.name)
-            {
-                let mut visiting = vec![cte_id];
-                let cte = &self.request.ctes[cte_id];
-                let cols = self.resolve_virtual(cte, default_schema, &mut visiting, true);
-                self.push_virtual_columns(cols, |_| None);
-                return true;
-            }
-            let schema = source.schema.as_deref().unwrap_or(default_schema);
-            self.columns(schema, &source.name, None);
-            return true;
+            return self.emit_qualified_named(source, visible_ctes, default_schema);
         }
         false
+    }
+
+    /// Resolves a qualified single-part alias/source in correlated outer
+    /// scopes, preserving each outer source's defining `visible_ctes`.
+    fn qualified_from_outer(
+        &mut self,
+        last: &str,
+        outer_sources: &'a [OuterSource],
+        outer_subqueries: &'a [VirtualRelation],
+        default_schema: &str,
+    ) -> bool {
+        if let Some(sub) = outer_subqueries
+            .iter()
+            .find(|sub| sub.name.eq_ignore_ascii_case(last))
+        {
+            let mut visiting = Vec::new();
+            let (cols, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
+            self.push_virtual_columns(cols, |_| None);
+            return true;
+        }
+        if let Some(outer) = outer_sources
+            .iter()
+            .find(|outer| outer.source.qualifier().eq_ignore_ascii_case(last))
+        {
+            return self.emit_qualified_named(&outer.source, &outer.visible_ctes, default_schema);
+        }
+        false
+    }
+
+    fn emit_qualified_named(
+        &mut self,
+        source: &Source,
+        visible_ctes: &[usize],
+        default_schema: &str,
+    ) -> bool {
+        if source.schema.is_none()
+            && let Some(cte_id) = self.find_cte(visible_ctes, &source.name)
+        {
+            let mut visiting = Vec::new();
+            let (cols, _) = self.resolve_cte(cte_id, default_schema, &mut visiting, true);
+            self.push_virtual_columns(cols, |_| None);
+            return true;
+        }
+        let schema = source.schema.as_deref().unwrap_or(default_schema);
+        self.columns(schema, &source.name, None);
+        true
     }
 
     fn qualified(&mut self, parts: &[String], relation_place: bool, default_schema: &str) {
         let request = self.request;
         let last = parts.last().map(String::as_str).unwrap_or_default();
         if !relation_place && parts.len() == 1 {
-            if self.qualified_from_scope(
+            if self.qualified_from_active(
                 last,
                 &request.sources,
                 &request.subqueries,
+                &request.visible_ctes,
                 default_schema,
             ) {
                 return;
             }
-            if self.qualified_from_scope(
+            if self.qualified_from_outer(
                 last,
                 &request.outer_sources,
                 &request.outer_subqueries,
@@ -1468,9 +1553,8 @@ impl<'a> Builder<'a> {
                 return;
             }
             if let Some(cte_id) = self.find_cte(&request.visible_ctes, last) {
-                let mut visiting = vec![cte_id];
-                let cte = &request.ctes[cte_id];
-                let cols = self.resolve_virtual(cte, default_schema, &mut visiting, true);
+                let mut visiting = Vec::new();
+                let (cols, _) = self.resolve_cte(cte_id, default_schema, &mut visiting, true);
                 self.push_virtual_columns(cols, |_| None);
                 return;
             }
@@ -1517,14 +1601,14 @@ impl<'a> Builder<'a> {
     fn resolve_statement_named(
         &mut self,
         source: &'a Source,
+        visible_ctes: &[usize],
         default_schema: &str,
         resolved: &mut Vec<ResolvedSource<'a>>,
         seen_catalog: &mut Vec<(&'a String, &'a String, &'a str)>,
         seen_virtual: &mut Vec<&'a str>,
     ) {
-        let request = self.request;
         if source.schema.is_none()
-            && let Some(cte_id) = self.find_cte(&request.visible_ctes, &source.name)
+            && let Some(cte_id) = self.find_cte(visible_ctes, &source.name)
         {
             let qualifier = source.qualifier();
             if seen_virtual
@@ -1534,9 +1618,8 @@ impl<'a> Builder<'a> {
                 return;
             }
             seen_virtual.push(qualifier);
-            let mut visiting = vec![cte_id];
-            let cte = &request.ctes[cte_id];
-            let columns = self.resolve_virtual(cte, default_schema, &mut visiting, true);
+            let mut visiting = Vec::new();
+            let (columns, _) = self.resolve_cte(cte_id, default_schema, &mut visiting, true);
             resolved.push(ResolvedSource::Virtual { qualifier, columns });
             return;
         }
@@ -1588,7 +1671,7 @@ impl<'a> Builder<'a> {
         }
         seen_virtual.push(qualifier);
         let mut visiting = Vec::new();
-        let columns = self.resolve_virtual(sub, default_schema, &mut visiting, true);
+        let (columns, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
         resolved.push(ResolvedSource::Virtual { qualifier, columns });
     }
 
@@ -1604,6 +1687,7 @@ impl<'a> Builder<'a> {
             for source in &request.sources {
                 self.resolve_statement_named(
                     source,
+                    &request.visible_ctes,
                     default_schema,
                     &mut resolved,
                     &mut seen_catalog,
@@ -1625,6 +1709,7 @@ impl<'a> Builder<'a> {
                         if let Some(source) = request.sources.get(i) {
                             self.resolve_statement_named(
                                 source,
+                                &request.visible_ctes,
                                 default_schema,
                                 &mut resolved,
                                 &mut seen_catalog,
@@ -1645,10 +1730,12 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        // Include outer sources from correlated enclosing queries.
-        for source in &request.outer_sources {
+        // Include outer sources from correlated enclosing queries, each using
+        // its own defining CTE scope.
+        for outer in &request.outer_sources {
             self.resolve_statement_named(
-                source,
+                &outer.source,
+                &outer.visible_ctes,
                 default_schema,
                 &mut resolved,
                 &mut seen_catalog,
