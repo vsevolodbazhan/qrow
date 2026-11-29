@@ -1136,6 +1136,8 @@ impl Runner {
             }
             let transfer_started = Instant::now();
             let initial_bytes = download.spool().unwrap().bytes();
+            let mut last_progress: Option<Instant> = None;
+            let mut progress_dirty = false;
             loop {
                 crate::export::check_cancelled(download.cancelled())?;
                 let _fetch_memory = producer.reserve_fetch()?;
@@ -1156,6 +1158,35 @@ impl Runner {
                 producer.append(&batch.rows, download.cancelled())?;
                 count += batch.rows.len();
                 preview.append(self, execution, &mut batch.rows, &context)?;
+                let bytes = download
+                    .spool()
+                    .expect("A cursor drain has a spool")
+                    .bytes();
+                let now = Instant::now();
+                if last_progress
+                    .is_none_or(|prev| now.duration_since(prev) >= run_export::PROGRESS_INTERVAL)
+                {
+                    last_progress = Some(now);
+                    progress_dirty = false;
+                    self.emit(Event::DownloadProgress {
+                        execution,
+                        rows: count,
+                        bytes,
+                        elapsed: started.elapsed(),
+                        percentage: None,
+                    });
+                } else {
+                    progress_dirty = true;
+                }
+                drop(batch);
+                run_export::pace(
+                    &profile,
+                    bytes.saturating_sub(initial_bytes),
+                    transfer_started,
+                    download.cancelled(),
+                )?;
+            }
+            if progress_dirty {
                 self.emit(Event::DownloadProgress {
                     execution,
                     rows: count,
@@ -1166,17 +1197,6 @@ impl Runner {
                     elapsed: started.elapsed(),
                     percentage: None,
                 });
-                drop(batch);
-                run_export::pace(
-                    &profile,
-                    download
-                        .spool()
-                        .unwrap()
-                        .bytes()
-                        .saturating_sub(initial_bytes),
-                    transfer_started,
-                    download.cancelled(),
-                )?;
             }
             self.session_mut()?.close_operation()?;
             download.complete(producer)?;

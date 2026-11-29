@@ -1,5 +1,5 @@
 //! Exact ISO dates and timestamps. Wall-clock values do not use a time zone.
-use chrono::{FixedOffset, NaiveDate, NaiveDateTime, TimeZone as _};
+use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _};
 use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,9 +65,11 @@ impl Timestamp {
                 "Timestamp would lose precision. Choose Text column types.",
             ));
         }
-        let local =
-            NaiveDateTime::parse_from_str(&format!("{day} {clock}"), "%Y-%m-%d %H:%M:%S%.f")
-                .map_err(|_| invalid("Invalid ISO timestamp. Choose Text column types."))?;
+        let date = NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .map_err(|_| invalid("Invalid ISO timestamp. Choose Text column types."))?;
+        let time = NaiveTime::parse_from_str(clock, "%H:%M:%S%.f")
+            .map_err(|_| invalid("Invalid ISO timestamp. Choose Text column types."))?;
+        let local = NaiveDateTime::new(date, time);
         // Chrono can represent leap seconds, while Parquet stores elapsed time.
         if local.and_utc().timestamp_subsec_nanos() >= 1_000_000_000 {
             return Err(invalid("Leap-second timestamps need Text column types."));
@@ -124,24 +126,23 @@ pub fn date(text: &str) -> io::Result<i32> {
 fn offset(text: &str) -> io::Result<FixedOffset> {
     let invalid_offset = || invalid("Invalid timestamp offset");
     let sign = if text.starts_with('-') { -1 } else { 1 };
-    let parts: Vec<_> = text[1..].split(':').collect();
-    if parts.len() > 3
-        || !parts
-            .iter()
-            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        return Err(invalid_offset());
-    }
-    let hour: i32 = parts[0].parse().map_err(|_| invalid_offset())?;
-    let minute: i32 = parts
-        .get(1)
-        .map_or(Ok(0), |part| part.parse())
-        .map_err(|_| invalid_offset())?;
-    let second: i32 = parts
-        .get(2)
-        .map_or(Ok(0), |part| part.parse())
-        .map_err(|_| invalid_offset())?;
-    if hour > 23 || minute > 59 || second > 59 {
+    let mut parts = text[1..].split(':');
+    let parse_two = |part: &str| -> io::Result<i32> {
+        if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid_offset());
+        }
+        part.parse().map_err(|_| invalid_offset())
+    };
+    let hour = parse_two(parts.next().ok_or_else(invalid_offset)?)?;
+    let minute = match parts.next() {
+        Some(part) => parse_two(part)?,
+        None => 0,
+    };
+    let second = match parts.next() {
+        Some(part) => parse_two(part)?,
+        None => 0,
+    };
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
         return Err(invalid_offset());
     }
     FixedOffset::east_opt(sign * (hour * 3600 + minute * 60 + second)).ok_or_else(invalid_offset)

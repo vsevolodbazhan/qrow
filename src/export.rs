@@ -526,8 +526,9 @@ pub fn save<T>(
         .suffix(".tmp")
         .tempfile_in(directory)?;
     let (file, temporary_path) = temporary.into_parts();
-    let _buffer = budget::GLOBAL.acquire(8192)?;
-    let mut out = BufWriter::new(DiskWriter::new(file, directory)?);
+    let _buffer = budget::GLOBAL.acquire(disk::IO_BUFFER_BYTES)?;
+    let mut out =
+        BufWriter::with_capacity(disk::IO_BUFFER_BYTES, DiskWriter::new(file, directory)?);
     let result = write(&mut out)?;
     let file = out.into_inner().map_err(|error| error.into_error())?;
     file.sync_all()?;

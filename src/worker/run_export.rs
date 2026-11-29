@@ -8,6 +8,8 @@ use crate::{
 use std::io;
 use uuid::Uuid;
 
+pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Retain export rows for the result grid within the normal preview limits.
 pub(super) struct ExportPreview {
     pub rows: usize,
@@ -56,7 +58,11 @@ impl ExportPreview {
                 return Ok(());
             }
         };
-        let kept = rows.drain(..keep).collect();
+        let kept = if keep == rows.len() {
+            std::mem::take(rows)
+        } else {
+            rows.drain(..keep).collect()
+        };
         self.rows += keep;
         self.bytes += bytes;
         runner.emit(Event::PreviewRows {
@@ -388,6 +394,8 @@ impl Runner {
         }
         self.set_cursor(Cursor::Draining);
         let mut count = 0usize;
+        let mut last_progress: Option<Instant> = None;
+        let mut progress_dirty = false;
         let mut preview = ExportPreview::new(0, 0);
         let transfer_started = Instant::now();
         let initial_bytes = spool.bytes();
@@ -422,6 +430,30 @@ impl Runner {
                     .commit_export_rows(batch.rows.len())?;
                 count += batch.rows.len();
                 preview.append(self, request.execution, &mut batch.rows, &context)?;
+                let now = Instant::now();
+                let bytes = spool.bytes();
+                if last_progress.is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL) {
+                    last_progress = Some(now);
+                    progress_dirty = false;
+                    self.emit(Event::DownloadProgress {
+                        execution: request.execution,
+                        rows: count,
+                        bytes,
+                        elapsed: started.elapsed(),
+                        percentage: request.download.progress_percentage(),
+                    });
+                } else {
+                    progress_dirty = true;
+                }
+                drop(batch);
+                pace(
+                    &request.profile,
+                    bytes.saturating_sub(initial_bytes),
+                    transfer_started,
+                    request.download.cancelled(),
+                )?;
+            }
+            if progress_dirty {
                 self.emit(Event::DownloadProgress {
                     execution: request.execution,
                     rows: count,
@@ -429,13 +461,6 @@ impl Runner {
                     elapsed: started.elapsed(),
                     percentage: request.download.progress_percentage(),
                 });
-                drop(batch);
-                pace(
-                    &request.profile,
-                    spool.bytes().saturating_sub(initial_bytes),
-                    transfer_started,
-                    request.download.cancelled(),
-                )?;
             }
             if !finished && self.session_mut()?.finish_execution()? == Completion::Cancelled {
                 return Err(export::Cancelled.into());

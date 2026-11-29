@@ -3,7 +3,10 @@ use crate::sync::LockExt as _;
 use std::{
     collections::BTreeMap,
     io,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 pub(crate) const MIB: usize = 1024 * 1024;
@@ -27,7 +30,7 @@ struct State {
 pub(crate) struct Allowance {
     global: Arc<Budget>,
     limit: usize,
-    used: Mutex<usize>,
+    used: AtomicUsize,
 }
 
 pub(crate) struct Allocation {
@@ -61,7 +64,7 @@ impl Budget {
         Ok(Arc::new(Allowance {
             global: self.clone(),
             limit,
-            used: Mutex::new(0),
+            used: AtomicUsize::new(0),
         }))
     }
 
@@ -132,13 +135,23 @@ impl Allowance {
         self.limit
     }
     pub(crate) fn acquire(self: &Arc<Self>, bytes: usize) -> io::Result<Allocation> {
-        let mut used = self.used.lock_unpoisoned();
-        if bytes > self.limit.saturating_sub(*used) {
-            return Err(io::Error::other(
-                "This export exceeds its working memory limit.",
-            ));
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            if bytes > self.limit.saturating_sub(used) {
+                return Err(io::Error::other(
+                    "This export exceeds its working memory limit.",
+                ));
+            }
+            match self.used.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
         }
-        *used += bytes;
         Ok(Allocation {
             global: self.global.clone(),
             allowance: Some(self.clone()),
@@ -150,7 +163,7 @@ impl Allowance {
 impl Drop for Allocation {
     fn drop(&mut self) {
         if let Some(allowance) = &self.allowance {
-            *allowance.used.lock_unpoisoned() -= self.bytes;
+            allowance.used.fetch_sub(self.bytes, Ordering::Release);
         } else {
             self.global.state.lock_unpoisoned().used -= self.bytes;
         }

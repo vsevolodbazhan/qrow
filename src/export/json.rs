@@ -79,7 +79,8 @@ pub(crate) struct Stream<'a, W> {
 }
 
 struct CachedKeys {
-    prefixes: Vec<Vec<u8>>,
+    data: Vec<u8>,
+    ranges: Vec<std::ops::Range<usize>>,
     _allocation: super::budget::Allocation,
 }
 
@@ -142,7 +143,7 @@ impl<'a, W: Write> Stream<'a, W> {
             out.write_all(b"{")?;
             for (column, text) in table.values(row).enumerate() {
                 if let Some(keys) = &self.cached_keys {
-                    out.write_all(&keys.prefixes[column])?;
+                    out.write_all(&keys.data[keys.ranges[column].clone()])?;
                 } else {
                     if column > 0 {
                         out.write_all(b",")?;
@@ -211,39 +212,50 @@ fn build_key_prefixes(
     pretty: bool,
     memory: &std::sync::Arc<super::budget::Allowance>,
 ) -> io::Result<Option<CachedKeys>> {
-    let mut prefixes = Vec::with_capacity(names.len());
-    let mut total_bytes = names.len().saturating_mul(std::mem::size_of::<Vec<u8>>());
-    if total_bytes > MAX_CACHED_KEYS_BYTES {
+    let ranges_bytes = names
+        .len()
+        .checked_mul(std::mem::size_of::<std::ops::Range<usize>>());
+    let Some(ranges_bytes) = ranges_bytes else {
         return Ok(None);
-    }
-    for (column, name) in names.iter().enumerate() {
-        // Worst-case JSON string escape is 6x (control characters -> \uXXXX).
-        let worst_case = name.len().saturating_mul(6).saturating_add(16);
-        if total_bytes.saturating_add(worst_case) > MAX_CACHED_KEYS_BYTES {
+    };
+    let mut worst_data = 0usize;
+    for name in names {
+        // Worst-case JSON string escape is 6x (control characters -> \uXXXX),
+        // plus comma, indentation, quotes, and colon.
+        let Some(entry) = name.len().checked_mul(6).and_then(|n| n.checked_add(16)) else {
+            return Ok(None);
+        };
+        let Some(next) = worst_data.checked_add(entry) else {
+            return Ok(None);
+        };
+        worst_data = next;
+        if ranges_bytes.saturating_add(worst_data) > MAX_CACHED_KEYS_BYTES {
             return Ok(None);
         }
-        let mut prefix = Vec::with_capacity(name.len() + 10);
+    }
+    let reserved = ranges_bytes.saturating_add(worst_data);
+    let Ok(allocation) = memory.acquire(reserved) else {
+        return Ok(None);
+    };
+    let mut data = Vec::with_capacity(worst_data);
+    let mut ranges = Vec::with_capacity(names.len());
+    for (column, name) in names.iter().enumerate() {
+        let start = data.len();
         if column > 0 {
-            prefix.push(b',');
+            data.push(b',');
         }
         if pretty {
-            prefix.extend_from_slice(b"\n    ");
+            data.extend_from_slice(b"\n    ");
         }
-        serde_json::to_writer(&mut prefix, name)?;
-        prefix.extend_from_slice(if pretty { b": " } else { b":" });
-        total_bytes = total_bytes.saturating_add(prefix.capacity());
-        if total_bytes > MAX_CACHED_KEYS_BYTES {
-            return Ok(None);
-        }
-        prefixes.push(prefix);
+        serde_json::to_writer(&mut data, name)?;
+        data.extend_from_slice(if pretty { b": " } else { b":" });
+        ranges.push(start..data.len());
     }
-    match memory.acquire(total_bytes) {
-        Ok(allocation) => Ok(Some(CachedKeys {
-            prefixes,
-            _allocation: allocation,
-        })),
-        Err(_) => Ok(None),
-    }
+    Ok(Some(CachedKeys {
+        data,
+        ranges,
+        _allocation: allocation,
+    }))
 }
 
 fn write_value(
@@ -628,12 +640,12 @@ mod tests {
         // Cancelling mid-cell during Base64 streaming must preserve Cancelled.
         struct CancelAfterFirstChunk<'a> {
             cancel: &'a AtomicBool,
-            writes: usize,
+            chunks: usize,
         }
         impl Write for CancelAfterFirstChunk<'_> {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.writes += 1;
-                if self.writes >= 2 {
+                if buf.len() == 4 * 1024 {
+                    self.chunks += 1;
                     self.cancel
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -651,7 +663,7 @@ mod tests {
         let rows: Rows = vec![vec![Some(STANDARD.encode(&payload))]].into();
         let mut sink = CancelAfterFirstChunk {
             cancel: &cancel,
-            writes: 0,
+            chunks: 0,
         };
         let error = write(
             &mut sink,
@@ -661,6 +673,7 @@ mod tests {
             &cancel,
         )
         .unwrap_err();
+        assert_eq!(sink.chunks, 1);
         assert!(
             error
                 .get_ref()
