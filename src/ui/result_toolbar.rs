@@ -167,11 +167,13 @@ impl ResultSummary {
 
 impl Qrow {
     pub(super) fn result_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = &self.tabs[self.active];
+        let summary = ResultSummary::new(tab, cx);
         ResultToolbar {
             frame: div().w_full().h_10().flex_shrink_0().into_any_element(),
-            full: self.result_toolbar_row(false, true, cx),
-            compact: self.result_toolbar_row(true, true, cx),
-            minimal: self.result_toolbar_row(true, false, cx),
+            full: self.result_toolbar_row(false, true, &summary, cx),
+            compact: self.result_toolbar_row(true, true, &summary, cx),
+            minimal: self.result_toolbar_row(true, false, &summary, cx),
         }
     }
 
@@ -179,6 +181,7 @@ impl Qrow {
         &self,
         compact: bool,
         show_range: bool,
+        summary: &ResultSummary,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab = &self.tabs[self.active];
@@ -194,7 +197,6 @@ impl Qrow {
         // A cursor drain reads only the live result.
         let draining = tab.live == Some(result_id)
             && (tab.download.is_some() || tab.cursor == crate::worker::Cursor::Draining);
-        let summary = ResultSummary::new(tab, cx);
         let page_label = format!("Page {}", page + 1);
         h_flex()
             .id("query-footer")

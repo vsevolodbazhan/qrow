@@ -317,7 +317,7 @@ impl Qrow {
             return;
         }
         self.assistant_state.maximized = maximized;
-        self.assistant_state.resizing = None;
+        self.finish_assistant_resize(cx);
         if !maximized && !self.settings.results_minimized && !self.activity.read(cx).is_open() {
             self.tabs[self.active].panel.content_visible();
         }

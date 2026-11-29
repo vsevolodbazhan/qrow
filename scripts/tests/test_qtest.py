@@ -76,8 +76,8 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(clippy.steps, (catalog.CLIPPY_CORE,))
         self.assertEqual(app.steps, (catalog.CLIPPY_APP,))
         self.assertEqual(app.platforms, ("macos", "linux"))
-        # Without ui-test, the UI test targets do not build on Linux.
-        self.assertEqual("ui-test" in catalog.CLIPPY_APP.command, catalog.LINUX_HOST)
+        # GPUI test support lives behind ui-test on every platform.
+        self.assertIn("ui-test", catalog.CLIPPY_APP.command)
         self.assertIn("--no-default-features", catalog.CLIPPY_CORE.command)
         self.assertNotIn("--no-default-features", catalog.CLIPPY_APP.command)
         for name in ("default", "all"):
@@ -87,9 +87,11 @@ class CatalogTests(unittest.TestCase):
         # unit tests the application too, so Linux runs its unit tests and doctests.
         unit = catalog.SUITES["unit"]
         self.assertEqual(unit.steps[0].nextest_filter, "not binary(ui)")
+        self.assertIn("--lib", unit.steps[0].command)
+        self.assertIn("--test", unit.steps[0].command)
         for step in unit.steps:
             self.assertNotIn("--no-default-features", step.command)
-            self.assertEqual("ui-test" in step.command, catalog.LINUX_HOST)
+            self.assertIn("ui-test", step.command)
         for name in ("clippy-app", "unit", "ui", "e2e"):
             with self.subTest(suite=name):
                 self.assertIn("linux-app-libs", catalog.SUITES[name].requires)
@@ -107,7 +109,7 @@ class CatalogTests(unittest.TestCase):
         coverage = catalog.SUITES["coverage"]
         self.assertEqual(coverage.steps[1].command, (
             "cargo", "llvm-cov", "--locked", "--no-default-features", "--lib", "--tests",
-            "--ignore-filename-regex", "src/connector/t_c_l_i_service.rs|tests/|src/bin/",
+            "--ignore-filename-regex", "crates/qrow-thrift/src/t_c_l_i_service.rs|tests/|src/bin/",
             "--fail-under-lines", "80", "--lcov", "--output-path", "{target}/coverage/core.lcov",
         ))
         self.assertEqual(coverage.steps[1].env, (("RUST_TEST_THREADS", "1"),))
@@ -165,6 +167,8 @@ class ChangeRuleTests(unittest.TestCase):
         rust = ["fmt", "clippy", "clippy-app", "rustdoc", "unit", "ui"]
         cases = {
             "src/ui.rs": rust,
+            "crates/qrow-build-info/src/lib.rs": rust,
+            "crates/qrow-thrift/Cargo.toml": [*rust, "policy", "deps"],
             "tests/ui/support.rs": rust,
             "tests/fixture/server/Blocking.java": [],
             "vendor/gpui-base/src/lib.rs": rust,
@@ -490,9 +494,10 @@ class FixtureSessionTests(RunTests):
                          [("first", "failed"), ("second", "failed")])
         self.assertIn("Preparation failed", summary["suites"][1]["reason"])
 
-    def test_e2e_and_perf_e2e_share_the_build_of_the_test_binary(self):
+    def test_e2e_and_perf_e2e_prepare_only_the_e2e_test_binary(self):
         self.assertEqual(catalog.SUITES["e2e"].prepare, (catalog.E2E_BUILD,))
-        self.assertEqual(catalog.SUITES["perf-e2e"].prepare, (catalog.E2E_BUILD,))
+        self.assertEqual(catalog.SUITES["perf-e2e"].prepare, (catalog.E2E_PERF_BUILD,))
+        self.assertIn("perf", catalog.SUITES["perf-e2e"].steps[0].command)
         # Without `--test e2e`, nextest builds every test binary again after the servers start.
         for name in ("e2e", "perf-e2e"):
             step = catalog.SUITES[name].steps[0]
@@ -553,6 +558,15 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(calls, ["base", "head", "head", "base", "base", "head"])
         self.assertEqual(code, runner.EXIT_PASSED)
         self.assertEqual(report["probes"][0]["base"], 1.0)
+
+    def test_the_summary_is_read_after_tool_output(self):
+        summary = {"exit_code": 0, "suites": [{"name": "perf", "metrics": []}]}
+        text = json.dumps(summary, indent=2)
+        self.assertEqual(compare.summary_in(text + "\n"), summary)
+        self.assertEqual(compare.summary_in(" Container a Started\n{not json\n" + text + "\n"), summary)
+        self.assertIsNone(compare.summary_in(""))
+        self.assertIsNone(compare.summary_in(text + "\ntrailing noise\n"))
+        self.assertIsNone(compare.summary_in('{"other": 1}\n'))
 
     def test_a_revision_without_qtest_cannot_be_compared(self):
         with tempfile.TemporaryDirectory() as directory, \

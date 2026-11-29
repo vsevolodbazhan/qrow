@@ -30,6 +30,8 @@ the [end-to-end tests](testing.md#run-the-servers) belongs to the server fixture
 | [TLS](../src/tls.rs) | Verify servers against the system trust store, with the Windows certificate verifier on Windows, or a synthetic authority in tests. |
 | [Sign-ins](../src/oidc/) | Run the OpenID Connect browser sign-in, validate ID tokens, and give access tokens to connections. |
 | [Response protocol](../src/connector/protocol.rs) | Bound response bytes and allocation before Thrift decoding. |
+| [Build identity](../crates/qrow-build-info/) | Record the Git commit, release version, and update channel in a leaf crate, separate from the generated Thrift crate and the Windows resource script. |
+| [Thrift bindings](../crates/qrow-thrift/) | Hold the generated HiveServer2 Thrift types in a separate crate so edits to Qrow do not recompile them. |
 | [Storage](../src/storage.rs) | Manage `settings.json`, `workspaces.json`, per-workspace locks and background savers, machine-local `window.json`, sequential [schema migrations](../src/storage/migrations.rs), and password and token stores. |
 | [Workspace export](../src/model/workspace_export.rs) | Export and import portable `.qrow-workspace.json` bundles with an explicit field whitelist and fresh identifiers. |
 | [Updates](../src/update.rs) | Find a newer release of the build channel, verify its signed checksums and package, and install the Linux archive or the macOS DMG, or run the Windows installer. Detect installations that a package manager owns. |
@@ -61,7 +63,9 @@ flowchart LR
     Catalog[Catalog worker] -->|Refresh events| Activity
 ```
 
-The UI reads the selection and validates statement boundaries. The workspace
+The UI reads the selection and validates statement boundaries. On a
+[read-only connection](connections.md#make-a-connection-read-only), the worker
+checks the SQL before it opens a session. The workspace
 groups tabs by their owning connection while the worker keeps one session per
 tab. The worker opens a session when needed, runs the SQL, and fetches a bounded
 preview. Worker events wake the UI to update status and results. Selecting a

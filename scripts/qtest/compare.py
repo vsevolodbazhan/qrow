@@ -32,9 +32,8 @@ def run_once(tree, suites, target, output):
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     output(f"{tree}: {' '.join(suites)}")
     result = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True)
-    try:
-        summary = json.loads(result.stdout)
-    except json.JSONDecodeError:
+    summary = summary_in(result.stdout)
+    if summary is None:
         raise RuntimeError(f"{tree} did not print a qtest summary: {result.stderr[-2000:]}")
     if summary["exit_code"] not in (EXIT_PASSED, EXIT_FAILED):
         raise RuntimeError(f"{tree} could not run {suites}: {summary}")
@@ -44,6 +43,28 @@ def run_once(tree, suites, target, output):
             unit, values = measured.setdefault(metric["probe"], (metric["unit"], []))
             values.append(metric["value"])
     return measured
+
+
+def summary_in(stdout):
+    """The JSON summary at the end of `stdout`.
+
+    Older revisions let tool output, such as Docker Compose, reach stdout before the summary.
+    """
+    decoder = json.JSONDecoder()
+    lines = stdout.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    for index in reversed(range(len(lines))):
+        if not lines[index].startswith("{"):
+            continue
+        try:
+            summary, end = decoder.raw_decode(stdout, offsets[index])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(summary, dict) and "exit_code" in summary and not stdout[end:].strip():
+            return summary
+    return None
 
 
 def merge(total, measured):

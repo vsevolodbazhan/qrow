@@ -27,6 +27,8 @@ fn volume_id(directory: &Path) -> io::Result<u64> {
 
 const FLOOR: u64 = 1024 * 1024 * 1024;
 const CHUNK: usize = 8 * 1024 * 1024;
+const LEASE_BYTES: u64 = 1024 * 1024;
+pub(crate) const IO_BUFFER_BYTES: usize = 256 * 1024;
 static VOLUMES: LazyLock<Arc<Reservations>> = LazyLock::new(|| Arc::new(Reservations::default()));
 
 #[derive(Default)]
@@ -39,6 +41,7 @@ struct Reservation {
 }
 
 impl Reservations {
+    #[cfg(test)]
     fn reserve(
         self: &Arc<Self>,
         volume: u64,
@@ -46,23 +49,40 @@ impl Reservations {
         available: impl FnOnce() -> io::Result<u64>,
         floor: u64,
     ) -> io::Result<Reservation> {
+        self.reserve_up_to(volume, bytes, bytes, available, floor)
+    }
+
+    /// Reserves at least `min_bytes` and up to `preferred_bytes` while keeping
+    /// `floor` bytes free on `volume`. Leasing larger chunks amortizes global
+    /// locking and `available_space` syscalls without rejecting writes near the floor.
+    fn reserve_up_to(
+        self: &Arc<Self>,
+        volume: u64,
+        min_bytes: u64,
+        preferred_bytes: u64,
+        available: impl FnOnce() -> io::Result<u64>,
+        floor: u64,
+    ) -> io::Result<Reservation> {
         let mut counts = self.0.lock_unpoisoned();
         let reserved = counts.get(&volume).copied().unwrap_or(0);
-        let total = reserved
-            .checked_add(bytes)
-            .ok_or_else(|| io::Error::other("Export disk reservation overflow."))?;
         // Read free space under the same lock as reservations. A concurrent
         // writer cannot base its decision on this writer's unreserved chunk.
-        if available()?.saturating_sub(total) < floor {
+        let free = available()?;
+        let headroom = free.saturating_sub(floor).saturating_sub(reserved);
+        if headroom < min_bytes {
             return Err(io::Error::other(
                 "Export stopped to keep 1 GiB of disk space free.",
             ));
         }
+        let grant = preferred_bytes.max(min_bytes).min(headroom);
+        let total = reserved
+            .checked_add(grant)
+            .ok_or_else(|| io::Error::other("Export disk reservation overflow."))?;
         counts.insert(volume, total);
         Ok(Reservation {
             owner: self.clone(),
             volume,
-            bytes,
+            bytes: grant,
         })
     }
 }
@@ -84,6 +104,8 @@ pub struct DiskWriter<W> {
     directory: PathBuf,
     volume: u64,
     reservations: Arc<Reservations>,
+    lease: Option<Reservation>,
+    leased_remaining: u64,
 }
 
 impl<W> DiskWriter<W> {
@@ -93,11 +115,18 @@ impl<W> DiskWriter<W> {
             directory: directory.to_path_buf(),
             volume: volume_id(directory)?,
             reservations: VOLUMES.clone(),
+            lease: None,
+            leased_remaining: 0,
         })
     }
 
     pub fn into_inner(self) -> W {
         self.inner
+    }
+
+    fn release_lease(&mut self) {
+        self.lease = None;
+        self.leased_remaining = 0;
     }
 
     fn error(&self, error: io::Error) -> io::Error {
@@ -117,20 +146,40 @@ impl<W: Write> Write for DiskWriter<W> {
             return Ok(0);
         }
         let bytes = &bytes[..bytes.len().min(CHUNK)];
-        let _reservation = self
-            .reservations
-            .reserve(
-                self.volume,
-                bytes.len() as u64,
-                || fs2::available_space(&self.directory),
-                FLOOR,
-            )
-            .map_err(|error| self.error(error))?;
-        self.inner.write(bytes).map_err(|error| self.error(error))
+        let needed = bytes.len() as u64;
+        if self.leased_remaining < needed {
+            self.release_lease();
+            let lease = self
+                .reservations
+                .reserve_up_to(
+                    self.volume,
+                    needed,
+                    needed.max(LEASE_BYTES),
+                    || fs2::available_space(&self.directory),
+                    FLOOR,
+                )
+                .map_err(|error| self.error(error))?;
+            self.leased_remaining = lease.bytes;
+            self.lease = Some(lease);
+        }
+        match self.inner.write(bytes) {
+            Ok(written) => {
+                self.leased_remaining = self.leased_remaining.saturating_sub(written as u64);
+                Ok(written)
+            }
+            Err(error) => {
+                self.release_lease();
+                Err(self.error(error))
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush().map_err(|error| self.error(error))
+        let result = self.inner.flush().map_err(|error| self.error(error));
+        // Release any remaining lease once bytes are flushed so written space
+        // is not double-counted against concurrent writers on the same volume.
+        self.release_lease();
+        result
     }
 }
 
@@ -176,5 +225,19 @@ mod tests {
         assert!(error.contains(&directory.path().display().to_string()));
         assert!(error.contains("No space left"));
         assert!(!writer.reservations.0.lock().unwrap().contains_key(&volume));
+    }
+
+    #[test]
+    fn chunked_lease_shrinks_near_floor_and_releases_on_drop() {
+        let reservations = Arc::new(Reservations::default());
+        // Free space is 15 bytes above floor: min=10, preferred=100 -> grants 15.
+        let lease = reservations
+            .reserve_up_to(7, 10, 100, || Ok(65), 50)
+            .unwrap();
+        assert_eq!(lease.bytes, 15);
+        // Concurrent writer sees the 15-byte lease immediately.
+        assert!(reservations.reserve_up_to(7, 1, 10, || Ok(65), 50).is_err());
+        drop(lease);
+        assert!(reservations.0.lock().unwrap().is_empty());
     }
 }

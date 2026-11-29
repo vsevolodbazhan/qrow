@@ -117,6 +117,30 @@ impl Rows {
         batch.batch.rows.get(row - batch.start)
     }
 
+    /// Iterates `(row_index, &Row)` over `range` linearly across chunks,
+    /// avoiding repeated binary searches on sequential scans.
+    pub(super) fn iter_range(&self, range: std::ops::Range<usize>) -> RangeIter<'_> {
+        let end = range.end.min(self.len);
+        let start = range.start.min(end);
+        let (chunk_index, offset) = if start < end {
+            let chunk_index = self
+                .batches
+                .partition_point(|batch| batch.start <= start)
+                .saturating_sub(1);
+            let offset = start.saturating_sub(self.batches[chunk_index].start);
+            (chunk_index, offset)
+        } else {
+            (self.batches.len(), 0)
+        };
+        RangeIter {
+            batches: &self.batches,
+            chunk_index,
+            offset,
+            current: start,
+            end,
+        }
+    }
+
     pub(super) fn metadata_bytes(&self) -> usize {
         self.batches.len() * std::mem::size_of::<Chunk>()
     }
@@ -144,6 +168,34 @@ impl Index<usize> for Rows {
     type Output = Row;
     fn index(&self, row: usize) -> &Self::Output {
         self.get(row).expect("result row index")
+    }
+}
+
+pub(super) struct RangeIter<'a> {
+    batches: &'a [Chunk],
+    chunk_index: usize,
+    offset: usize,
+    current: usize,
+    end: usize,
+}
+
+impl<'a> Iterator for RangeIter<'a> {
+    type Item = (usize, &'a Row);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.current < self.end && self.chunk_index < self.batches.len() {
+            let rows = &self.batches[self.chunk_index].batch.rows;
+            if self.offset < rows.len() {
+                let index = self.current;
+                let row = &rows[self.offset];
+                self.offset += 1;
+                self.current += 1;
+                return Some((index, row));
+            }
+            self.chunk_index += 1;
+            self.offset = 0;
+        }
+        None
     }
 }
 

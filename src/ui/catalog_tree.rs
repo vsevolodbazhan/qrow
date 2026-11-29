@@ -239,6 +239,15 @@ struct CatalogConnection {
     idle_reports: u64,
 }
 
+type RelationKey = (Uuid, String, String);
+type RelationColumns = HashMap<RelationKey, Vec<(String, String)>>;
+
+#[derive(Default)]
+struct RelationTypesCache {
+    key: Option<(Option<Pixels>, Pixels, SharedString, u64)>,
+    fits: HashMap<RelationKey, bool>,
+}
+
 pub(super) struct CatalogTree {
     pub(super) state: Entity<TreeState>,
     pub(super) search: Entity<InputState>,
@@ -252,6 +261,13 @@ pub(super) struct CatalogTree {
     /// The refreshes of each connection, from the status of its catalog.
     statuses: HashMap<Uuid, Status>,
     nodes: Rc<HashMap<SharedString, Node>>,
+    /// Columns of each expanded relation in the current tree, pre-grouped so
+    /// row rendering does not scan all tree nodes to check column type fit.
+    relation_columns: Rc<RelationColumns>,
+    /// Monotonic generation incremented on every `rebuild_catalog_tree`.
+    tree_generation: u64,
+    /// Cross-frame cache for whether all column types of a relation fit.
+    relation_types_cache: Rc<RefCell<RelationTypesCache>>,
     /// Failures acknowledged through Activity, separately for each member.
     seen_errors: Rc<HashMap<Uuid, HashSet<Uuid>>>,
     /// The laid-out width of each label in the last frame, to know which
@@ -285,6 +301,9 @@ impl CatalogTree {
             keys: HashMap::new(),
             statuses: HashMap::new(),
             nodes: Rc::new(HashMap::new()),
+            relation_columns: Rc::new(HashMap::new()),
+            tree_generation: 0,
+            relation_types_cache: Rc::new(RefCell::new(RelationTypesCache::default())),
             seen_errors: Rc::new(HashMap::new()),
             widths: Rc::new(RefCell::new(HashMap::new())),
             tips: Rc::new(RefCell::new(HashMap::new())),
@@ -333,6 +352,10 @@ impl CatalogTree {
 
     pub(super) fn catalog(&self, profile: Uuid) -> Option<&Catalog> {
         self.connection(profile)?.catalog.as_deref()
+    }
+
+    pub(super) fn catalog_arc(&self, profile: Uuid) -> Option<Arc<Catalog>> {
+        self.connection(profile)?.catalog.clone()
     }
 
     /// How many times the catalog worker of `profile` reported that it has no
@@ -599,6 +622,7 @@ struct Builder<'a> {
     /// The connection of the active tab, for the Current connection scope.
     current: Option<Uuid>,
     nodes: HashMap<SharedString, Node>,
+    relation_columns: RelationColumns,
     matches: usize,
 }
 
@@ -647,8 +671,20 @@ impl Builder<'_> {
         tone: Tone,
         refresh: Option<Scope>,
     ) -> TreeItem {
+        self.notice_keyed(parent, "notice", profile, text, tone, refresh)
+    }
+
+    fn notice_keyed(
+        &mut self,
+        parent: &SharedString,
+        key: &str,
+        profile: Uuid,
+        text: impl Into<String>,
+        tone: Tone,
+        refresh: Option<Scope>,
+    ) -> TreeItem {
         let text = text.into();
-        let id = child_id(parent, "notice");
+        let id = child_id(parent, key);
         self.add(
             id,
             text.clone(),
@@ -706,9 +742,21 @@ impl Builder<'_> {
             kind: profile.database_type,
             catalog: &profile.database,
         };
-        if filtered
-            && !(browses
-                && self.tree.catalog(profile.id).is_some_and(|catalog| {
+        if filtered && !browses {
+            return None;
+        }
+        // A connection without schema browsing is a row without children.
+        if !browses {
+            return Some(self.add(id, profile.name.clone(), Node::Connection(profile.id)));
+        }
+        let expanded = if filtered {
+            self.search_expands(&id)
+        } else {
+            self.is_expanded(&id)
+        };
+        if filtered {
+            if !expanded || self.matches >= MAX_SEARCH_MATCHES {
+                let has_match = self.tree.catalog(profile.id).is_some_and(|catalog| {
                     catalog.schemas.iter().any(|(name, schema)| {
                         self.matches_schema(dialect, name)
                             || schema.relations.as_ref().is_some_and(|relations| {
@@ -717,26 +765,39 @@ impl Builder<'_> {
                                     .any(|r| self.matches_relation(dialect, name, false, r))
                             })
                     })
-                }))
-        {
-            return None;
+                });
+                if !has_match {
+                    return None;
+                }
+                let item = self.add(
+                    id.clone(),
+                    profile.name.clone(),
+                    Node::Connection(profile.id),
+                );
+                return Some(self.folder(item, expanded, profile.id, |builder| {
+                    builder.connection_children(profile.id, dialect, &id, true)
+                }));
+            }
+            // Single-pass bottom-up build: collect matching schemas/relations
+            // directly instead of scanning the catalog twice before building.
+            let children = self.connection_children(profile.id, dialect, &id, true);
+            if children.is_empty() {
+                return None;
+            }
+            let item = self.add(
+                id.clone(),
+                profile.name.clone(),
+                Node::Connection(profile.id),
+            );
+            return Some(item.expanded(true).children(children));
         }
         let item = self.add(
             id.clone(),
             profile.name.clone(),
             Node::Connection(profile.id),
         );
-        // A connection without schema browsing is a row without children.
-        if !browses {
-            return Some(item);
-        }
-        let expanded = if filtered {
-            self.search_expands(&id)
-        } else {
-            self.is_expanded(&id)
-        };
         Some(self.folder(item, expanded, profile.id, |builder| {
-            builder.connection_children(profile.id, dialect, &id, filtered)
+            builder.connection_children(profile.id, dialect, &id, false)
         }))
     }
 
@@ -752,79 +813,131 @@ impl Builder<'_> {
         let mut children = vec![];
         let status = self.tree.status(profile).cloned().unwrap_or_default();
         let Some(catalog) = self.tree.catalog(profile) else {
+            if filtered {
+                return children;
+            }
             return vec![self.notice(id, profile, "Loading…", Tone::Loading, None)];
         };
-        if status.active == Some(Scope::Connection) {
-            let text = if status.total == 0 {
-                "Loading schemas…".to_owned()
-            } else {
-                format!("Loading schemas… {}/{}", status.done, status.total)
-            };
-            children.push(self.notice(id, profile, text, Tone::Loading, None));
-        } else if self.tree.connection_error(profile).is_some() {
-            // The connection status opens Activity with the refresh error.
-        } else if catalog.fetched_at.is_none() && catalog.schemas.is_empty() {
-            let text = if status.includes(&Scope::Connection) {
-                "Waiting…"
-            } else {
-                "Not loaded"
-            };
-            children.push(self.notice(
-                id,
-                profile,
-                text,
-                Tone::Muted,
-                (!status.includes(&Scope::Connection)).then_some(Scope::Connection),
-            ));
-        } else if catalog.schemas.is_empty() {
-            children.push(self.notice(id, profile, "No schemas", Tone::Muted, None));
+        if !filtered {
+            if status.active == Some(Scope::Connection) {
+                let text = if status.total == 0 {
+                    "Loading schemas…".to_owned()
+                } else {
+                    format!("Loading schemas… {}/{}", status.done, status.total)
+                };
+                children.push(self.notice(id, profile, text, Tone::Loading, None));
+            } else if self.tree.connection_error(profile).is_some() {
+                // The connection status opens Activity with the refresh error.
+            } else if catalog.fetched_at.is_none() && catalog.schemas.is_empty() {
+                let text = if status.includes(&Scope::Connection) {
+                    "Waiting…"
+                } else {
+                    "Not loaded"
+                };
+                children.push(self.notice(
+                    id,
+                    profile,
+                    text,
+                    Tone::Muted,
+                    (!status.includes(&Scope::Connection)).then_some(Scope::Connection),
+                ));
+            } else if catalog.schemas.is_empty() {
+                children.push(self.notice(id, profile, "No schemas", Tone::Muted, None));
+            }
         }
+        let started_at_limit = filtered && self.matches >= MAX_SEARCH_MATCHES;
         for (name, schema) in &catalog.schemas {
             // The match limit applies only to a filtered connection.
             if filtered && self.matches >= MAX_SEARCH_MATCHES {
                 break;
             }
             let schema_matches = !filtered || self.matches_schema(dialect, name);
-            let relation_matches = !schema_matches
-                && schema.relations.as_ref().is_some_and(|relations| {
-                    relations
-                        .keys()
-                        .any(|r| self.matches_relation(dialect, name, false, r))
-                });
-            if !schema_matches && !relation_matches {
-                continue;
-            }
-            if filtered && schema_matches {
-                self.matches += 1;
-            }
-            let item_id = schema_id(profile, name);
-            let item = self.add(
-                item_id.clone(),
-                name.clone(),
-                Node::Schema {
-                    profile,
-                    name: name.clone(),
-                    relations: schema.relations.as_ref().map(BTreeMap::len),
-                    loading: status.includes(&Scope::Schema(name.clone())),
-                    error: schema.error_for(profile).map(str::to_owned),
-                    error_id: schema.error_id,
-                },
-            );
-            // A search shows only the matching relations of a schema that
-            // matches through them. A schema that matches by name shows all.
-            let filtered = filtered && !schema_matches;
-            let expanded = if filtered {
-                self.search_expands(&item_id)
+            if schema_matches {
+                if filtered {
+                    self.matches += 1;
+                }
+                let item_id = schema_id(profile, name);
+                let item = self.add(
+                    item_id.clone(),
+                    name.clone(),
+                    Node::Schema {
+                        profile,
+                        name: name.clone(),
+                        relations: schema.relations.as_ref().map(BTreeMap::len),
+                        loading: status.includes_schema(name),
+                        error: schema.error_for(profile).map(str::to_owned),
+                        error_id: schema.error_id,
+                    },
+                );
+                let expanded = self.is_expanded(&item_id);
+                children.push(self.folder(item, expanded, profile, |builder| {
+                    builder.schema_children(catalog, profile, dialect, name, &item_id, false)
+                }));
             } else {
-                self.is_expanded(&item_id)
-            };
-            children.push(self.folder(item, expanded, profile, |builder| {
-                builder.schema_children(catalog, profile, dialect, name, &item_id, filtered)
-            }));
+                let Some(relations) = schema.relations.as_ref() else {
+                    continue;
+                };
+                let item_id = schema_id(profile, name);
+                let expanded = self.search_expands(&item_id);
+                if expanded {
+                    let matched_children =
+                        self.schema_children(catalog, profile, dialect, name, &item_id, true);
+                    if matched_children.is_empty() {
+                        continue;
+                    }
+                    let item = self.add(
+                        item_id.clone(),
+                        name.clone(),
+                        Node::Schema {
+                            profile,
+                            name: name.clone(),
+                            relations: Some(relations.len()),
+                            loading: status.includes_schema(name),
+                            error: schema.error_for(profile).map(str::to_owned),
+                            error_id: schema.error_id,
+                        },
+                    );
+                    children.push(item.expanded(true).children(matched_children));
+                } else {
+                    let relation_matches = relations
+                        .keys()
+                        .any(|r| self.matches_relation(dialect, name, false, r));
+                    if !relation_matches {
+                        continue;
+                    }
+                    let item = self.add(
+                        item_id.clone(),
+                        name.clone(),
+                        Node::Schema {
+                            profile,
+                            name: name.clone(),
+                            relations: Some(relations.len()),
+                            loading: status.includes_schema(name),
+                            error: schema.error_for(profile).map(str::to_owned),
+                            error_id: schema.error_id,
+                        },
+                    );
+                    children.push(self.folder(item, false, profile, |builder| {
+                        builder.schema_children(catalog, profile, dialect, name, &item_id, true)
+                    }));
+                }
+            }
         }
         // A filtered connection has matches, so the limit hides them all.
-        if filtered && children.is_empty() {
+        if started_at_limit && children.is_empty() {
             children.push(self.notice(id, profile, "Search limit reached", Tone::Muted, None));
+        }
+        // Preserve refresh progress on filtered connections that still have matches.
+        if filtered && !children.is_empty() && status.active == Some(Scope::Connection) {
+            let text = if status.total == 0 {
+                "Loading schemas…".to_owned()
+            } else {
+                format!("Loading schemas… {}/{}", status.done, status.total)
+            };
+            children.insert(
+                0,
+                self.notice_keyed(id, "loading", profile, text, Tone::Loading, None),
+            );
         }
         children
     }
@@ -840,20 +953,24 @@ impl Builder<'_> {
     ) -> Vec<TreeItem> {
         let node = catalog.schema(schema).unwrap();
         let status = self.tree.status(profile).cloned().unwrap_or_default();
-        let scope = Scope::Schema(schema.into());
+        let schema_loading = status.includes_schema(schema);
         let mut children = vec![];
-        let loading = status.includes(&scope) || status.includes(&Scope::Connection);
+        let loading = schema_loading || status.includes(&Scope::Connection);
         match (&node.relations, node.error_for(profile)) {
             (None, _) if loading => {
                 children.push(self.notice(id, profile, "Loading relations…", Tone::Loading, None))
             }
             // The status dot opens Activity; keep failures out of the child list.
             (None, Some(_)) => {}
-            (None, None) => {
-                children.push(self.notice(id, profile, "Not loaded", Tone::Muted, Some(scope)))
-            }
+            (None, None) => children.push(self.notice(
+                id,
+                profile,
+                "Not loaded",
+                Tone::Muted,
+                Some(Scope::Schema(schema.into())),
+            )),
             (Some(relations), error) => {
-                if relations.is_empty() && error.is_none() {
+                if !filtered && relations.is_empty() && error.is_none() {
                     children.push(self.notice(id, profile, "No relations", Tone::Muted, None));
                 }
                 for (name, relation) in relations {
@@ -876,8 +993,7 @@ impl Builder<'_> {
                             name: name.clone(),
                             kind: relation.kind,
                             comment: relation.comment.clone(),
-                            loading: status.includes(&Scope::Relation(schema.into(), name.clone()))
-                                || status.includes(&Scope::Schema(schema.into())),
+                            loading: schema_loading || status.includes_relation(schema, name),
                             error: relation.error_for(profile).map(str::to_owned),
                             error_id: relation.error_id,
                             dbt: self.dbt.get(&profile).and_then(|lookup| {
@@ -928,9 +1044,11 @@ impl Builder<'_> {
                     .get(&profile)
                     .map(|lookup| lookup.column_descriptions(schema, relation, columns))
                     .unwrap_or_default();
+                let mut grouped = Vec::with_capacity(columns.len());
                 for (ix, column) in columns.iter().enumerate() {
                     let item_id = child_id(id, &format!("{ix}{SEPARATOR}{}", column.name));
                     let data_type = display_type(&column.data_type);
+                    grouped.push((column.name.clone(), data_type.clone()));
                     children.push(
                         self.add(
                             item_id,
@@ -952,6 +1070,8 @@ impl Builder<'_> {
                         ),
                     );
                 }
+                self.relation_columns
+                    .insert((profile, schema.into(), relation.into()), grouped);
             }
         }
         children
@@ -1086,6 +1206,7 @@ impl Qrow {
             search,
             current,
             nodes: HashMap::new(),
+            relation_columns: HashMap::new(),
             matches: 0,
         };
         let mut items: Vec<TreeItem> = self
@@ -1123,7 +1244,10 @@ impl Qrow {
             );
             items.insert(0, notice);
         }
-        self.catalog.nodes = Rc::new(builder.nodes);
+        let (nodes, relation_columns) = (builder.nodes, builder.relation_columns);
+        self.catalog.nodes = Rc::new(nodes);
+        self.catalog.relation_columns = Rc::new(relation_columns);
+        self.catalog.tree_generation = self.catalog.tree_generation.wrapping_add(1);
         self.catalog.built_for = current;
         self.catalog.state.update(cx, |state, cx| {
             let selected = state.selected_item().map(|item| item.id.clone());
@@ -1972,40 +2096,78 @@ impl Qrow {
     pub(super) fn connections(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let action_size = self.ui_px(workspace_view::SIDEBAR_HEADER_ACTION_SIZE);
         let active = self.active_profile();
+        #[derive(Default)]
+        struct TabSummary {
+            connected: bool,
+            unread_success: bool,
+            running: bool,
+            connecting: bool,
+            unread_error: bool,
+            query_status: Option<DotStatus>,
+            assistant_states: Vec<assistant_view::ThreadStatus>,
+        }
+        let mut summaries: HashMap<Uuid, TabSummary> = HashMap::new();
+        for tab in &self.tabs {
+            if let Some(worker_id) = tab.worker_profile {
+                let entry = summaries.entry(worker_id).or_default();
+                if tab.connected {
+                    entry.connected = true;
+                    if tab.busy {
+                        entry.running = true;
+                    }
+                } else if tab.busy {
+                    entry.connecting = true;
+                }
+            }
+            if let Some(saved_id) = tab.saved.profile {
+                let entry = summaries.entry(saved_id).or_default();
+                if tab.panel.has_unread_success() {
+                    entry.unread_success = true;
+                }
+                if tab.panel.unread_error {
+                    entry.unread_error = true;
+                }
+                let assistant_state = self
+                    .settings
+                    .assistant
+                    .enabled
+                    .then(|| self.tab_assistant_status(tab.saved.id))
+                    .flatten();
+                let tab_dot = tab
+                    .dot_status()
+                    .max(assistant_state.and_then(assistant_view::ThreadStatus::dot_status));
+                entry.query_status = entry.query_status.max(tab_dot);
+                if let Some(state) = assistant_state {
+                    entry.assistant_states.push(state);
+                }
+            }
+        }
+        let activity = self.activity.read(cx).activity();
         let rows: Rc<HashMap<Uuid, ConnectionRow>> = Rc::new(
             self.profiles
                 .iter()
                 .map(|profile| {
                     let id = profile.id;
+                    let summary = summaries.remove(&id).unwrap_or_default();
                     let refresh_error = self.catalog.connection_error(id);
-                    let status = self.connection_dot_status(id, cx);
-                    let connected = self
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.worker_profile == Some(id) && tab.connected);
-                    let unread_success = self
-                        .tabs
-                        .iter()
-                        .any(|tab| tab.saved.profile == Some(id) && tab.panel.has_unread_success());
-                    let assistant_states: Vec<_> = self
-                        .tabs
-                        .iter()
-                        .filter(|tab| tab.saved.profile == Some(id))
-                        .filter_map(|tab| {
-                            self.settings
-                                .assistant
-                                .enabled
-                                .then(|| self.tab_assistant_status(tab.saved.id))
-                                .flatten()
-                        })
-                        .collect();
+                    let status = summary
+                        .query_status
+                        .max(if activity.unseen_errors_of(id) > 0 {
+                            Some(DotStatus::Error)
+                        } else if self.catalog.is_refreshing(id)
+                            || self.external_authentication_pending(id)
+                        {
+                            Some(DotStatus::Working)
+                        } else {
+                            None
+                        });
                     let tooltip = StatusTooltip::new(
                         profile.name.clone(),
                         match status {
                             Some(DotStatus::Connected) => "Idle",
                             Some(DotStatus::Connecting) => "Connecting",
                             Some(DotStatus::Working) => "In use",
-                            Some(DotStatus::Ready) if unread_success => "Unread result",
+                            Some(DotStatus::Ready) if summary.unread_success => "Unread result",
                             Some(DotStatus::Ready) => "Unread reply",
                             Some(DotStatus::Error) => "Unread error",
                             Some(DotStatus::Attention) => "Needs approval",
@@ -2013,31 +2175,26 @@ impl Qrow {
                         },
                     )
                     .metadata("Host", profile.host.clone())
-                    .metadata("User", profile.username.clone());
+                    .metadata("User", profile.username.clone())
+                    .when(profile.read_only, |tooltip| {
+                        tooltip.metadata("Access", "Read-only")
+                    });
                     (
                         id,
                         ConnectionRow {
                             database_type: profile.database_type,
                             name: profile.name.clone(),
                             tooltip,
-                            connected,
-                            unread_success,
+                            connected: summary.connected,
+                            unread_success: summary.unread_success,
                             status,
-                            assistant_states,
+                            assistant_states: summary.assistant_states,
                             refresh_error: refresh_error.is_some(),
-                            running: self.tabs.iter().any(|tab| {
-                                tab.worker_profile == Some(id) && tab.busy && tab.connected
-                            }),
+                            running: summary.running,
                             connecting: self.external_authentication_pending(id)
-                                || self.tabs.iter().any(|tab| {
-                                    tab.worker_profile == Some(id) && tab.busy && !tab.connected
-                                }),
+                                || summary.connecting,
                             refreshing: self.catalog.is_refreshing(id),
-                            unread_error: self.activity.read(cx).activity().unseen_errors_of(id)
-                                > 0
-                                || self.tabs.iter().any(|tab| {
-                                    tab.saved.profile == Some(id) && tab.panel.unread_error
-                                }),
+                            unread_error: activity.unseen_errors_of(id) > 0 || summary.unread_error,
                             active: active == Some(id),
                         },
                     )
@@ -2046,9 +2203,12 @@ impl Qrow {
         );
         let context = Rc::new(RowContext {
             nodes: self.catalog.nodes.clone(),
+            relation_columns: self.catalog.relation_columns.clone(),
+            tree_generation: self.catalog.tree_generation,
             seen_errors: self.catalog.seen_errors.clone(),
             rows,
             weak: cx.weak_entity(),
+            sidebar_view: self.sidebar_view.downgrade(),
             tree: self.catalog.state.clone(),
             scale: self.settings.ui_scale,
             widths: self.catalog.widths.clone(),
@@ -2056,7 +2216,7 @@ impl Qrow {
             // A tooltip would cover the open menu.
             menu_open: self.menu.is_some(),
             focused: self.catalog.focus.contains_focused(window, cx),
-            relation_types: RefCell::default(),
+            relation_types_cache: self.catalog.relation_types_cache.clone(),
         });
         let tree = self.catalog.state.clone();
         v_flex()
@@ -2162,9 +2322,12 @@ impl Qrow {
 /// What the rows of one frame share.
 struct RowContext {
     nodes: Rc<HashMap<SharedString, Node>>,
+    relation_columns: Rc<RelationColumns>,
+    tree_generation: u64,
     seen_errors: Rc<HashMap<Uuid, HashSet<Uuid>>>,
     rows: Rc<HashMap<Uuid, ConnectionRow>>,
     weak: WeakEntity<Qrow>,
+    sidebar_view: WeakEntity<workspace_view::QrowPart>,
     tree: Entity<TreeState>,
     scale: f32,
     widths: Rc<RefCell<HashMap<SharedString, Pixels>>>,
@@ -2172,10 +2335,9 @@ struct RowContext {
     menu_open: bool,
     /// Whether the tree has the focus. A selection without it is not shown.
     focused: bool,
-    /// For each relation in this frame, whether the data types of all its
-    /// columns fit beside their names. The columns of one relation show
-    /// their types together or not at all.
-    relation_types: RefCell<HashMap<(Uuid, String, String), bool>>,
+    /// Cached across frames for `(row_width, rem_size, font_family, tree_generation)`:
+    /// whether the data types of all columns of a relation fit beside their names.
+    relation_types_cache: Rc<RefCell<RelationTypesCache>>,
 }
 
 impl RowContext {
@@ -2255,7 +2417,7 @@ impl RowContext {
         key: SharedString,
     ) -> impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + use<> {
         let widths = self.widths.clone();
-        let weak = self.weak.clone();
+        let sidebar_view = self.sidebar_view.clone();
         move |bounds, _, cx| {
             let width = bounds.size.width;
             let changed = {
@@ -2267,7 +2429,7 @@ impl RowContext {
             };
             if changed {
                 cx.defer(move |cx| {
-                    let _ = weak.update(cx, |_, cx| cx.notify());
+                    let _ = sidebar_view.update(cx, |_, cx| cx.notify());
                 });
             }
         }
@@ -2649,22 +2811,32 @@ fn render_entry(
             relation,
             ..
         } => {
+            let cache_key = (
+                row_width,
+                window.rem_size(),
+                cx.theme().font_family.clone(),
+                context.tree_generation,
+            );
             let key = (*profile, schema.clone(), relation.clone());
-            if let Some(fit) = context.relation_types.borrow().get(&key) {
-                return *fit;
+            {
+                let mut cache = context.relation_types_cache.borrow_mut();
+                if cache.key.as_ref() != Some(&cache_key) {
+                    cache.key = Some(cache_key);
+                    cache.fits.clear();
+                } else if let Some(&fit) = cache.fits.get(&key) {
+                    return fit;
+                }
             }
-            let fit = context.nodes.values().all(|sibling| match sibling {
-                Node::Column {
-                    profile: p,
-                    schema: s,
-                    relation: r,
-                    name,
-                    data_type,
-                    ..
-                } if p == profile && s == schema && r == relation => fits(name, data_type),
-                _ => true,
+            let fit = context.relation_columns.get(&key).is_none_or(|columns| {
+                columns
+                    .iter()
+                    .all(|(name, data_type)| fits(name, data_type))
             });
-            context.relation_types.borrow_mut().insert(key, fit);
+            context
+                .relation_types_cache
+                .borrow_mut()
+                .fits
+                .insert(key, fit);
             fit
         }
         _ => fits(&label, detail),

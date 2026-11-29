@@ -703,3 +703,25 @@ fn selected_transaction_statements_run_sequentially_and_keep_select_results(
     assert!(logs.contains("Submitted statement 1 of 5:\nBEGIN;"));
     assert!(logs.contains("Submitted statement 5 of 5:\nCOMMIT;"));
 }
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
+fn a_read_only_connection_reads_blocks_writes_and_keeps_its_session(cx: &mut TestAppContext) {
+    let (mut workspace, credentials) =
+        workspace("SELECT current_setting('default_transaction_read_only') AS value");
+    workspace.profiles[0].read_only = true;
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.click(cx, "run");
+    app.wait_cell(cx, 0, 1, "on");
+    app.run_complete(cx, "SELECT pg_backend_pid()::text AS value");
+    let pid = app.update(cx, |window, _| cell(window, 0, 1)).unwrap();
+
+    app.run_sql(cx, "CREATE TEMP TABLE scratch (a int)");
+    assert!(
+        app.logs(cx)
+            .contains("The connection is read-only. Qrow cannot confirm that CREATE")
+    );
+    // The blocked statement keeps the session of the tab.
+    app.run_complete(cx, "SELECT pg_backend_pid()::text AS value");
+    app.wait_cell(cx, 0, 1, &pid);
+}

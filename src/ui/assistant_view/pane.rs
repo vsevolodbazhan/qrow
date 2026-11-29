@@ -154,6 +154,9 @@ pub(in crate::ui) struct AssistantPane {
     composer_max_rows: usize,
     /// Content width presented by the shell during resize transitions.
     layout_width: Option<Pixels>,
+    /// Cached shaped widths for composer selector labels keyed by
+    /// `(label, font_family, rem_bits)`.
+    label_widths: RefCell<HashMap<(String, SharedString, u32), Pixels>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -184,9 +187,14 @@ impl AssistantPane {
         let thread_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
         let transcript = cx.new(|cx| MessageScrollerState::new(0, cx));
         let subscriptions = [
-            // The pane reads the assistant state of Qrow.
+            // The pane reads the assistant state of Qrow. Skip all work while
+            // the assistant pane is closed or disabled; reopening triggers a
+            // Qrow notification that immediately catches the pane up.
             cx.observe(qrow, |pane, qrow, cx| {
                 let qrow = qrow.read(cx);
+                if !qrow.assistant_state.open || !qrow.settings.assistant.enabled {
+                    return;
+                }
                 let (rows, typography) = (qrow.assistant_rows(), Typography::of(qrow));
                 pane.sync_rows(rows, cx);
                 if pane.typography.as_ref() != Some(&typography) {
@@ -213,6 +221,7 @@ impl AssistantPane {
             typography: None,
             composer_max_rows: COMPOSER_MIN_ROWS,
             layout_width: None,
+            label_widths: RefCell::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -546,24 +555,33 @@ impl AssistantPane {
         };
         // The width of a label at the composer text size, in points of
         // the 100% scale, like the widths of the pane below.
+        let font_family = cx.theme().font_family.clone();
+        let size = window.rem_size() * 0.875;
+        let size_bits = f32::from(size).to_bits();
         let label_width = |text: &str| {
-            let run = TextRun {
-                len: text.len(),
-                font: font(cx.theme().font_family.clone()),
-                color: cx.theme().foreground,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+            let key = (text.to_owned(), font_family.clone(), size_bits);
+            let mut cache = self.label_widths.borrow_mut();
+            let width = if let Some(&cached) = cache.get(&key) {
+                cached
+            } else {
+                let run = TextRun {
+                    len: text.len(),
+                    font: font(font_family.clone()),
+                    color: cx.theme().foreground,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let measured = window
+                    .text_system()
+                    .shape_line(SharedString::from(text.to_owned()), size, &[run], None)
+                    .width;
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(key, measured);
+                measured
             };
-            let width = window
-                .text_system()
-                .shape_line(
-                    SharedString::from(text.to_owned()),
-                    window.rem_size() * 0.875,
-                    &[run],
-                    None,
-                )
-                .width;
             f32::from(width) / qrow.settings.ui_scale
         };
         let model_width = SELECTOR_CHROME + label_width(&model_label);

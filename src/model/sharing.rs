@@ -49,6 +49,8 @@ struct SharedConnection<S = SharedSignIn> {
     parameters: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_default")]
     tls: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     postgres_ssl_mode: Option<PostgresSslMode>,
     #[serde(default, skip_serializing_if = "SharedAuthentication::is_password")]
@@ -117,6 +119,7 @@ impl SharedConnection {
             trino_schema: profile.trino_schema.clone(),
             parameters: profile.parameters.clone(),
             tls: profile.tls,
+            read_only: profile.read_only,
             // Profiles before the Postgres TLS modes keep their mode.
             postgres_ssl_mode: (profile.database_type == DatabaseType::Postgres)
                 .then(|| profile.postgres_ssl_mode()),
@@ -182,6 +185,7 @@ impl SharedConnection<serde_json::Value> {
             catalog_column_reads: shared.catalog_column_reads,
             shared_catalog: None,
             tls: shared.tls,
+            read_only: shared.read_only,
             postgres_ssl_mode: shared.postgres_ssl_mode,
             authentication,
             assistant_notes: shared.assistant_notes.trim().to_owned(),

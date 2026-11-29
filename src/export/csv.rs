@@ -257,12 +257,12 @@ impl<'a, W: Write> CsvWriter<'a, W> {
         cells: impl Iterator<Item = (Option<&'v str>, ValueKind)>,
     ) -> io::Result<()> {
         let separator = self.options.separator.char();
+        debug_assert!(separator.is_ascii());
+        let sep_byte = [separator as u8];
         let mut first = true;
         for (value, kind) in cells {
             if !first {
-                let mut buffer = [0; 4];
-                self.out
-                    .write_all(separator.encode_utf8(&mut buffer).as_bytes())?;
+                self.out.write_all(&sep_byte)?;
             }
             first = false;
             match value {
@@ -285,28 +285,52 @@ fn encode(
     kind: ValueKind,
     options: &CsvOptions,
 ) -> io::Result<()> {
+    let bytes = value.as_bytes();
     let formula = options.escape_formulas
         && kind == ValueKind::Text
-        && value.starts_with(['=', '+', '-', '@', '\t', '\r']);
-    let separator = options.separator.char();
+        && bytes
+            .first()
+            .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'));
+    let separator = options.separator.char() as u8;
+    let mut has_special = false;
+    let mut has_quote = false;
+    for &byte in bytes {
+        if byte == b'"' {
+            has_special = true;
+            has_quote = true;
+            break;
+        }
+        if byte == separator || byte == b'\r' || byte == b'\n' {
+            has_special = true;
+        }
+    }
     let null = options.null.as_str();
     let quote = options.quote_all
-        || value.is_empty()
+        || bytes.is_empty()
         || (!null.is_empty() && value == null)
-        || value.contains([separator, '"', '\r', '\n'])
-        || value.starts_with(' ')
-        || value.ends_with(' ');
+        || has_special
+        || bytes.first() == Some(&b' ')
+        || bytes.last() == Some(&b' ');
     if quote {
         out.write_all(b"\"")?;
     }
     if formula {
         out.write_all(b"'")?;
     }
-    for part in value.split_inclusive('"') {
-        out.write_all(part.as_bytes())?;
-        if part.ends_with('"') {
-            out.write_all(b"\"")?;
+    if has_quote {
+        let mut start = 0;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == b'"' {
+                out.write_all(&bytes[start..=index])?;
+                out.write_all(b"\"")?;
+                start = index + 1;
+            }
         }
+        if start < bytes.len() {
+            out.write_all(&bytes[start..])?;
+        }
+    } else {
+        out.write_all(bytes)?;
     }
     if quote {
         out.write_all(b"\"")?;

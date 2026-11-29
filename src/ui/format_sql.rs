@@ -31,31 +31,36 @@ impl Qrow {
             );
             return;
         };
-        let mut replacement = text[range.clone()].to_string();
-        let mut unsupported = false;
+        let slice = &text[range.clone()];
+        let statements = sql::statement_ranges_for(slice, database_type);
+        let mut replacement = String::with_capacity(slice.len());
+        let mut cursor = 0;
+        let mut unsupported = statements.is_empty();
         let mut rejected = false;
-        for statement in sql::statement_ranges_for(&replacement, database_type)
-            .into_iter()
-            .rev()
-        {
+        for statement in statements {
+            replacement.push_str(&slice[cursor..statement.start]);
+            let original = &slice[statement.clone()];
             match sql::format_statement_for(
-                &replacement[statement.clone()],
+                original,
                 self.settings.sql_style(),
                 sql::FormatMode::Manual,
                 database_type,
             ) {
-                sql::FormatOutcome::Formatted(formatted) => {
-                    replacement.replace_range(statement, &formatted)
+                sql::FormatOutcome::Formatted(formatted) => replacement.push_str(&formatted),
+                sql::FormatOutcome::Unsupported => {
+                    unsupported = true;
+                    replacement.push_str(original);
                 }
-                sql::FormatOutcome::Unsupported => unsupported = true,
-                sql::FormatOutcome::Rejected => rejected = true,
-                _ => {}
+                sql::FormatOutcome::Rejected => {
+                    rejected = true;
+                    replacement.push_str(original);
+                }
+                _ => replacement.push_str(original),
             }
+            cursor = statement.end;
         }
-        if sql::statement_ranges_for(&replacement, database_type).is_empty() {
-            unsupported = true;
-        }
-        if replacement != text[range.clone()] {
+        replacement.push_str(&slice[cursor..]);
+        if replacement != slice {
             let end = range.start + replacement.len();
             let mut formatted = text.clone();
             formatted.replace_range(range.clone(), &replacement);

@@ -2351,6 +2351,39 @@ fn sequential_statements_keep_the_last_result_set_across_non_result_commands() {
 }
 
 #[test]
+fn a_read_only_connection_blocks_a_selection_with_any_write_before_connecting() {
+    let connector = ScriptedConnector::new(vec![ScriptedReply::NoResults]);
+    let worker = scripted_worker(connector.clone());
+    let profile = Profile {
+        read_only: true,
+        ..Profile::default()
+    };
+    worker.run_statements(
+        profile,
+        vec!["SELECT 1;".into(), "DROP TABLE orders;".into()],
+    );
+    loop {
+        match next(&worker) {
+            Event::Error {
+                message,
+                disconnected,
+                ..
+            } => {
+                assert!(message.contains("read-only"), "{message}");
+                assert!(!disconnected);
+                break;
+            }
+            Event::Ready { .. } | Event::StatementStarted { .. } | Event::Running => {
+                panic!("Expected the read-only check to block the run")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(connector.connects.load(Ordering::SeqCst), 0);
+    assert!(connector.executions.lock().unwrap().is_empty());
+}
+
+#[test]
 fn sequential_statements_close_non_final_cursors_and_keep_final_cursor_open() {
     let many: Vec<String> = (0..1250).map(|i| format!("r{i}")).collect();
     let connector = ScriptedConnector::new(vec![

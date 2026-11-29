@@ -425,6 +425,10 @@ impl WorkspaceFile {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
+        if self.unknown.is_empty() && self.preserved_version.is_none() {
+            let bytes = serialize_workspace_direct(workspace, self.omit_settings)?;
+            return write_atomically(destination, &bytes);
+        }
         let mut value = serde_json::to_value(workspace)?;
         self.unknown.restore(&mut value);
         if self.omit_settings
@@ -435,6 +439,60 @@ impl WorkspaceFile {
         migrations::stamp_envelope(&mut value, &WORKSPACE_SPEC, self.preserved_version);
         write_atomically(destination, &serde_json::to_vec_pretty(&value)?)
     }
+}
+
+/// Directly serializes `workspace` with envelope metadata and optional
+/// `settings` omission, avoiding an intermediate `serde_json::Value` DOM.
+fn serialize_workspace_direct(workspace: &Workspace, omit_settings: bool) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Direct<'a> {
+        version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings: Option<&'a crate::model::Settings>,
+        profiles: &'a [crate::model::Profile],
+        tabs: &'a [crate::model::SavedTab],
+        active_tab: usize,
+        active_tabs: &'a std::collections::BTreeMap<Uuid, Uuid>,
+        assistant: &'a crate::model::AssistantWorkspace,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        shared_catalogs: &'a Vec<crate::model::SharedCatalog>,
+        sign_ins: &'a [crate::model::SignIn],
+        #[serde(skip_serializing_if = "crate::model::SearchScope::is_all")]
+        search_scope: &'a crate::model::SearchScope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        layout: &'a Option<crate::model::WorkspaceLayout>,
+        min_reader_version: u32,
+        written_by: &'static str,
+    }
+    let Workspace {
+        version: _,
+        settings,
+        profiles,
+        tabs,
+        active_tab,
+        active_tabs,
+        assistant,
+        shared_catalogs,
+        sign_ins,
+        search_scope,
+        layout,
+    } = workspace;
+    let direct = Direct {
+        version: WORKSPACE_SPEC.current,
+        settings: (!omit_settings).then_some(settings),
+        profiles,
+        tabs,
+        active_tab: *active_tab,
+        active_tabs,
+        assistant,
+        shared_catalogs,
+        sign_ins,
+        search_scope,
+        layout,
+        min_reader_version: WORKSPACE_SPEC.min_reader,
+        written_by: crate::build_info::RELEASE_VERSION,
+    };
+    Ok(serde_json::to_vec_pretty(&direct)?)
 }
 
 /// Outcome of an atomic file replacement, distinguishing pre-rename failures
@@ -509,19 +567,278 @@ pub fn transcripts_directory(local: &Path) -> PathBuf {
     local.join("assistant").join("transcripts")
 }
 
+const CATALOG_MAGIC: &[u8; 8] = b"QROWCAT\0";
+const CATALOG_BINARY_VERSION: u32 = 1;
+const CATALOG_DIGEST_BYTES: usize = 32;
+const CATALOG_HEADER_BYTES: usize = CATALOG_MAGIC.len() + 4 + CATALOG_DIGEST_BYTES;
+
+/// Positional binary wire format for [`Catalog`]. Unlike the JSON representation,
+/// none of these structs use `skip_serializing_if`, which is incompatible with
+/// non-self-describing formats like `postcard`.
+mod catalog_wire {
+    use crate::catalog::{
+        Catalog, CatalogColumn, CatalogIdentity, Relation, RelationKind, Schema, Unfinished,
+    };
+    use crate::model::DatabaseType;
+    use serde::{Deserialize, Serialize};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[derive(Serialize)]
+    pub(super) struct CatalogRef<'a> {
+        version: u32,
+        owner: Uuid,
+        identity: Option<IdentityRef<'a>>,
+        fetched_at: Option<u64>,
+        unfinished: Option<UnfinishedRef<'a>>,
+        schemas: Vec<(&'a str, SchemaRef<'a>)>,
+    }
+
+    #[derive(Serialize)]
+    struct IdentityRef<'a> {
+        database_type: DatabaseType,
+        database: Option<&'a str>,
+        host: &'a str,
+        port: u16,
+        username: &'a str,
+        parameters: &'a BTreeMap<String, String>,
+    }
+
+    #[derive(Serialize)]
+    struct UnfinishedRef<'a> {
+        started: u64,
+        done: &'a BTreeSet<String>,
+    }
+
+    #[derive(Serialize)]
+    struct SchemaRef<'a> {
+        fetched_at: Option<u64>,
+        relations: Option<Vec<(&'a str, RelationRef<'a>)>>,
+    }
+
+    #[derive(Serialize)]
+    struct RelationRef<'a> {
+        kind: RelationKind,
+        comment: Option<&'a str>,
+        fetched_at: Option<u64>,
+        columns: Option<Vec<ColumnRef<'a>>>,
+    }
+
+    #[derive(Serialize)]
+    struct ColumnRef<'a> {
+        name: &'a str,
+        data_type: &'a str,
+        comment: Option<&'a str>,
+    }
+
+    impl<'a> CatalogRef<'a> {
+        pub(super) fn from_catalog(catalog: &'a Catalog) -> Self {
+            Self {
+                version: catalog.version,
+                owner: catalog.owner,
+                identity: catalog.identity.as_ref().map(|id| IdentityRef {
+                    database_type: id.database_type,
+                    database: id.database.as_deref(),
+                    host: &id.host,
+                    port: id.port,
+                    username: &id.username,
+                    parameters: &id.parameters,
+                }),
+                fetched_at: catalog.fetched_at,
+                unfinished: catalog.unfinished.as_ref().map(|u| UnfinishedRef {
+                    started: u.started,
+                    done: &u.done,
+                }),
+                schemas: catalog
+                    .schemas
+                    .iter()
+                    .map(|(name, schema)| {
+                        (
+                            name.as_str(),
+                            SchemaRef {
+                                fetched_at: schema.fetched_at,
+                                relations: schema.relations.as_ref().map(|rels| {
+                                    rels.iter()
+                                        .map(|(rname, rel)| {
+                                            (
+                                                rname.as_str(),
+                                                RelationRef {
+                                                    kind: rel.kind,
+                                                    comment: rel.comment.as_deref(),
+                                                    fetched_at: rel.fetched_at,
+                                                    columns: rel.columns.as_deref().map(|cols| {
+                                                        cols.iter()
+                                                            .map(|col| ColumnRef {
+                                                                name: &col.name,
+                                                                data_type: &col.data_type,
+                                                                comment: col.comment.as_deref(),
+                                                            })
+                                                            .collect()
+                                                    }),
+                                                },
+                                            )
+                                        })
+                                        .collect()
+                                }),
+                            },
+                        )
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct CatalogOwned {
+        version: u32,
+        owner: Uuid,
+        identity: Option<IdentityOwned>,
+        fetched_at: Option<u64>,
+        unfinished: Option<UnfinishedOwned>,
+        schemas: Vec<(String, SchemaOwned)>,
+    }
+
+    #[derive(Deserialize)]
+    struct IdentityOwned {
+        database_type: DatabaseType,
+        database: Option<String>,
+        host: String,
+        port: u16,
+        username: String,
+        parameters: BTreeMap<String, String>,
+    }
+
+    #[derive(Deserialize)]
+    struct UnfinishedOwned {
+        started: u64,
+        done: BTreeSet<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct SchemaOwned {
+        fetched_at: Option<u64>,
+        relations: Option<Vec<(String, RelationOwned)>>,
+    }
+
+    #[derive(Deserialize)]
+    struct RelationOwned {
+        kind: RelationKind,
+        comment: Option<String>,
+        fetched_at: Option<u64>,
+        columns: Option<Vec<ColumnOwned>>,
+    }
+
+    #[derive(Deserialize)]
+    struct ColumnOwned {
+        name: String,
+        data_type: String,
+        comment: Option<String>,
+    }
+
+    impl CatalogOwned {
+        pub(super) fn into_catalog(self) -> Catalog {
+            Catalog {
+                version: self.version,
+                owner: self.owner,
+                identity: self.identity.map(|id| CatalogIdentity {
+                    database_type: id.database_type,
+                    database: id.database,
+                    host: id.host,
+                    port: id.port,
+                    username: id.username,
+                    parameters: id.parameters,
+                }),
+                fetched_at: self.fetched_at,
+                error: None,
+                unfinished: self.unfinished.map(|u| Unfinished {
+                    started: u.started,
+                    done: u.done,
+                }),
+                error_member: None,
+                schemas: self
+                    .schemas
+                    .into_iter()
+                    .map(|(name, schema)| {
+                        (
+                            name,
+                            Arc::new(Schema {
+                                fetched_at: schema.fetched_at,
+                                error: None,
+                                error_member: None,
+                                error_id: None,
+                                relations: schema.relations.map(|rels| {
+                                    rels.into_iter()
+                                        .map(|(rname, rel)| {
+                                            (
+                                                rname,
+                                                Arc::new(Relation {
+                                                    kind: rel.kind,
+                                                    comment: rel.comment,
+                                                    fetched_at: rel.fetched_at,
+                                                    error: None,
+                                                    error_member: None,
+                                                    error_id: None,
+                                                    columns: rel.columns.map(|cols| {
+                                                        cols.into_iter()
+                                                            .map(|col| CatalogColumn {
+                                                                name: col.name,
+                                                                data_type: col.data_type,
+                                                                comment: col.comment,
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                            .into()
+                                                    }),
+                                                }),
+                                            )
+                                        })
+                                        .collect()
+                                }),
+                            }),
+                        )
+                    })
+                    .collect(),
+            }
+        }
+    }
+}
+
 /// Read a schema cache. A missing, unreadable, or outdated file gives `None`,
 /// because Qrow can read the schemas from the server again.
 pub fn load_catalog(path: &Path) -> Option<Catalog> {
     let data = fs::read(path).ok()?;
-    let catalog: Catalog = serde_json::from_slice(&data).ok()?;
+    let catalog: Catalog = if let Some(rest) = data.strip_prefix(CATALOG_MAGIC) {
+        let (version, rest) = rest.split_first_chunk::<4>()?;
+        if u32::from_le_bytes(*version) != CATALOG_BINARY_VERSION {
+            return None;
+        }
+        let (digest, payload) = rest.split_first_chunk::<CATALOG_DIGEST_BYTES>()?;
+        if ring::digest::digest(&ring::digest::SHA256, payload).as_ref() != digest {
+            return None;
+        }
+        postcard::from_bytes::<catalog_wire::CatalogOwned>(payload)
+            .ok()?
+            .into_catalog()
+    } else {
+        serde_json::from_slice(&data).ok()?
+    };
     (catalog.version == CATALOG_VERSION).then_some(catalog)
 }
 
 pub fn save_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
     fs::create_dir_all(path.parent().context("Invalid metadata cache path")?)
         .context("Could not create the metadata cache directory")?;
-    write_atomically(path, &serde_json::to_vec(catalog)?)
-        .context("Could not save the metadata cache")
+    let mut bytes = Vec::with_capacity(CATALOG_HEADER_BYTES);
+    bytes.extend_from_slice(CATALOG_MAGIC);
+    bytes.extend_from_slice(&CATALOG_BINARY_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&[0; CATALOG_DIGEST_BYTES]);
+    let wire = catalog_wire::CatalogRef::from_catalog(catalog);
+    let mut bytes =
+        postcard::to_extend(&wire, bytes).context("Could not encode the metadata cache")?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes[CATALOG_HEADER_BYTES..]);
+    bytes[CATALOG_HEADER_BYTES - CATALOG_DIGEST_BYTES..CATALOG_HEADER_BYTES]
+        .copy_from_slice(digest.as_ref());
+    write_atomically(path, &bytes).context("Could not save the metadata cache")
 }
 
 pub fn delete_catalog(path: &Path) {
@@ -856,6 +1173,22 @@ impl Credentials for Keychain {
 #[cfg(target_os = "linux")]
 mod linux_secrets {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    static KEYRING: Mutex<Option<Arc<oo7::Keyring>>> = Mutex::new(None);
+
+    async fn get_keyring() -> Result<Arc<oo7::Keyring>, oo7::Error> {
+        if let Some(existing) = KEYRING.lock_unpoisoned().clone() {
+            return Ok(existing);
+        }
+        let created = Arc::new(oo7::Keyring::new().await?);
+        let mut slot = KEYRING.lock_unpoisoned();
+        Ok(slot.get_or_insert(created).clone())
+    }
+
+    fn clear_keyring() {
+        *KEYRING.lock_unpoisoned() = None;
+    }
 
     fn attributes(service: &str, id: Uuid) -> [(String, String); 2] {
         [
@@ -866,39 +1199,80 @@ mod linux_secrets {
 
     fn load(service: &str, id: Uuid) -> Result<Option<Zeroizing<String>>> {
         futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            let items = keyring.search_items(&attributes(service, id)).await?;
-            match items.first() {
-                Some(item) => {
-                    item.unlock().await?;
-                    let secret = item.secret().await?;
-                    Ok::<_, anyhow::Error>(Some(Zeroizing::new(String::from_utf8(
-                        secret.as_bytes().to_vec(),
-                    )?)))
+            for attempt in 0..2 {
+                let keyring = get_keyring().await?;
+                let result = async {
+                    keyring.unlock().await?;
+                    let items = keyring.search_items(&attributes(service, id)).await?;
+                    match items.first() {
+                        Some(item) => {
+                            item.unlock().await?;
+                            let secret = item.secret().await?;
+                            Ok::<_, anyhow::Error>(Some(Zeroizing::new(String::from_utf8(
+                                secret.as_bytes().to_vec(),
+                            )?)))
+                        }
+                        None => Ok(None),
+                    }
                 }
-                None => Ok(None),
+                .await;
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(_) if attempt == 0 => clear_keyring(),
+                    Err(error) => return Err(error),
+                }
             }
+            unreachable!()
         })
         .context("Could not read from the system secret store")
     }
 
     fn save(service: &str, id: Uuid, value: &str) -> Result<()> {
         futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            keyring
-                .create_item("Qrow", &attributes(service, id), value, true)
-                .await
+            for attempt in 0..2 {
+                let keyring = get_keyring().await?;
+                let result = async {
+                    keyring.unlock().await?;
+                    keyring
+                        .create_item("Qrow", &attributes(service, id), value, true)
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        clear_keyring();
+                        if attempt == 1 {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            unreachable!()
         })
         .context("Could not save in the system secret store")
     }
 
     fn delete(service: &str, id: Uuid) -> Result<()> {
         futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            keyring.delete(&attributes(service, id)).await
+            for attempt in 0..2 {
+                let keyring = get_keyring().await?;
+                let result = async {
+                    keyring.unlock().await?;
+                    keyring.delete(&attributes(service, id)).await
+                }
+                .await;
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        clear_keyring();
+                        if attempt == 1 {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            unreachable!()
         })
         .context("Could not delete from the system secret store")
     }
@@ -1459,4 +1833,101 @@ fn credential_targets_separate_services() {
         credential_target(PASSWORD_SERVICE, id),
         credential_target(TOKEN_SERVICE, id)
     );
+}
+
+#[test]
+fn catalog_cache_round_trips_binary_reads_legacy_json_and_rejects_corruption() {
+    use crate::catalog::{CatalogColumn, CatalogIdentity, RelationEntry, RelationKind, Unfinished};
+    use crate::model::{CatalogSettings, DatabaseType};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = catalog_cache_path(dir.path(), Uuid::nil());
+    let mut catalog = Catalog::empty(
+        Uuid::nil(),
+        Some(CatalogIdentity {
+            database_type: DatabaseType::Kyuubi,
+            database: None,
+            host: "warehouse.internal".into(),
+            port: 10009,
+            username: "analyst".into(),
+            parameters: BTreeMap::from([("queue".into(), "default".into())]),
+        }),
+    );
+    catalog.unfinished = Some(Unfinished {
+        started: 9,
+        done: BTreeSet::from(["sales".into()]),
+    });
+    catalog.apply_schemas(vec!["sales".into()], &CatalogSettings::default(), 10);
+    catalog.apply_relations(
+        "sales",
+        None,
+        vec![
+            RelationEntry {
+                name: "orders".into(),
+                kind: RelationKind::Table,
+                comment: Some("Orders".into()),
+            },
+            RelationEntry {
+                name: "daily".into(),
+                kind: RelationKind::View,
+                comment: None,
+            },
+        ],
+        11,
+    );
+    catalog.apply_columns(
+        "sales",
+        None,
+        BTreeMap::from([(
+            "orders".into(),
+            vec![
+                CatalogColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    comment: None,
+                },
+                CatalogColumn {
+                    name: "amount".into(),
+                    data_type: "DECIMAL(10,2)".into(),
+                    comment: Some("Total".into()),
+                },
+            ],
+        )]),
+        12,
+    );
+
+    save_catalog(&path, &catalog).unwrap();
+    let raw = fs::read(&path).unwrap();
+    assert!(raw.starts_with(CATALOG_MAGIC));
+    assert_eq!(load_catalog(&path), Some(catalog.clone()));
+
+    // Corrupting one byte of the payload fails the digest check.
+    let mut corrupt = raw;
+    *corrupt.last_mut().unwrap() ^= 0xff;
+    fs::write(&path, &corrupt).unwrap();
+    assert_eq!(load_catalog(&path), None);
+
+    // Legacy JSON caches still load transparently.
+    fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+    assert_eq!(load_catalog(&path), Some(catalog));
+}
+
+#[cfg(test)]
+#[test]
+fn serialize_workspace_direct_matches_stamped_value() {
+    let workspace = Workspace {
+        version: 1,
+        ..Workspace::default()
+    };
+    for omit_settings in [false, true] {
+        let direct = serialize_workspace_direct(&workspace, omit_settings).unwrap();
+        let mut value = serde_json::to_value(&workspace).unwrap();
+        if omit_settings {
+            value.as_object_mut().unwrap().shift_remove("settings");
+        }
+        migrations::stamp_envelope(&mut value, &WORKSPACE_SPEC, None);
+        let stamped = serde_json::to_vec_pretty(&value).unwrap();
+        assert_eq!(direct, stamped, "omit_settings={omit_settings}");
+    }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     time::{Duration, SystemTime},
 };
 
@@ -219,7 +219,7 @@ pub struct LogHistory {
     /// Groups in creation order.
     groups: Vec<LogGroup>,
     /// Entries in record order, after the retention line if there is one.
-    entries: Vec<LogEntry>,
+    entries: VecDeque<LogEntry>,
     execution_groups: usize,
     /// Index of the latest error in `entries`.
     latest_error: Option<usize>,
@@ -258,7 +258,7 @@ impl LogHistory {
         if entry.severity == Severity::Error {
             self.latest_error = Some(self.entries.len());
         }
-        self.entries.push(entry);
+        self.entries.push_back(entry);
         match self.retain() {
             Some(before) => LogChange::Rewritten { before },
             None => LogChange::Appended,
@@ -278,7 +278,7 @@ impl LogHistory {
         &self.groups
     }
 
-    pub fn entries(&self) -> std::slice::Iter<'_, LogEntry> {
+    pub fn entries(&self) -> std::collections::vec_deque::Iter<'_, LogEntry> {
         self.entries.iter()
     }
 
@@ -368,8 +368,10 @@ impl LogHistory {
         if removed.is_empty() {
             return None;
         }
-        let before = self.entries[..self.entries.len() - 1]
+        let before = self
+            .entries
             .iter()
+            .take(self.entries.len() - 1)
             .map(LogEntry::id)
             .collect();
         self.groups.retain(|group| !removed.contains(&group.id));
@@ -388,7 +390,7 @@ impl LogHistory {
             entry.group_id = NO_GROUP;
             self.next_entry_id += 1;
             self.text_bytes += entry.text_bytes();
-            self.entries.insert(0, entry);
+            self.entries.push_front(entry);
         }
         self.latest_error = self
             .entries

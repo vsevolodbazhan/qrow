@@ -93,6 +93,8 @@ impl AssistantPane {
         let search = self.thread_search.read(cx).value().to_lowercase();
         let displayed = qrow.displayed_thread();
         let visible = self.listed_conversations(qrow, cx);
+        let now = unix_now_seconds();
+        let active_harness = qrow.settings.assistant.harness;
         v_flex()
             .w(if narrow { width } else { qrow.ui_px(230.) })
             .max_w_full()
@@ -259,7 +261,7 @@ impl AssistantPane {
                                                     .child(place),
                                             )
                                             // A conversation of the other harness names it.
-                                            .when(!qrow.conversation_runs(&id), |row| {
+                                            .when(conversation.harness != active_harness, |row| {
                                                 row.child(
                                                     div()
                                                         .id(SharedString::from(format!(
@@ -292,7 +294,7 @@ impl AssistantPane {
                                                     .flex_shrink_0()
                                                     .child(conversation_age(
                                                         conversation.last_activity,
-                                                        unix_now_seconds(),
+                                                        now,
                                                     )),
                                             ),
                                     ),

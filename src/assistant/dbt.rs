@@ -17,7 +17,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -223,25 +223,31 @@ impl<'a> Project<'a> {
         let entry = index.entry(position);
         let tests = index.tests(position);
         // The columns of the project, then the columns that only tests name.
-        let mut names: Vec<&str> = entry.columns.iter().map(|column| &*column.name).collect();
+        let mut names: Vec<&str> = Vec::with_capacity(entry.columns.len());
+        let mut seen_lower: HashSet<String> = HashSet::with_capacity(entry.columns.len());
+        let mut declared_by_name: HashMap<&str, &crate::dbt::Column> =
+            HashMap::with_capacity(entry.columns.len());
+        for column in &entry.columns {
+            names.push(&*column.name);
+            seen_lower.insert(column.name.to_ascii_lowercase());
+            declared_by_name.entry(&*column.name).or_insert(column);
+        }
+        let mut tests_by_col: HashMap<String, Vec<&Test>> = HashMap::new();
         for test in tests {
-            if let Some(column) = test.column.as_deref()
-                && !names.iter().any(|name| name.eq_ignore_ascii_case(column))
-            {
-                names.push(column);
+            if let Some(column) = test.column.as_deref() {
+                let lower = column.to_ascii_lowercase();
+                if seen_lower.insert(lower.clone()) {
+                    names.push(column);
+                }
+                tests_by_col.entry(lower).or_default().push(test);
             }
         }
-        let column_tests = |name: &str| -> Vec<&Test> {
-            tests
-                .iter()
-                .filter(|test| {
-                    test.column
-                        .as_deref()
-                        .is_some_and(|column| column.eq_ignore_ascii_case(name))
-                })
-                .collect()
+        let column_tests = |name: &str| -> &[&Test] {
+            tests_by_col
+                .get(&name.to_ascii_lowercase())
+                .map_or(&[], Vec::as_slice)
         };
-        let declared = |name: &str| entry.columns.iter().find(|column| &*column.name == name);
+        let declared = |name: &str| declared_by_name.get(name).copied();
         let documented: Vec<Value> = names
             .iter()
             .filter(|name| {
@@ -303,7 +309,7 @@ impl<'a> Project<'a> {
         let column = |name: &str, limit: usize| {
             let declared = declared(name);
             let tests: Vec<Value> = column_tests(name)
-                .into_iter()
+                .iter()
                 .map(|test| self.test(test))
                 .collect();
             let test_count = tests.len();
@@ -717,8 +723,22 @@ fn seconds(time: SystemTime) -> Option<u64> {
     time.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn size(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    let mut writer = CountingWriter(0);
+    serde_json::to_writer(&mut writer, value).map_or(usize::MAX, |()| writer.0)
 }
 
 /// `text` cut to at most `limit` bytes, with `…` at the end when it is cut.

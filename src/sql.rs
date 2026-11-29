@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use sqlformat::{Dialect, FormatOptions, Indent, QueryParams};
 use std::ops::Range;
 
+pub mod read_only;
+
 /// The letter case of SQL keywords in formatted SQL.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,9 +127,8 @@ fn token_at(sql: &str, start: usize, database_type: DatabaseType) -> (usize, Kin
         Kind::Comment
     } else if database_type != crate::model::DatabaseType::Trino
         && bytes[i] == b'$'
-        && dollar_quote_end(sql, i).is_some()
+        && let Some((delimiter_end, string_end)) = dollar_quote_end(sql, i)
     {
-        let (delimiter_end, string_end) = dollar_quote_end(sql, i).unwrap();
         i = string_end.unwrap_or(bytes.len()).max(delimiter_end);
         Kind::String
     } else if matches!(bytes[i], b'\'' | b'"' | b'`')
@@ -176,13 +177,25 @@ fn token_at(sql: &str, start: usize, database_type: DatabaseType) -> (usize, Kin
         }
         Kind::Number
     } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] >= 128 {
-        i += sql[i..].chars().next().unwrap().len_utf8();
+        if bytes[i] < 128 {
+            i += 1;
+        } else {
+            i += sql[i..].chars().next().unwrap().len_utf8();
+        }
         while i < bytes.len() {
-            let c = sql[i..].chars().next().unwrap();
-            if !c.is_alphanumeric() && c != '_' {
-                break;
+            let b = bytes[i];
+            if b < 128 {
+                if !(b.is_ascii_alphanumeric() || b == b'_') {
+                    break;
+                }
+                i += 1;
+            } else {
+                let c = sql[i..].chars().next().unwrap();
+                if !c.is_alphanumeric() {
+                    break;
+                }
+                i += c.len_utf8();
             }
-            i += c.len_utf8();
         }
         Kind::Plain
     } else if bytes[i].is_ascii_whitespace() {
@@ -227,18 +240,63 @@ pub fn name_part(text: &str, kind: Kind, database_type: DatabaseType) -> Option<
     }
 }
 
+#[inline(always)]
+fn is_blank(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if let Some(&first) = bytes.first() {
+        if first < 128 {
+            first.is_ascii_whitespace() || first == 0x0b
+        } else {
+            text.trim().is_empty()
+        }
+    } else {
+        true
+    }
+}
+
 /// The opening delimiter and end of a Postgres dollar-quoted string.
 fn dollar_quote_end(sql: &str, start: usize) -> Option<(usize, Option<usize>)> {
-    let suffix = &sql[start + 1..];
-    let length = suffix.find('$')?;
-    let tag = &suffix[..length];
-    if !tag.is_empty()
-        && (!tag.starts_with(|c: char| c.is_alphabetic() || c == '_')
-            || !tag.chars().all(|c| c.is_alphanumeric() || c == '_'))
-    {
+    let bytes = sql.as_bytes();
+    let mut i = start + 1;
+    if i >= bytes.len() {
         return None;
     }
-    let delimiter_end = start + length + 2;
+    if bytes[i] != b'$' {
+        if bytes[i] < 128 {
+            if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                return None;
+            }
+            i += 1;
+        } else {
+            let c = sql[i..].chars().next()?;
+            if !c.is_alphabetic() {
+                return None;
+            }
+            i += c.len_utf8();
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'$' {
+                break;
+            }
+            if b < 128 {
+                if !(b.is_ascii_alphanumeric() || b == b'_') {
+                    return None;
+                }
+                i += 1;
+            } else {
+                let c = sql[i..].chars().next()?;
+                if !c.is_alphanumeric() {
+                    return None;
+                }
+                i += c.len_utf8();
+            }
+        }
+        if i >= bytes.len() || bytes[i] != b'$' {
+            return None;
+        }
+    }
+    let delimiter_end = i + 1;
     let delimiter = &sql[start..delimiter_end];
     Some((
         delimiter_end,
@@ -258,15 +316,18 @@ pub fn statement_ranges_for(
     sql: &str,
     database_type: crate::model::DatabaseType,
 ) -> Vec<Range<usize>> {
-    statement_ranges_in(sql, tokens_for(sql, database_type))
+    statement_ranges_in(sql, Tokens::new(sql, 0, database_type))
 }
 
-fn statement_ranges_in(sql: &str, tokens: Vec<(Range<usize>, Kind)>) -> Vec<Range<usize>> {
+fn statement_ranges_in(
+    sql: &str,
+    tokens: impl IntoIterator<Item = (Range<usize>, Kind)>,
+) -> Vec<Range<usize>> {
     let mut start = None;
     let mut end = 0;
     let mut ranges = vec![];
     for (range, kind) in tokens {
-        if kind == Kind::Comment || sql[range.clone()].trim().is_empty() {
+        if kind == Kind::Comment || is_blank(&sql[range.clone()]) {
             continue;
         }
         if kind == Kind::Separator {
@@ -318,14 +379,32 @@ impl StatementIndex {
 
     /// Indexes `sql` using the connection's quoting rules.
     pub fn new_for(sql: &str, database_type: DatabaseType) -> Self {
-        let tokens = tokens_for(sql, database_type);
-        let comments = tokens
-            .iter()
-            .filter(|(_, kind)| *kind == Kind::Comment)
-            .map(|(range, _)| range.clone())
-            .collect();
+        let mut start = None;
+        let mut end = 0;
+        let mut statements = Vec::new();
+        let mut comments = Vec::new();
+        for (range, kind) in Tokens::new(sql, 0, database_type) {
+            if kind == Kind::Comment {
+                comments.push(range);
+                continue;
+            }
+            if is_blank(&sql[range.clone()]) {
+                continue;
+            }
+            if kind == Kind::Separator {
+                if let Some(start) = start.take() {
+                    statements.push(start..range.end);
+                }
+            } else {
+                start.get_or_insert(range.start);
+                end = range.end;
+            }
+        }
+        if let Some(start) = start {
+            statements.push(start..end);
+        }
         Self {
-            statements: statement_ranges_in(sql, tokens),
+            statements,
             comments,
         }
     }
@@ -341,23 +420,33 @@ impl StatementIndex {
             return None;
         }
         // Prefer the next statement's start over the previous statement's end.
-        if let Some(range) = self.statements.iter().find(|range| range.contains(&offset)) {
+        let pos = self.statements.partition_point(|range| range.end <= offset);
+        if let Some(range) = self.statements.get(pos)
+            && range.start <= offset
+        {
             return Some(range.clone());
         }
-        if self.comments.iter().any(|range| range.contains(&offset)) {
+        let comment_pos = self.comments.partition_point(|range| range.end <= offset);
+        if self
+            .comments
+            .get(comment_pos)
+            .is_some_and(|range| range.start <= offset)
+        {
             return None;
         }
-        self.statements
-            .iter()
-            .find(|range| {
-                let gap = if offset < range.start {
-                    offset..range.start
-                } else {
-                    range.end..offset
-                };
-                same_line_space(&sql[gap])
-            })
-            .cloned()
+        // Only the immediately preceding or following statement can share a
+        // line with `offset` across pure whitespace.
+        if let Some(prev) = pos.checked_sub(1).and_then(|i| self.statements.get(i))
+            && same_line_space(&sql[prev.end..offset])
+        {
+            return Some(prev.clone());
+        }
+        if let Some(next) = self.statements.get(pos)
+            && same_line_space(&sql[offset..next.start])
+        {
+            return Some(next.clone());
+        }
+        None
     }
 
     /// The range to highlight for a run at `offset`: the statement, extended
@@ -436,13 +525,21 @@ pub fn validate_single_for(
 ) -> anyhow::Result<()> {
     let mut statements = 0;
     let mut content = false;
-    for (range, kind) in tokens_for(sql, database_type) {
+    for (range, kind) in Tokens::new(sql, 0, database_type) {
         if kind == Kind::Separator {
             if content {
                 statements += 1;
                 content = false;
+                if statements > 1 {
+                    break;
+                }
             }
-        } else if kind != Kind::Comment && !sql[range].trim().is_empty() {
+        } else if kind != Kind::Comment && !is_blank(&sql[range]) {
+            if statements > 0 {
+                statements += 1;
+                content = false;
+                break;
+            }
             content = true;
         }
     }
@@ -505,10 +602,13 @@ pub fn format_statement_for(
     if mode == FormatMode::Assistant && chars <= 80 {
         return FormatOutcome::TooShort;
     }
-    let Some(first) = tokens.into_iter().find(|t| t.kind != Kind::Comment) else {
+    let Some(first) = tokens.iter().find(|t| t.kind != Kind::Comment) else {
         return FormatOutcome::Unsupported;
     };
-    if !FORMATTABLE.contains(&first.text.to_ascii_uppercase().as_str()) {
+    if !FORMATTABLE
+        .iter()
+        .any(|keyword| first.text.eq_ignore_ascii_case(keyword))
+    {
         return FormatOutcome::Unsupported;
     }
     let options = FormatOptions {
@@ -526,7 +626,11 @@ pub fn format_statement_for(
     };
     let formatted = format_layout(sql, &options, database_type);
     let formatted = case_other_keywords(formatted.trim(), style.keyword_case, database_type);
-    if !same_tokens_for(sql, &formatted, database_type) {
+    if !same_significant(
+        &tokens,
+        &significant(&formatted, database_type),
+        database_type,
+    ) {
         FormatOutcome::Rejected
     } else if formatted == sql {
         FormatOutcome::Unchanged
@@ -539,14 +643,16 @@ pub fn format_statement_for(
 // recognize dollar quotes. Hide quoted tokens during layout, then restore
 // their exact text before the dialect-aware token check.
 fn format_layout(sql: &str, options: &FormatOptions<'_>, database_type: DatabaseType) -> String {
+    use std::fmt::Write as _;
+
     let normalized = normalize_layout_whitespace(sql, database_type);
     let sql = normalized.as_str();
     let mut prefix = "__qrow_format_token_".to_string();
     while sql.contains(&prefix) {
         prefix.push('_');
     }
-    let mut protected = Vec::new();
-    let mut masked = String::new();
+    let mut protected: Vec<&str> = Vec::new();
+    let mut masked = String::with_capacity(sql.len());
     let mut end = 0;
     let tokens = tokens_for(sql, database_type);
     for (i, (range, kind)) in tokens.iter().enumerate() {
@@ -558,11 +664,16 @@ fn format_layout(sql: &str, options: &FormatOptions<'_>, database_type: Database
                 && sql[range.clone()].starts_with('\'')
                 && i.checked_sub(1).is_some_and(|i| {
                     let (prefix_range, kind) = &tokens[i];
-                    let prefix = sql[prefix_range.clone()].to_ascii_lowercase();
+                    let token = &sql[prefix_range.clone()];
                     *kind == Kind::Plain
                         && prefix_range.end == range.start
-                        && (LITERAL_PREFIXES.contains(&prefix.as_str())
-                            || matches!(prefix.as_str(), "e" | "x" | "b" | "n"))
+                        && (LITERAL_PREFIXES
+                            .iter()
+                            .any(|p| token.eq_ignore_ascii_case(p))
+                            || matches!(
+                                token.as_bytes(),
+                                [b'e' | b'E' | b'x' | b'X' | b'b' | b'B' | b'n' | b'N']
+                            ))
                 });
             if adjacent_prefix {
                 let prefix_range = &tokens[i - 1].0;
@@ -571,10 +682,9 @@ fn format_layout(sql: &str, options: &FormatOptions<'_>, database_type: Database
             if database_type == DatabaseType::Kyuubi && !adjacent_prefix {
                 continue;
             }
-            let marker = format!("'{prefix}{}'", protected.len());
             masked.push_str(&sql[end..range.start]);
-            masked.push_str(&marker);
-            protected.push((marker, &sql[range.clone()]));
+            let _ = write!(masked, "'{prefix}{}'", protected.len());
+            protected.push(&sql[range.clone()]);
             end = range.end;
         }
     }
@@ -583,20 +693,42 @@ fn format_layout(sql: &str, options: &FormatOptions<'_>, database_type: Database
     // state check is case-sensitive, so a single pass can change on the next run.
     let canonical = sqlformat::format(&masked, &QueryParams::None, options);
     let canonical = normalize_layout_whitespace(&canonical, database_type);
-    let mut formatted = sqlformat::format(&canonical, &QueryParams::None, options);
-    for (marker, original) in protected {
-        formatted = formatted.replace(&marker, original);
+    let formatted = sqlformat::format(&canonical, &QueryParams::None, options);
+    if protected.is_empty() {
+        return formatted;
     }
-    formatted
+    let open = format!("'{prefix}");
+    let mut restored = String::with_capacity(formatted.len());
+    let mut cursor = 0;
+    while let Some(offset) = formatted[cursor..].find(&open) {
+        let start = cursor + offset;
+        restored.push_str(&formatted[cursor..start]);
+        let digits_start = start + open.len();
+        let rest = &formatted[digits_start..];
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0
+            && rest.as_bytes().get(digit_len) == Some(&b'\'')
+            && let Ok(index) = rest[..digit_len].parse::<usize>()
+            && let Some(original) = protected.get(index)
+        {
+            restored.push_str(original);
+            cursor = digits_start + digit_len + 1;
+        } else {
+            restored.push_str(&open);
+            cursor = digits_start;
+        }
+    }
+    restored.push_str(&formatted[cursor..]);
+    restored
 }
 
 fn normalize_layout_whitespace(sql: &str, database_type: DatabaseType) -> String {
     // sqlformat counts source whitespace when choosing inline layouts.
-    let mut normalized = String::new();
+    let mut normalized = String::with_capacity(sql.len());
     let mut after_line_comment = false;
-    for (range, kind) in tokens_for(sql, database_type) {
+    for (range, kind) in Tokens::new(sql, 0, database_type) {
         let token = &sql[range];
-        if token.trim().is_empty() {
+        if is_blank(token) {
             normalized.push(if after_line_comment && token.contains(['\n', '\r']) {
                 '\n'
             } else {
@@ -883,9 +1015,8 @@ const LITERAL_PREFIXES: &[&str] = &[
 /// function names, cast types, typed literal prefixes, and `NULLS FIRST` or
 /// `NULLS LAST`. Words next to `.` keep their case.
 fn case_other_keywords(sql: &str, case: KeywordCase, database_type: DatabaseType) -> String {
-    let words: Vec<_> = tokens_for(sql, database_type)
-        .into_iter()
-        .filter(|(range, _)| !sql[range.clone()].trim().is_empty())
+    let words: Vec<_> = Tokens::new(sql, 0, database_type)
+        .filter(|(range, _)| !is_blank(&sql[range.clone()]))
         .collect();
     let text = |i: usize| words.get(i).map_or("", |(range, _)| &sql[range.clone()]);
     let is_word = |i: usize| {
@@ -896,15 +1027,14 @@ fn case_other_keywords(sql: &str, case: KeywordCase, database_type: DatabaseType
     // For each open parenthesis: whether it belongs to a cast, and whether
     // the cast has reached its type.
     let mut parens: Vec<(bool, bool)> = vec![];
+    let mut buf = [0u8; 32];
     for i in 0..words.len() {
-        let word = text(i).to_ascii_lowercase();
-        match word.as_str() {
+        let raw = text(i);
+        match raw {
             "(" => {
-                let cast = i > 0
-                    && matches!(
-                        text(i - 1).to_ascii_lowercase().as_str(),
-                        "cast" | "try_cast"
-                    );
+                let prev = if i > 0 { text(i - 1) } else { "" };
+                let cast =
+                    prev.eq_ignore_ascii_case("cast") || prev.eq_ignore_ascii_case("try_cast");
                 parens.push((cast, false));
                 continue;
             }
@@ -917,16 +1047,24 @@ fn case_other_keywords(sql: &str, case: KeywordCase, database_type: DatabaseType
         if !is_word(i) || text(i + 1) == "." || i > 0 && text(i - 1) == "." {
             continue;
         }
+        if !raw.is_ascii() || raw.len() > buf.len() {
+            continue;
+        }
+        for (dst, &src) in buf[..raw.len()].iter_mut().zip(raw.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let word = std::str::from_utf8(&buf[..raw.len()]).expect("ASCII bytes are valid UTF-8");
         let in_cast_type = parens.last().is_some_and(|&(cast, typed)| cast && typed);
-        let keyword = text(i + 1) == "(" && FUNCTIONS.contains(&word.as_str())
+        let keyword = text(i + 1) == "(" && FUNCTIONS.binary_search(&word).is_ok()
             || words
                 .get(i + 1)
                 .is_some_and(|(_, kind)| *kind == Kind::String)
-                && LITERAL_PREFIXES.contains(&word.as_str())
-            || in_cast_type && TYPES.contains(&word.as_str())
+                && LITERAL_PREFIXES.contains(&word)
+            || in_cast_type && TYPES.binary_search(&word).is_ok()
             || word == "nulls"
-                && matches!(text(i + 1).to_ascii_lowercase().as_str(), "first" | "last")
-            || matches!(word.as_str(), "first" | "last")
+                && (text(i + 1).eq_ignore_ascii_case("first")
+                    || text(i + 1).eq_ignore_ascii_case("last"))
+            || matches!(word, "first" | "last")
                 && text(i.wrapping_sub(1)).eq_ignore_ascii_case("nulls");
         if word == "as"
             && let Some((true, typed)) = parens.last_mut()
@@ -935,11 +1073,23 @@ fn case_other_keywords(sql: &str, case: KeywordCase, database_type: DatabaseType
         }
         if keyword {
             let range = words[i].0.clone();
-            let cased = match case {
-                KeywordCase::Uppercase => word.to_ascii_uppercase(),
-                KeywordCase::Lowercase => word,
-            };
-            result.replace_range(range, &cased);
+            match case {
+                KeywordCase::Uppercase => {
+                    if raw.bytes().any(|b| b.is_ascii_lowercase()) {
+                        for b in &mut buf[..raw.len()] {
+                            b.make_ascii_uppercase();
+                        }
+                        let upper = std::str::from_utf8(&buf[..raw.len()])
+                            .expect("ASCII bytes are valid UTF-8");
+                        result.replace_range(range, upper);
+                    }
+                }
+                KeywordCase::Lowercase => {
+                    if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+                        result.replace_range(range, word);
+                    }
+                }
+            }
         }
     }
     result
@@ -956,9 +1106,9 @@ fn significant(sql: &str, database_type: DatabaseType) -> Vec<Significant<'_>> {
     let mut result = vec![];
     let mut space_before = false;
     let mut line_break_before = false;
-    for (range, kind) in tokens_for(sql, database_type) {
+    for (range, kind) in Tokens::new(sql, 0, database_type) {
         let text = &sql[range];
-        if text.trim().is_empty() {
+        if is_blank(text) {
             space_before = true;
             line_break_before |= text.contains(['\n', '\r']);
         } else {
@@ -989,15 +1139,24 @@ fn same_tokens(original: &str, formatted: &str) -> bool {
     same_tokens_for(original, formatted, DatabaseType::Kyuubi)
 }
 
+#[cfg_attr(not(any(feature = "ui", test)), allow(dead_code))]
 pub(crate) fn same_tokens_for(
     original: &str,
     formatted: &str,
     database_type: DatabaseType,
 ) -> bool {
-    let (original, formatted) = (
-        significant(original, database_type),
-        significant(formatted, database_type),
-    );
+    same_significant(
+        &significant(original, database_type),
+        &significant(formatted, database_type),
+        database_type,
+    )
+}
+
+fn same_significant(
+    original: &[Significant<'_>],
+    formatted: &[Significant<'_>],
+    database_type: DatabaseType,
+) -> bool {
     let starts_word = |t: &Significant| {
         t.text
             .starts_with(|c: char| c.is_alphanumeric() || c == '_')
@@ -1009,7 +1168,7 @@ pub(crate) fn same_tokens_for(
     original.len() == formatted.len()
         && original
             .iter()
-            .zip(&formatted)
+            .zip(formatted)
             .enumerate()
             .all(|(i, (a, b))| {
                 let qualified = [i.checked_sub(1), Some(i + 1)]
@@ -1032,6 +1191,37 @@ pub(crate) fn same_tokens_for(
                         || !(is_symbol(&original[i - 1]) && is_symbol(a)
                             || is_word(&original[i - 1]) && a.kind == Kind::String))
             })
+}
+
+#[cfg(test)]
+#[test]
+fn keyword_tables_are_strictly_sorted() {
+    assert!(FUNCTIONS.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(TYPES.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[cfg(test)]
+#[test]
+fn vertical_tab_is_blank_in_validation_and_statement_ranges() {
+    for dialect in [
+        DatabaseType::Kyuubi,
+        DatabaseType::Postgres,
+        DatabaseType::Trino,
+    ] {
+        assert!(validate_single_for("SELECT 1;\x0b", dialect).is_ok());
+        assert!(validate_single_for("\x0b", dialect).is_err());
+        assert_eq!(statement_ranges_for("SELECT 1;\x0b", dialect), vec![0..9]);
+        assert!(statement_ranges_for("\x0b", dialect).is_empty());
+        assert_eq!(
+            StatementIndex::new_for("SELECT 1;\x0b", dialect).statements(),
+            std::slice::from_ref(&(0..9))
+        );
+    }
+    for byte in 0u8..128 {
+        let buf = [byte];
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(is_blank(s), s.trim().is_empty(), "byte 0x{byte:02x}");
+    }
 }
 
 #[cfg(test)]

@@ -440,9 +440,8 @@ impl ActivityView {
     /// The entries that the filter shows.
     fn entry_count(&self) -> usize {
         self.rows
-            .iter()
-            .filter(|row| matches!(row, Row::Entry(_)))
-            .count()
+            .len()
+            .saturating_sub(usize::from(matches!(self.rows.first(), Some(Row::Trimmed))))
     }
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {

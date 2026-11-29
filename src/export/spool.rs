@@ -2,15 +2,12 @@
 use super::{
     Context, DiskWriter, Rows,
     budget::{self, Allocation, Allowance},
-    check_cancelled, temporal,
-    value::{self, Kind, Value},
+    check_cancelled, disk,
+    value::{self, Kind},
 };
 use crate::model::{Column, Row};
 use crate::sync::LockExt as _;
-use serde::{
-    Deserialize, Serialize,
-    ser::{Error as _, SerializeSeq},
-};
+use serde::Serialize;
 use std::{
     fs::File,
     io::{self, BufWriter, Write},
@@ -66,6 +63,8 @@ impl PositionedFile for File {
 const MAGIC: &[u8; 8] = b"QROWSP\0\x01";
 const MAX_COLUMNS: usize = 4096;
 const MAX_BATCH_ROWS: usize = 1000;
+/// A batch is written when its encoded rows reach this size, so wide rows do not hold large buffers.
+const TARGET_BATCH_BYTES: usize = 256 * 1024;
 pub(crate) const PRODUCER_MEMORY: usize = 128 * budget::MIB;
 const READER_MEMORY: usize = 160 * budget::MIB;
 
@@ -93,6 +92,7 @@ struct Header<'a> {
 pub struct Spool {
     file: File,
     columns: Vec<Column>,
+    kinds: Vec<Kind>,
     context: Context,
     first_record: u64,
     commit: Mutex<Commit>,
@@ -180,7 +180,7 @@ impl Spool {
             context.date_style.len() + context.interval_style.len() + context.time_zone.len()
         });
         let metadata = budget.acquire(metadata_bytes + context_bytes + 512)?;
-        let buffer = memory.acquire(8192)?;
+        let buffer = memory.acquire(disk::IO_BUFFER_BYTES)?;
         #[cfg(unix)]
         let (file, writer) = {
             let file = tempfile::tempfile()?;
@@ -194,14 +194,18 @@ impl Spool {
             let temporary = tempfile::NamedTempFile::new()?;
             (temporary.reopen()?, temporary.into_file())
         };
-        let mut out = BufWriter::new(DiskWriter::new(writer, &std::env::temp_dir())?);
+        let mut out = BufWriter::with_capacity(
+            disk::IO_BUFFER_BYTES,
+            DiskWriter::new(writer, &std::env::temp_dir())?,
+        );
         out.write_all(MAGIC)?;
+        let kinds: Vec<Kind> = columns
+            .iter()
+            .map(|column| Kind::of(&column.data_type))
+            .collect();
         let header = Header {
             columns,
-            kinds: columns
-                .iter()
-                .map(|column| Kind::of(&column.data_type))
-                .collect(),
+            kinds: kinds.clone(),
             context,
         };
         let length = count(&header)?;
@@ -215,6 +219,7 @@ impl Spool {
         let spool = Arc::new(Self {
             file,
             columns: columns.to_vec(),
+            kinds,
             context: context.clone(),
             first_record,
             commit: Mutex::new(Commit {
@@ -317,83 +322,143 @@ impl Producer {
     }
 
     fn append_rows(&mut self, rows: &[Row], cancel: &AtomicBool) -> io::Result<()> {
+        let col_count = self.spool.columns.len();
+        let per_row_overhead =
+            std::mem::size_of::<Row>() + col_count * std::mem::size_of::<Option<String>>();
+        let context_overhead = self.spool.context.postgres.as_ref().map_or(0, |context| {
+            context.date_style.len() + context.interval_style.len() + context.time_zone.len()
+        });
+        let mut encoded_rows = Vec::new();
+        let mut encoded_alloc: Option<Allocation> = None;
         for chunk in rows.chunks(MAX_BATCH_ROWS) {
             check_cancelled(cancel)?;
-            for (index, row) in chunk.iter().enumerate() {
-                if row.len() != self.spool.columns.len() {
+            encoded_rows.clear();
+            let mut batch_rows = 0usize;
+            for row in chunk {
+                check_cancelled(cancel)?;
+                if row.len() != col_count {
                     return Err(invalid("Spool row does not match its columns."));
                 }
                 budget::row_bytes(row)?;
-                for (column, raw) in self.spool.columns.iter().zip(row) {
-                    let _normalization =
-                        self.memory.acquire(raw.as_ref().map_or(0, String::len))?;
-                    value::normalize(Kind::of(&column.data_type), raw.as_deref()).map_err(
-                        |error| {
-                            io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "Column {}, row {}, value {:?}: {error}",
-                                    column.name,
-                                    self.rows + index as u64 + 1,
-                                    raw.as_ref()
-                                        .map(|raw| raw.chars().take(100).collect::<String>())
-                                ),
-                            )
-                        },
-                    )?;
+                let row_start = encoded_rows.len();
+                let mut row_encoded_est = varint_len(col_count as u64);
+                for (col_idx, raw) in row.iter().enumerate() {
+                    let kind = self.spool.kinds[col_idx];
+                    // Only binary normalization allocates an owned Vec<u8>.
+                    let _binary_alloc =
+                        if matches!(kind, Kind::Binary | Kind::HexBinary | Kind::Bytea) {
+                            Some(self.memory.acquire(raw.as_ref().map_or(0, String::len))?)
+                        } else {
+                            None
+                        };
+                    value::normalize(kind, raw.as_deref()).map_err(|error| {
+                        let column = &self.spool.columns[col_idx];
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "Column {}, row {}, value {:?}: {error}",
+                                column.name,
+                                self.rows + batch_rows as u64 + 1,
+                                raw.as_ref()
+                                    .map(|raw| raw.chars().take(100).collect::<String>())
+                            ),
+                        )
+                    })?;
+                    row_encoded_est += match raw {
+                        None => 1,
+                        Some(text) => 1 + varint_len(text.len() as u64) + text.len(),
+                    };
+                }
+                let next_rows = batch_rows + 1;
+                let prefix_len = 1 + varint_len(next_rows as u64);
+                let next_record_len = prefix_len + row_start + row_encoded_est;
+                let next_decoded = next_rows
+                    .saturating_mul(per_row_overhead)
+                    .saturating_add(next_record_len + 1024)
+                    .saturating_add(context_overhead);
+                if batch_rows > 0
+                    && (next_record_len > budget::MAX_RECORD_BYTES
+                        || next_decoded > budget::MAX_RECORD_BYTES)
+                {
+                    self.flush_encoded_batch(&encoded_rows[..row_start], batch_rows, cancel)?;
+                    encoded_rows.clear();
+                    batch_rows = 0;
+                    // Re-check single-row limit after flushing earlier rows.
+                    let single_len = 2 + row_encoded_est;
+                    let single_decoded = per_row_overhead
+                        .saturating_add(single_len + 1024)
+                        .saturating_add(context_overhead);
+                    if single_len > budget::MAX_RECORD_BYTES
+                        || single_decoded > budget::MAX_RECORD_BYTES
+                    {
+                        return Err(invalid("Spool decoded batch exceeds 32 MiB."));
+                    }
+                } else if batch_rows == 0
+                    && (next_record_len > budget::MAX_RECORD_BYTES
+                        || next_decoded > budget::MAX_RECORD_BYTES)
+                {
+                    return Err(invalid("Spool decoded batch exceeds 32 MiB."));
+                }
+                let needed_cap = encoded_rows.len() + row_encoded_est;
+                if needed_cap > encoded_rows.capacity() {
+                    // Charge only the capacity delta before growing the buffer so
+                    // old and new capacities are never double-charged under a
+                    // live 64 MiB fetch reservation.
+                    let target_cap = needed_cap
+                        .max(encoded_rows.capacity().saturating_mul(2))
+                        .min(budget::MAX_RECORD_BYTES);
+                    if let Some(alloc) = &mut encoded_alloc {
+                        alloc.resize(target_cap)?;
+                    } else {
+                        encoded_alloc = Some(self.memory.acquire(target_cap)?);
+                    }
+                    encoded_rows.reserve_exact(target_cap - encoded_rows.len());
+                }
+                push_varint(&mut encoded_rows, col_count as u64);
+                for raw in row {
+                    match raw {
+                        None => encoded_rows.push(0),
+                        Some(text) => {
+                            encoded_rows.push(1);
+                            push_varint(&mut encoded_rows, text.len() as u64);
+                            encoded_rows.extend_from_slice(text.as_bytes());
+                        }
+                    }
+                }
+                batch_rows += 1;
+                if encoded_rows.len() >= TARGET_BATCH_BYTES {
+                    self.flush_encoded_batch(&encoded_rows, batch_rows, cancel)?;
+                    encoded_rows.clear();
+                    batch_rows = 0;
                 }
             }
-            // Split a wide response before serialization. The source stays
-            // borrowed; only one bounded record is encoded at a time.
-            self.append_bounded(chunk, cancel)?;
+            if batch_rows > 0 {
+                self.flush_encoded_batch(&encoded_rows, batch_rows, cancel)?;
+            }
         }
+        drop(encoded_alloc);
         Ok(())
     }
 
-    fn append_bounded(&mut self, rows: &[Row], cancel: &AtomicBool) -> io::Result<()> {
-        let record = Record::Batch(BatchRef {
-            rows,
-            columns: &self.spool.columns,
-            context: &self.spool.context,
-            memory: &self.memory,
-            cancel,
-        });
-        let length = match count(&record) {
-            Ok(length) => length,
-            Err(_) if rows.len() > 1 => {
-                let middle = rows.len() / 2;
-                self.append_bounded(&rows[..middle], cancel)?;
-                return self.append_bounded(&rows[middle..], cancel);
-            }
-            Err(error) => return Err(error),
-        };
-        let decoded = rows
-            .len()
-            .saturating_mul(
-                std::mem::size_of::<Row>()
-                    + self.spool.columns.len() * std::mem::size_of::<Option<String>>(),
-            )
-            .saturating_add(length + 1024)
-            .saturating_add(self.spool.context.postgres.as_ref().map_or(0, |context| {
-                context.date_style.len() + context.interval_style.len() + context.time_zone.len()
-            }));
-        if decoded > budget::MAX_RECORD_BYTES {
-            if rows.len() > 1 {
-                let middle = rows.len() / 2;
-                self.append_bounded(&rows[..middle], cancel)?;
-                return self.append_bounded(&rows[middle..], cancel);
-            }
-            return Err(invalid("Spool decoded batch exceeds 32 MiB."));
+    fn flush_encoded_batch(
+        &mut self,
+        encoded_rows: &[u8],
+        batch_rows: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let mut header = [0u8; 11];
+        let mut header_len = 1usize;
+        header[0] = 0; // Record::Batch tag
+        header_len += write_varint(&mut header[1..], batch_rows as u64);
+        let total_len = header_len + encoded_rows.len();
+        if total_len > budget::MAX_RECORD_BYTES {
+            return Err(invalid("Spool record exceeds 32 MiB."));
         }
-        let _encoded = self.memory.acquire(length)?;
-        let mut bytes = vec![0; length];
-        postcard::to_slice(&record, &mut bytes).map_err(codec)?;
         self.rows = self
             .rows
-            .checked_add(rows.len() as u64)
+            .checked_add(batch_rows as u64)
             .ok_or_else(|| invalid("Spool row count overflow."))?;
-        self.write_record(&bytes, None, cancel)?;
-        Ok(())
+        self.write_record_parts(&header[..header_len], encoded_rows, None, cancel, || Ok(()))
     }
 
     pub fn finish(self, cancel: &AtomicBool) -> io::Result<()> {
@@ -407,10 +472,11 @@ impl Producer {
         cancel: &AtomicBool,
         before_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut bytes = [0; 16];
-        let record = Record::End(self.rows);
-        let bytes = postcard::to_slice(&record, &mut bytes).map_err(codec)?;
-        let result = self.write_record_with(bytes, Some(self.rows), cancel, before_commit);
+        let mut bytes = [0u8; 11];
+        bytes[0] = 1; // Record::End tag
+        let len = 1 + write_varint(&mut bytes[1..], self.rows);
+        let result =
+            self.write_record_parts(&bytes[..len], &[], Some(self.rows), cancel, before_commit);
         self.record_failure(&result, cancel);
         result
     }
@@ -425,33 +491,29 @@ impl Producer {
         }
     }
 
-    fn write_record(
+    fn write_record_parts(
         &mut self,
-        bytes: &[u8],
-        complete: Option<u64>,
-        cancel: &AtomicBool,
-    ) -> io::Result<()> {
-        self.write_record_with(bytes, complete, cancel, || Ok(()))
-    }
-
-    fn write_record_with(
-        &mut self,
-        bytes: &[u8],
+        head: &[u8],
+        body: &[u8],
         complete: Option<u64>,
         cancel: &AtomicBool,
         before_commit: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         check_cancelled(cancel)?;
         ensure_downloading(&self.spool.commit.lock_unpoisoned().status)?;
-        self.out.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        self.out.write_all(bytes)?;
+        let length = head.len() + body.len();
+        self.out.write_all(&(length as u32).to_le_bytes())?;
+        self.out.write_all(head)?;
+        if !body.is_empty() {
+            self.out.write_all(body)?;
+        }
         self.out.flush()?;
         let mut commit = self.spool.commit.lock_unpoisoned();
         check_cancelled(cancel)?;
         ensure_downloading(&commit.status)?;
         let offset = commit
             .offset
-            .checked_add(4 + bytes.len() as u64)
+            .checked_add(4 + length as u64)
             .ok_or_else(|| invalid("Spool offset overflow."))?;
         before_commit()?;
         commit.offset = offset;
@@ -555,19 +617,13 @@ impl Reader {
                     }
                     let mut row = Vec::with_capacity(columns as usize);
                     for _ in 0..columns {
-                        let (cell, rest) =
-                            postcard::take_from_bytes::<Cell<'_>>(remaining).map_err(codec)?;
+                        let (raw, rest) =
+                            postcard::take_from_bytes::<Option<&str>>(remaining).map_err(codec)?;
                         remaining = rest;
-                        if cell
-                            .raw
-                            .is_some_and(|raw| raw.len() > budget::MAX_CELL_BYTES)
-                        {
+                        if raw.is_some_and(|raw| raw.len() > budget::MAX_CELL_BYTES) {
                             return Err(invalid("Spool cell exceeds 8 MiB."));
                         }
-                        if matches!(cell.logical, Logical::Null) != cell.raw.is_none() {
-                            return Err(invalid("Invalid null spool value."));
-                        }
-                        row.push(cell.raw.map(str::to_owned));
+                        row.push(raw.map(str::to_owned));
                     }
                     budget::row_bytes(&row)?;
                     rows.push(row);
@@ -602,110 +658,32 @@ impl Reader {
     }
 }
 
-#[derive(Serialize)]
-enum Record<'a> {
-    Batch(BatchRef<'a>),
-    End(u64),
-}
-
-struct BatchRef<'a> {
-    rows: &'a [Row],
-    columns: &'a [Column],
-    context: &'a Context,
-    memory: &'a Arc<Allowance>,
-    cancel: &'a AtomicBool,
-}
-
-impl Serialize for BatchRef<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.rows.len()))?;
-        for row in self.rows {
-            check_cancelled(self.cancel).map_err(S::Error::custom)?;
-            sequence.serialize_element(&RowRef { row, batch: self })?;
-        }
-        sequence.end()
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
     }
+    len
 }
 
-struct RowRef<'a, 'b> {
-    row: &'a Row,
-    batch: &'a BatchRef<'b>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Cell<'a> {
-    #[serde(borrow)]
-    raw: Option<&'a str>,
-    #[serde(borrow)]
-    logical: Logical<'a>,
-}
-
-#[derive(Serialize, Deserialize)]
-enum Logical<'a> {
-    Null,
-    Boolean(bool),
-    Integer(i64),
-    Double(f64),
-    Decimal,
-    Text,
-    Bytes(#[serde(borrow)] &'a [u8]),
-    Date(i32),
-    Timestamp {
-        value: i64,
-        nanos: bool,
-        instant: bool,
-    },
-    Nested,
-}
-
-impl Serialize for RowRef<'_, '_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.row.len()))?;
-        for (column, raw) in self.batch.columns.iter().zip(self.row) {
-            check_cancelled(self.batch.cancel).map_err(S::Error::custom)?;
-            // Binary normalization is the only owned value. Reserve its worst
-            // size before decoding; all other values borrow the source.
-            let _normalization = self
-                .batch
-                .memory
-                .acquire(raw.as_ref().map_or(0, String::len))
-                .map_err(S::Error::custom)?;
-            let value = value::normalize(Kind::of(&column.data_type), raw.as_deref())
-                .map_err(S::Error::custom)?;
-            let logical = match &value {
-                Value::Null => Logical::Null,
-                Value::Boolean(value) => Logical::Boolean(*value),
-                Value::Integer(value) => Logical::Integer(*value),
-                Value::Float(value) => Logical::Double(*value),
-                Value::Decimal(_) => Logical::Decimal,
-                Value::Bytes(value) => Logical::Bytes(value),
-                Value::Nested(_) => Logical::Nested,
-                Value::Text(text) if self.batch.context.iso_dates() => {
-                    if column.data_type.eq_ignore_ascii_case("date") {
-                        temporal::date(text).map_or(Logical::Text, Logical::Date)
-                    } else {
-                        temporal::Timestamp::from_type(&column.data_type)
-                            .ok()
-                            .flatten()
-                            .and_then(|timestamp| {
-                                timestamp.parse(text).ok().map(|value| Logical::Timestamp {
-                                    value,
-                                    nanos: timestamp.nanos(),
-                                    instant: timestamp.instant,
-                                })
-                            })
-                            .unwrap_or(Logical::Text)
-                    }
-                }
-                Value::Text(_) => Logical::Text,
-            };
-            sequence.serialize_element(&Cell {
-                raw: raw.as_deref(),
-                logical,
-            })?;
-        }
-        sequence.end()
+fn write_varint(out: &mut [u8], mut value: u64) -> usize {
+    let mut i = 0;
+    while value >= 0x80 {
+        out[i] = (value as u8 & 0x7f) | 0x80;
+        value >>= 7;
+        i += 1;
     }
+    out[i] = value as u8;
+    i + 1
+}
+
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
 }
 
 struct Counter(usize);
@@ -940,6 +918,29 @@ mod tests {
             row
         );
         assert!(reader.next(&AtomicBool::new(false)).unwrap().is_none());
+    }
+
+    #[test]
+    fn wide_rows_split_into_batches_by_size_and_narrow_rows_by_count() {
+        let cancel = AtomicBool::new(false);
+        let batch_sizes = |value: &str, count: usize| {
+            let rows: Vec<Row> = (0..count).map(|_| vec![Some(value.to_owned())]).collect();
+            let (spool, mut producer) = new_spool(&schema(), &Context::default()).unwrap();
+            producer.append(&rows, &cancel).unwrap();
+            producer.finish(&cancel).unwrap();
+            let mut reader = spool.reader().unwrap();
+            let mut sizes = Vec::new();
+            while let Some(batch) = reader.next(&cancel).unwrap() {
+                let rows = batch.rows();
+                assert!((0..rows.len()).all(|index| rows[index][0].as_deref() == Some(value)));
+                sizes.push(rows.len());
+            }
+            sizes
+        };
+        // 64 KiB rows: the fourth row reaches the byte target.
+        let wide = "x".repeat(64 * 1024);
+        assert_eq!(batch_sizes(&wide, 10), [4, 4, 2]);
+        assert_eq!(batch_sizes("x", 2_500), [1_000, 1_000, 500]);
     }
 
     #[test]

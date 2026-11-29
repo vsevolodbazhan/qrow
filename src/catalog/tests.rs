@@ -193,8 +193,12 @@ fn a_relation_refresh_updates_or_removes_only_that_relation() {
 fn a_schema_column_refresh_sets_every_relation() {
     let mut catalog = loaded();
     assert_eq!(
-        catalog.relation("sales", "items").unwrap().columns,
-        Some(vec![])
+        catalog
+            .relation("sales", "items")
+            .unwrap()
+            .columns
+            .as_deref(),
+        Some(&[][..])
     );
     catalog.apply_columns(
         "sales",

@@ -5,15 +5,31 @@ use rustls::{
     crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+static ENCRYPTION_ONLY: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
 
 pub(super) fn encryption_only() -> anyhow::Result<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(EncryptionOnlyVerifier { provider }))
-        .with_no_client_auth())
+    let config = ENCRYPTION_ONLY
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map(|builder| {
+                    Arc::new(
+                        builder
+                            .dangerous()
+                            .with_custom_certificate_verifier(Arc::new(EncryptionOnlyVerifier {
+                                provider,
+                            }))
+                            .with_no_client_auth(),
+                    )
+                })
+                .map_err(|error| format!("{error:#}"))
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)?;
+    Ok((*config).clone())
 }
 
 #[derive(Debug)]

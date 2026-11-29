@@ -18,8 +18,7 @@ mod composer_motion;
 mod connection_sharing;
 mod connections;
 mod dbt;
-#[path = "../support/dbt_manifest.rs"]
-mod dbt_manifest;
+use qrow_test_support::dbt_manifest;
 mod dialogs;
 mod editor_menu;
 mod export;

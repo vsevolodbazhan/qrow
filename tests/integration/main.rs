@@ -3,8 +3,7 @@
 mod backend;
 mod catalog;
 mod dbt;
-#[path = "../support/dbt_manifest.rs"]
-mod dbt_manifest;
+use qrow_test_support::dbt_manifest;
 mod dbt_worker;
 mod hive_protocol;
 mod keychain;

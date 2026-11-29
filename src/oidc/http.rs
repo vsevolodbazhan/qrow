@@ -100,12 +100,21 @@ fn request(trust: &Trust, method: &str, url: &Url, body: Option<&str>) -> Result
     read_response(&mut stream).with_context(|| format!("Could not read the response of {origin}"))
 }
 
+struct ParsedHead {
+    head: usize,
+    status: u16,
+    location: Option<String>,
+    chunked: bool,
+    content_length: Option<usize>,
+}
+
 /// Reads until the response is complete. A server can close a TLS
 /// connection without a closing message, so the end of the stream counts
 /// only after a complete response, or for a response without a length.
 pub(super) fn read_response(stream: &mut impl Read) -> Result<Response> {
     let mut data = Zeroizing::new(Vec::new());
     let mut buffer = Zeroizing::new([0; 16 * 1024]);
+    let mut parsed_head: Option<ParsedHead> = None;
     loop {
         let read = match stream.read(&mut buffer[..]) {
             Ok(read) => read,
@@ -116,15 +125,20 @@ pub(super) fn read_response(stream: &mut impl Read) -> Result<Response> {
             data.extend_from_slice(&buffer[..read]);
             anyhow::ensure!(data.len() <= MAX_RESPONSE, "The response exceeds 1 MiB");
         }
-        if let Some(response) = parse(&data, read == 0)? {
+        if parsed_head.is_none() {
+            parsed_head = parse_head(&data)?;
+        }
+        if let Some(head) = parsed_head.as_ref()
+            && let Some(response) = finish_body(head, &data[head.head..], read == 0)?
+        {
             return Ok(response);
         }
         anyhow::ensure!(read > 0, "The connection closed before the response ended");
     }
 }
 
-/// Returns the response when `data` holds all of it.
-fn parse(data: &[u8], closed: bool) -> Result<Option<Response>> {
+/// Parses the HTTP response head once enough bytes have arrived.
+fn parse_head(data: &[u8]) -> Result<Option<ParsedHead>> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let head = match response
@@ -143,26 +157,42 @@ fn parse(data: &[u8], closed: bool) -> Result<Option<Response>> {
             .map(|header| String::from_utf8_lossy(header.value).trim().to_owned())
     };
     let location = header("location");
-    let rest = &data[head..];
-    if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
+    let chunked =
+        header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked"));
+    let content_length = if !chunked && let Some(length) = header("content-length") {
+        let length: usize = length.parse().context("Invalid Content-Length")?;
+        anyhow::ensure!(length <= MAX_RESPONSE, "The response exceeds 1 MiB");
+        Some(length)
+    } else {
+        None
+    };
+    Ok(Some(ParsedHead {
+        head,
+        status,
+        location,
+        chunked,
+        content_length,
+    }))
+}
+
+fn finish_body(head: &ParsedHead, rest: &[u8], closed: bool) -> Result<Option<Response>> {
+    if head.chunked {
         return Ok(dechunk(rest)?.map(|body| Response {
-            status,
-            location,
+            status: head.status,
+            location: head.location.clone(),
             body: Zeroizing::new(body),
         }));
     }
-    if let Some(length) = header("content-length") {
-        let length: usize = length.parse().context("Invalid Content-Length")?;
-        anyhow::ensure!(length <= MAX_RESPONSE, "The response exceeds 1 MiB");
+    if let Some(length) = head.content_length {
         return Ok((rest.len() >= length).then(|| Response {
-            status,
-            location,
+            status: head.status,
+            location: head.location.clone(),
             body: Zeroizing::new(rest[..length].to_vec()),
         }));
     }
     Ok(closed.then(|| Response {
-        status,
-        location,
+        status: head.status,
+        location: head.location.clone(),
         body: Zeroizing::new(rest.to_vec()),
     }))
 }

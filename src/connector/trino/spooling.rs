@@ -7,7 +7,7 @@ use serde::{
     de::{self, SeqAccess, Visitor},
 };
 use serde_json::value::RawValue;
-use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
+use std::{borrow::Cow, fmt, ops::Range};
 use url::Url;
 
 pub(super) const MAX_SEGMENT: usize = 32 * 1024 * 1024;
@@ -37,12 +37,11 @@ struct Encoded<'a> {
 }
 
 pub(super) struct Page {
-    raw: Arc<RawValue>,
-    ranges: std::collections::VecDeque<Range<usize>>,
+    specs: std::collections::VecDeque<Spec>,
     pub encoding: Encoding,
 }
 impl Page {
-    pub fn new(raw: Box<RawValue>) -> Result<Self> {
+    pub fn new(raw: &RawValue) -> Result<Self> {
         ensure!(
             raw.get().len() <= 16 * 1024 * 1024,
             "Trino encoded page exceeds 16 MiB"
@@ -51,9 +50,10 @@ impl Page {
             .map_err(|_| anyhow::anyhow!("Invalid Trino encoded page"))?;
         let encoding = Encoding::parse(&parsed.encoding)?;
         let ranges = ranges(parsed.segments, raw.get().as_ptr() as usize)?;
+        let mut specs = std::collections::VecDeque::with_capacity(ranges.len());
         let mut metadata = 0usize;
-        for range in &ranges {
-            let spec = Spec::parse(&raw.get()[range.clone()], encoding)?;
+        for range in ranges {
+            let spec = Spec::parse(&raw.get()[range], encoding)?;
             metadata = metadata
                 .checked_add(spec.metadata_bytes())
                 .ok_or_else(|| anyhow::anyhow!("Trino segment metadata exceeds 2 MiB"))?;
@@ -61,21 +61,15 @@ impl Page {
                 metadata <= MAX_METADATA,
                 "Trino segment metadata exceeds 2 MiB"
             );
+            specs.push_back(spec);
         }
-        Ok(Self {
-            raw: Arc::from(raw),
-            ranges: ranges.into(),
-            encoding,
-        })
+        Ok(Self { specs, encoding })
     }
     pub fn next(&mut self) -> Result<Option<Spec>> {
-        self.ranges
-            .pop_front()
-            .map(|range| Spec::parse(&self.raw.get()[range], self.encoding))
-            .transpose()
+        Ok(self.specs.pop_front())
     }
     pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
+        self.specs.is_empty()
     }
 }
 fn ranges(raw: &RawValue, base: usize) -> Result<Vec<Range<usize>>> {
@@ -89,7 +83,7 @@ fn ranges(raw: &RawValue, base: usize) -> Result<Vec<Range<usize>>> {
             self,
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
-            let mut ranges = Vec::with_capacity(MAX_SEGMENTS);
+            let mut ranges = Vec::new();
             while let Some(raw) = seq.next_element::<&RawValue>()? {
                 if ranges.len() == MAX_SEGMENTS {
                     return Err(de::Error::custom("Trino page exceeds 1024 segments"));
@@ -423,7 +417,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     fn page(segments: serde_json::Value) -> Result<Page> {
-        Page::new(serde_json::value::to_raw_value(
+        Page::new(&serde_json::value::to_raw_value(
             &json!({"encoding":"json","segments":segments}),
         )?)
     }

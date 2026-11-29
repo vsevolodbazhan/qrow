@@ -2,7 +2,6 @@
 import argparse
 import os
 from pathlib import Path
-import platform
 import subprocess
 import tempfile
 import time
@@ -16,9 +15,9 @@ import builds  # noqa: E402
 IMAGE = "postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24"
 
 
-# The real-window tests run on macOS and Linux. On Linux, GPUI's test support
-# is behind the ui-test feature.
-UI_TEST_FEATURE = ("--features", "ui-test") if platform.system() == "Linux" else ()
+# The real-window tests run on macOS and Linux. GPUI's test support is behind
+# the ui-test feature on every platform.
+UI_TEST_FEATURE = ("--features", "ui-test")
 
 
 def command(*args, **kwargs):

@@ -154,7 +154,14 @@ pub enum Event {
 enum Command {
     Configure(Vec<Use>),
     Refresh(PathBuf),
-    Changed(Vec<PathBuf>),
+    Changed {
+        paths: Vec<PathBuf>,
+        /// True for directory/name removals or renames that can invalidate an
+        /// active OS watch handle even when the path keeps its inode or exists again.
+        structural: bool,
+    },
+    /// Watcher overflow or pathless rescan notification: re-check all automatic manifests.
+    Rescan,
     Shutdown,
 }
 
@@ -186,7 +193,26 @@ impl DbtWorker {
         let changes = tx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(event) = event {
-                let _ = changes.send(Command::Changed(event.paths));
+                if event.need_rescan() {
+                    let _ = changes.send(Command::Rescan);
+                } else if !matches!(
+                    event.kind,
+                    notify::EventKind::Access(
+                        notify::event::AccessKind::Read
+                            | notify::event::AccessKind::Open(_)
+                            | notify::event::AccessKind::Close(notify::event::AccessMode::Read)
+                    )
+                ) {
+                    let structural = matches!(
+                        event.kind,
+                        notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    );
+                    let _ = changes.send(Command::Changed {
+                        paths: event.paths,
+                        structural,
+                    });
+                }
             }
         })
         .ok();
@@ -194,7 +220,7 @@ impl DbtWorker {
             directory,
             manifests: HashMap::new(),
             watcher,
-            watched: HashSet::new(),
+            watched: HashMap::new(),
             due: HashMap::new(),
             settle,
             rx,
@@ -268,11 +294,29 @@ struct Due {
     forced: bool,
 }
 
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type DirIdentity = ();
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).ok().map(|_| ())
+    }
+}
+
 struct Runner {
     directory: Option<PathBuf>,
     manifests: HashMap<PathBuf, Slot>,
     watcher: Option<notify::RecommendedWatcher>,
-    watched: HashSet<PathBuf>,
+    watched: HashMap<PathBuf, Option<DirIdentity>>,
     due: HashMap<PathBuf, Due>,
     settle: Duration,
     rx: mpsc::Receiver<Command>,
@@ -283,21 +327,26 @@ struct Runner {
 
 impl Runner {
     fn run(mut self) {
+        let mut pending: Option<Command> = None;
         loop {
-            let next = self.due.values().map(|due| due.at).min();
-            let command = match next {
-                Some(at) => match self
-                    .rx
-                    .recv_timeout(at.saturating_duration_since(Instant::now()))
-                {
-                    Ok(command) => Some(command),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                },
-                None => match self.rx.recv() {
-                    Ok(command) => Some(command),
-                    Err(_) => return,
-                },
+            let command = if let Some(command) = pending.take() {
+                Some(command)
+            } else {
+                let next = self.due.values().map(|due| due.at).min();
+                match next {
+                    Some(at) => match self
+                        .rx
+                        .recv_timeout(at.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(command) => Some(command),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    },
+                    None => match self.rx.recv() {
+                        Ok(command) => Some(command),
+                        Err(_) => return,
+                    },
+                }
             };
             match command {
                 Some(Command::Configure(uses)) => self.configure(uses),
@@ -312,7 +361,57 @@ impl Runner {
                         );
                     }
                 }
-                Some(Command::Changed(paths)) => self.changed(paths),
+                Some(Command::Changed { paths, structural }) => {
+                    let mut touched_any = self.mark_changed(&paths);
+                    let mut force_paths = HashSet::new();
+                    if structural {
+                        self.collect_affected_watches(&paths, &mut force_paths);
+                    }
+                    let mut rescan = false;
+                    // Drain any queued watcher bursts before re-syncing watches once.
+                    while let Ok(next_cmd) = self.rx.try_recv() {
+                        match next_cmd {
+                            Command::Changed {
+                                paths: more,
+                                structural: more_structural,
+                            } => {
+                                touched_any |= self.mark_changed(&more);
+                                if more_structural {
+                                    self.collect_affected_watches(&more, &mut force_paths);
+                                }
+                            }
+                            Command::Rescan => {
+                                touched_any |= self.mark_all_changed();
+                                rescan = true;
+                            }
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if rescan {
+                        self.resync_watches(true, &force_paths);
+                    } else if touched_any || !force_paths.is_empty() {
+                        self.resync_watches(false, &force_paths);
+                    }
+                }
+                Some(Command::Rescan) => {
+                    let _ = self.mark_all_changed();
+                    while let Ok(next_cmd) = self.rx.try_recv() {
+                        match next_cmd {
+                            Command::Changed { paths: more, .. } => {
+                                let _ = self.mark_changed(&more);
+                            }
+                            Command::Rescan => {}
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    self.resync_watches(true, &HashSet::new());
+                }
                 Some(Command::Shutdown) => return,
                 None => self.refresh_due(),
             }
@@ -397,6 +496,21 @@ impl Runner {
     /// folder that does not exist yet, like `target` before the first dbt
     /// command, is watched through the closest folder above it that exists.
     fn sync_watches(&mut self) {
+        self.resync_watches(false, &HashSet::new());
+    }
+
+    /// Records watched directories affected by a structural event on the
+    /// watched directory itself or an ancestor (not child file renames inside
+    /// it, so atomic `manifest.json` writes never restart FSEvents on macOS).
+    fn collect_affected_watches(&self, paths: &[PathBuf], out: &mut HashSet<PathBuf>) {
+        for watched in self.watched.keys() {
+            if paths.iter().any(|path| watched.starts_with(path)) {
+                out.insert(watched.clone());
+            }
+        }
+    }
+
+    fn resync_watches(&mut self, force_all: bool, force_paths: &HashSet<PathBuf>) {
         let Some(watcher) = &mut self.watcher else {
             return;
         };
@@ -405,7 +519,8 @@ impl Runner {
             slot.link = link_path(key);
         }
         // The folder of the file, and of a symbolic link to it.
-        let wanted: HashSet<PathBuf> = self
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut wanted: HashSet<PathBuf> = self
             .manifests
             .values()
             .filter(|slot| slot.automatic)
@@ -413,15 +528,46 @@ impl Runner {
             .filter_map(|path| path.ancestors().skip(1).find(|folder| folder.is_dir()))
             .map(Path::to_owned)
             .collect();
-        for folder in self.watched.difference(&wanted) {
-            let _ = watcher.unwatch(folder);
+        // On Windows, ReadDirectoryChangesW watches a directory by handle and
+        // does not report renames of that directory itself; watching its parent
+        // lets the worker detect when `target` is swapped out and replaced.
+        #[cfg(windows)]
+        {
+            let parents: Vec<PathBuf> = wanted
+                .iter()
+                .filter_map(|folder| folder.parent())
+                .filter(|parent| parent.is_dir())
+                .map(Path::to_owned)
+                .collect();
+            wanted.extend(parents);
         }
-        let mut watched = HashSet::new();
+        if force_all {
+            for (folder, _) in self.watched.drain() {
+                let _ = watcher.unwatch(&folder);
+            }
+        } else {
+            for folder in self.watched.keys() {
+                if !wanted.contains(folder) {
+                    let _ = watcher.unwatch(folder);
+                }
+            }
+        }
+        let mut watched = HashMap::new();
         for folder in wanted {
-            if self.watched.contains(&folder)
-                || watcher.watch(&folder, RecursiveMode::NonRecursive).is_ok()
-            {
-                watched.insert(folder);
+            let current = dir_identity(&folder);
+            let forced = force_all || force_paths.contains(&folder);
+            if !forced && self.watched.get(&folder) == Some(&current) {
+                watched.insert(folder, current);
+                continue;
+            }
+            if self.watched.contains_key(&folder) {
+                // Re-register when the directory inode changed or a structural
+                // rename/remove event hit this watched path (including Linux
+                // move-away-and-back and Windows handle-based directory swaps).
+                let _ = watcher.unwatch(&folder);
+            }
+            if watcher.watch(&folder, RecursiveMode::NonRecursive).is_ok() {
+                watched.insert(folder, current);
             }
         }
         self.watched = watched;
@@ -452,8 +598,16 @@ impl Runner {
         }
     }
 
-    /// A change in a watched folder. The manifest is due after it settles.
+    #[cfg(test)]
     fn changed(&mut self, paths: Vec<PathBuf>) {
+        if self.mark_changed(&paths) {
+            self.sync_watches();
+        }
+    }
+
+    /// Record a change in a watched folder. Returns whether any manifest was
+    /// touched, so the caller can re-sync watches once after a burst.
+    fn mark_changed(&mut self, paths: &[PathBuf]) -> bool {
         let at = Instant::now() + self.settle;
         let mut touched_any = false;
         for (key, slot) in &self.manifests {
@@ -473,10 +627,21 @@ impl Runner {
                 self.due.insert(key.clone(), Due { at, forced });
             }
         }
-        // A new folder or a new link target needs other watches.
-        if touched_any {
-            self.sync_watches();
+        touched_any
+    }
+
+    fn mark_all_changed(&mut self) -> bool {
+        let at = Instant::now() + self.settle;
+        let mut touched_any = false;
+        for (key, slot) in &self.manifests {
+            if !slot.automatic {
+                continue;
+            }
+            touched_any = true;
+            let forced = self.due.get(key).is_some_and(|due| due.forced);
+            self.due.insert(key.clone(), Due { at, forced });
         }
+        touched_any
     }
 
     fn refresh_due(&mut self) {

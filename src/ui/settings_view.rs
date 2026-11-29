@@ -298,7 +298,7 @@ impl Qrow {
             ));
             numbers.push((setting, input, Cell::new(value)));
         }
-        let options = font_options(&self.fonts);
+        let options = font_options(self.ensure_fonts(cx));
         let mut fonts = Vec::new();
         for setting in FontSetting::ALL {
             let selected = setting.selected(&self.settings);

@@ -55,20 +55,103 @@ fn reset_configurable_defaults(cx: &mut App) {
     theme.shadow = defaults.shadow;
 }
 
-pub(crate) fn init(cx: &mut App) {
-    let registry = ThemeRegistry::global_mut(cx);
-    for source in THEME_SET_SOURCES
-        .iter()
-        .copied()
-        .chain(std::iter::once(QROW_THEME_SET))
-    {
-        registry
-            .load_themes_from_str(source)
-            .expect("valid bundled GPUI Kit theme set");
+#[derive(Default)]
+struct BundledThemes {
+    loaded: Vec<bool>,
+    all_loaded: bool,
+}
+
+impl gpui_kit::Global for BundledThemes {}
+
+const ALL_SOURCES: usize = THEME_SET_SOURCES.len() + 1;
+
+fn source_at(index: usize) -> &'static str {
+    if index < THEME_SET_SOURCES.len() {
+        THEME_SET_SOURCES[index]
+    } else {
+        QROW_THEME_SET
     }
 }
 
-pub(crate) fn options(cx: &App) -> Vec<String> {
+fn load_source(index: usize, cx: &mut App) {
+    if !cx.has_global::<BundledThemes>() {
+        cx.set_global(BundledThemes {
+            loaded: vec![false; ALL_SOURCES],
+            all_loaded: false,
+        });
+    }
+    let already = cx
+        .global::<BundledThemes>()
+        .loaded
+        .get(index)
+        .copied()
+        .unwrap_or(false);
+    if already {
+        return;
+    }
+    ThemeRegistry::global_mut(cx)
+        .load_themes_from_str(source_at(index))
+        .expect("valid bundled GPUI Kit theme set");
+    let state = cx.global_mut::<BundledThemes>();
+    if let Some(slot) = state.loaded.get_mut(index) {
+        *slot = true;
+    }
+    if state.loaded.iter().all(|&done| done) {
+        state.all_loaded = true;
+    }
+}
+
+pub(crate) fn load_all(cx: &mut App) {
+    if cx.has_global::<BundledThemes>() && cx.global::<BundledThemes>().all_loaded {
+        return;
+    }
+    for index in 0..ALL_SOURCES {
+        load_source(index, cx);
+    }
+}
+
+/// Ensures the bundled theme set containing `name` (if any) is parsed into
+/// `ThemeRegistry`, avoiding parsing all 22 bundled JSON sets at startup.
+pub(crate) fn ensure_loaded(name: &str, cx: &mut App) {
+    if name == SYSTEM_THEME {
+        return;
+    }
+    if ThemeRegistry::global(cx)
+        .themes()
+        .get(name)
+        .is_some_and(|theme| !theme.is_default)
+    {
+        return;
+    }
+    if cx.has_global::<BundledThemes>() && cx.global::<BundledThemes>().all_loaded {
+        return;
+    }
+    // Fast substring check to parse only the bundled theme set that defines `name`.
+    for index in 0..ALL_SOURCES {
+        if source_at(index).contains(name) {
+            load_source(index, cx);
+            if ThemeRegistry::global(cx)
+                .themes()
+                .get(name)
+                .is_some_and(|theme| !theme.is_default)
+            {
+                return;
+            }
+        }
+    }
+    // Fall back to loading remaining sets in case a theme name uses JSON escapes.
+    load_all(cx);
+}
+
+pub(crate) fn init(cx: &mut App) {
+    cx.set_global(BundledThemes {
+        loaded: vec![false; ALL_SOURCES],
+        all_loaded: false,
+    });
+}
+
+pub(crate) fn options(cx: &mut App) -> Vec<String> {
+    load_all(cx);
     let mut names: Vec<_> = ThemeRegistry::global(cx)
         .themes()
         .values()
@@ -83,7 +166,8 @@ pub(crate) fn options(cx: &App) -> Vec<String> {
     options
 }
 
-pub(crate) fn is_available(name: &str, cx: &App) -> bool {
+pub(crate) fn is_available(name: &str, cx: &mut App) -> bool {
+    ensure_loaded(name, cx);
     name == SYSTEM_THEME
         || ThemeRegistry::global(cx)
             .themes()
@@ -205,6 +289,7 @@ fn match_window_appearance(name: &str, cx: &mut App) {
 }
 
 pub(crate) fn apply(name: &str, window: Option<&mut Window>, cx: &mut App) -> bool {
+    ensure_loaded(name, cx);
     let applied = apply_theme(name, window, cx);
     if applied {
         match_window_appearance(name, cx);

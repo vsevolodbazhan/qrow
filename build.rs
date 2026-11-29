@@ -1,67 +1,23 @@
-//! Records the Git commit of the build so the application can report it,
-//! and embeds the icon and version resources of the Windows executable.
+//! Embeds the icon and version resources of the Windows executable.
+//!
+//! Git commit and release metadata live in the `qrow-build-info` workspace
+//! crate, keeping Git metadata checks separate from Windows resource embedding.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=QROW_COMMIT");
     println!("cargo:rerun-if-env-changed=QROW_RELEASE_VERSION");
 
-    let release_version = std::env::var("QROW_RELEASE_VERSION")
-        .ok()
-        .filter(|version| !version.trim().is_empty())
-        .or_else(|| std::env::var("CARGO_PKG_VERSION").ok())
-        .unwrap_or_default();
-    println!(
-        "cargo:rustc-env=QROW_RELEASE_VERSION={}",
-        release_version.trim()
-    );
-    // Only builds with an explicit release version, such as those of the
-    // release workflow, check for updates. They follow the channel of that
-    // version.
-    let update_channel = match std::env::var("QROW_RELEASE_VERSION") {
-        Ok(version) if version.trim().contains("-nightly.") => "nightly",
-        Ok(version) if !version.trim().is_empty() => "stable",
-        _ => "",
-    };
-    println!("cargo:rustc-env=QROW_UPDATE_CHANNEL={update_channel}");
     // Build scripts run on the host. Select by the target, so that a cross
     // build from Linux and a native Windows build both embed the resources.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let release_version = std::env::var("QROW_RELEASE_VERSION")
+            .ok()
+            .filter(|version| !version.trim().is_empty())
+            .or_else(|| std::env::var("CARGO_PKG_VERSION").ok())
+            .unwrap_or_default();
         embed_windows_resources(release_version.trim());
     }
-
-    // A packager without Git history supplies the commit through the
-    // environment. A checkout resolves it here.
-    let commit = std::env::var("QROW_COMMIT")
-        .ok()
-        .filter(|commit| !commit.trim().is_empty())
-        .or_else(commit_from_git)
-        .unwrap_or_default();
-    println!("cargo:rustc-env=QROW_COMMIT={}", commit.trim());
-}
-
-/// The short commit of `HEAD`, or `None` outside a Git checkout.
-fn commit_from_git() -> Option<String> {
-    // Cargo must run this script again when HEAD or any reference moves.
-    for name in ["HEAD", "refs", "packed-refs"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", name])
-            && Path::new(&path).exists()
-        {
-            println!("cargo:rerun-if-changed={path}");
-        }
-    }
-    git(&["rev-parse", "--short=12", "HEAD"])
-}
-
-fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (!value.is_empty()).then_some(value)
 }
 
 /// Embeds the icon as resource 1, which GPUI loads for the window class, and

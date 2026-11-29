@@ -202,6 +202,55 @@ fn settings_metadata_and_ddl_use_postgres_names_and_comments() -> Result<()> {
 
 #[test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn read_only_sessions_reject_writes_on_the_server() -> Result<()> {
+    let mut p = profile();
+    p.read_only = true;
+    // A parameter that turns the setting off cannot override it.
+    p.parameters
+        .insert("default_transaction_read_only".into(), "off".into());
+    let error = DatabaseConnector::default()
+        .connect(&p, Secret::password("qrow-test-password"))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("default_transaction_read_only"));
+    p.parameters.clear();
+    p.parameters
+        .insert("standard_conforming_strings".into(), "off".into());
+    assert!(
+        DatabaseConnector::default()
+            .connect(&p, Secret::password("qrow-test-password"))
+            .is_err()
+    );
+    p.parameters.clear();
+    p.parameters.insert("TimeZone".into(), "UTC".into());
+    let mut session =
+        DatabaseConnector::default().connect(&p, Secret::password("qrow-test-password"))?;
+    complete(&mut *session, "SHOW default_transaction_read_only")?;
+    assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("on"));
+    complete(&mut *session, "SHOW standard_conforming_strings")?;
+    assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("on"));
+    // The session runs SQL that the Qrow check would block, so the server
+    // must reject it.
+    let table = format!("pg_read_only_{}", uuid::Uuid::new_v4().simple());
+    let error = complete(&mut *session, &format!("CREATE TABLE {table} (a int)")).unwrap_err();
+    assert!(error.is::<QueryError>(), "{error:#}");
+    assert!(
+        error.to_string().contains("read-only transaction"),
+        "{error:#}"
+    );
+    complete(&mut *session, "SELECT 1")?;
+    assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("1"));
+
+    p.read_only = false;
+    let mut writable =
+        DatabaseConnector::default().connect(&p, Secret::password("qrow-test-password"))?;
+    complete(&mut *writable, "SHOW default_transaction_read_only")?;
+    assert_eq!(writable.fetch(1)?.rows[0][0].as_deref(), Some("off"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn verifies_tls_and_rejects_wrong_passwords_databases_and_settings() -> Result<()> {
     let ca = std::fs::read(std::env::var("QROW_POSTGRES_CA")?)?;
     let mut p = profile();
@@ -483,6 +532,46 @@ fn preview_and_export_publish_rows_before_eof_and_defer_session_reuse() -> Resul
         complete(&mut *session, "SELECT 42")?;
         assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("42"));
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
+fn preview_publishes_small_prefix_before_pause() -> Result<()> {
+    let mut observer = connect();
+    let key = advisory_key();
+    complete(&mut *observer, &format!("SELECT pg_advisory_lock({key})"))?;
+    let mut session = connect();
+    complete(
+        &mut *session,
+        "CREATE FUNCTION pg_temp.preview_pause(i int, key bigint) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN IF i = 11 THEN RAISE NOTICE 'flush prefix'; PERFORM pg_advisory_lock(key); END IF; RETURN true; END $$",
+    )?;
+    session.execute(&format!(
+        "SELECT i, pg_temp.preview_pause(i, {key}) FROM generate_series(1, 11) i"
+    ))?;
+    assert_eq!(
+        wait_for_result(
+            &mut *session,
+            Some(Instant::now() + Duration::from_secs(10))
+        )?,
+        QueryState::Streaming { has_results: true }
+    );
+    let mut rows = Vec::new();
+    while rows.len() < 10 {
+        let batch = session.fetch(10 - rows.len())?.rows;
+        assert!(!batch.is_empty());
+        rows.extend(batch);
+    }
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+    assert_eq!(rows[9][0].as_deref(), Some("10"));
+    complete(&mut *observer, &format!("SELECT pg_advisory_unlock({key})"))?;
+    assert_eq!(session.fetch(10)?.rows[0][0].as_deref(), Some("11"));
+    assert!(session.fetch(10)?.rows.is_empty());
+    assert_eq!(
+        session.finish_execution()?,
+        Completion::Finished { has_results: true }
+    );
+    session.close_operation()?;
     Ok(())
 }
 

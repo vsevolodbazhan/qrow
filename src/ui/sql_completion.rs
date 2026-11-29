@@ -58,12 +58,23 @@ pub(super) enum Trigger {
     Metadata,
 }
 
+/// Cache key for the measured popup layout.
+#[derive(Clone, PartialEq)]
+struct LayoutKey {
+    editor_font: SharedString,
+    ui_font: SharedString,
+    ui_scale: u32,
+    min_width: Pixels,
+}
+
 /// The open popup.
 pub(super) struct CompletionPopup {
     tab: Uuid,
     profile: Uuid,
+    text_revision: u64,
+    cursor: usize,
     request: Request,
-    completion: Completion,
+    completion: Rc<Completion>,
     /// Whether the connection reads metadata at all.
     browses: bool,
     /// Whether the window holds the cache of the connection.
@@ -80,6 +91,8 @@ pub(super) struct CompletionPopup {
     /// filters out the longest names does not make the list narrower, so
     /// the details box beside it stays in place.
     width: Cell<Pixels>,
+    /// Cached row widths and truncation layout for the current completion list.
+    layout: RefCell<Option<(LayoutKey, Rc<Layout>)>>,
 }
 
 /// The Markdown state of a description, kept while its text stays the same.
@@ -213,6 +226,15 @@ impl Qrow {
 
     /// Finds the suggestions for the cursor of the active tab again.
     pub(super) fn update_completion(&mut self, trigger: Trigger, cx: &mut Context<Self>) {
+        self.update_completion_inner(trigger, None, cx);
+    }
+
+    fn update_completion_inner(
+        &mut self,
+        trigger: Trigger,
+        precomputed: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
         let tab = &self.tabs[self.active];
         let tab_id = tab.saved.id;
         if trigger != Trigger::Open
@@ -224,6 +246,27 @@ impl Qrow {
             self.close_completion(cx);
             return;
         }
+        let (text_revision, cursor, selection_empty) = {
+            let editor = tab.input.read(cx);
+            (
+                editor.text_revision(),
+                editor.cursor(),
+                editor.selected_range().is_empty(),
+            )
+        };
+        // The editor notifies also when nothing that the popup follows
+        // changed, for example when the caret blinks. Skip flattening and
+        // lexing the SQL completely in that case.
+        if trigger == Trigger::Edit
+            && selection_empty
+            && self.completion.as_ref().is_some_and(|popup| {
+                popup.tab == tab_id
+                    && popup.text_revision == text_revision
+                    && popup.cursor == cursor
+            })
+        {
+            return;
+        }
         let Some(profile) = tab
             .saved
             .profile
@@ -233,7 +276,9 @@ impl Qrow {
             self.close_completion(cx);
             return;
         };
-        let Some(request) = self.completion_request(profile.database_type, cx) else {
+        let Some(request) =
+            precomputed.or_else(|| self.completion_request(profile.database_type, cx))
+        else {
             self.close_completion(cx);
             return;
         };
@@ -245,7 +290,11 @@ impl Qrow {
                 .as_ref()
                 .is_some_and(|popup| popup.request == request)
         {
-            self.completion = previous;
+            if let Some(mut popup) = previous {
+                popup.text_revision = text_revision;
+                popup.cursor = cursor;
+                self.completion = Some(popup);
+            }
             return;
         }
         // The popup follows one name. Typing past it, or moving the cursor
@@ -325,8 +374,10 @@ impl Qrow {
         self.completion = Some(CompletionPopup {
             tab: tab_id,
             profile: profile.id,
+            text_revision,
+            cursor,
             request,
-            completion,
+            completion: Rc::new(completion),
             browses,
             loaded,
             read,
@@ -335,6 +386,7 @@ impl Qrow {
             requested,
             description: RefCell::new(description),
             width: Cell::new(width),
+            layout: RefCell::new(None),
         });
         cx.notify();
     }
@@ -504,10 +556,10 @@ impl Qrow {
             }
             return;
         }
-        if !self.completion_fits(cx) {
+        let Some(request) = self.completion_fits(cx) else {
             return;
-        }
-        self.update_completion(Trigger::Open, cx);
+        };
+        self.update_completion_inner(Trigger::Open, Some(request), cx);
         // Tab opens only a list with names, or with a read for them,
         // including the first load of the cache and the Refresh of a
         // connection that Qrow never read. A connection with Refresh off
@@ -532,21 +584,18 @@ impl Qrow {
     /// nothing selected, not in the indent of its line, and not right
     /// before a name, in a tab with a connection. A connection with
     /// Refresh off fits too, so that Tab tells how to get suggestions.
-    fn completion_fits(&mut self, cx: &App) -> bool {
+    fn completion_fits(&mut self, cx: &App) -> Option<Request> {
         let tab = &self.tabs[self.active];
         if !tab.input.read(cx).selected_range().is_empty() {
-            return false;
+            return None;
         }
-        let Some(profile) = tab
+        let profile = tab
             .saved
             .profile
-            .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
-        else {
-            return false;
-        };
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))?;
         let database_type = profile.database_type;
         self.completion_request(database_type, cx)
-            .is_some_and(|request| {
+            .filter(|request| {
                 !request.indents
                     && (!request.prefix.is_empty()
                         || request.column_start
@@ -651,8 +700,8 @@ impl Qrow {
         if tab.saved.profile == Some(profile) && self.settings.editor_autocomplete {
             let input = tab.input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
-            if self.completion_fits(cx) {
-                self.update_completion(Trigger::Open, cx);
+            if let Some(request) = self.completion_fits(cx) {
+                self.update_completion_inner(Trigger::Open, Some(request), cx);
                 started = self
                     .active_completion()
                     .filter(|popup| popup.profile == profile)
@@ -762,7 +811,23 @@ impl Qrow {
     /// grows to fit the longest name and its label. In a row that does not
     /// fit, the name keeps its room: the label is cut, or hidden when less
     /// than `MIN_LABEL` is left, and then the name is cut.
-    fn completion_layout(&self, popup: &CompletionPopup, window: &mut Window, cx: &App) -> Layout {
+    fn completion_layout(
+        &self,
+        popup: &CompletionPopup,
+        window: &mut Window,
+        cx: &App,
+    ) -> Rc<Layout> {
+        let key = LayoutKey {
+            editor_font: self.settings.editor_font_family.clone().into(),
+            ui_font: cx.theme().font_family.clone(),
+            ui_scale: self.settings.ui_scale.to_bits(),
+            min_width: popup.width.get(),
+        };
+        if let Some((cached_key, cached_layout)) = popup.layout.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_layout.clone();
+        }
         let names = self.completion_font(cx);
         let labels = font(cx.theme().font_family.clone());
         let name_size = self.ui_px(13.);
@@ -805,7 +870,13 @@ impl Qrow {
                 }
             })
             .unzip();
-        Layout { width, labels, cut }
+        let layout = Rc::new(Layout { width, labels, cut });
+        let stored_key = LayoutKey {
+            min_width: width,
+            ..key
+        };
+        *popup.layout.borrow_mut() = Some((stored_key, layout.clone()));
+        layout
     }
 
     fn completion_body(&self, popup: &CompletionPopup) -> Body {
@@ -851,7 +922,7 @@ impl Qrow {
     fn completion_list(
         &self,
         popup: &CompletionPopup,
-        layout: &Layout,
+        layout: &Rc<Layout>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1031,16 +1102,15 @@ impl Qrow {
     fn completion_rows(
         &self,
         popup: &CompletionPopup,
-        layout: &Layout,
+        layout: &Rc<Layout>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let count = popup.completion.items.len();
         let row_height = self.ui_px(ROW_HEIGHT);
-        let items: Vec<Item> = popup.completion.items.clone();
+        let completion = popup.completion.clone();
+        let layout = layout.clone();
         let selected = popup.selected;
-        let cut = layout.cut.clone();
-        let labels = layout.labels.clone();
         let qrow = cx.entity().downgrade();
         let names_font = SharedString::from(self.settings.editor_font_family.clone());
         let scale = self.settings.ui_scale;
@@ -1048,11 +1118,11 @@ impl Qrow {
             range
                 .map(|index| {
                     completion_row(
-                        &items[index],
+                        &completion.items[index],
                         index,
                         index == selected,
-                        cut[index],
-                        labels[index],
+                        layout.cut[index],
+                        layout.labels[index],
                         &names_font,
                         scale,
                         qrow.clone(),
@@ -1239,7 +1309,7 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let item = popup.completion.items.get(popup.selected)?;
-        let dbt = self.dbt_lookups().remove(&popup.profile);
+        let dbt = self.dbt_lookup(popup.profile);
         let details = DetailsBox::of(item, layout, popup.selected, dbt.as_deref())?;
         let description = details
             .description
@@ -1319,11 +1389,12 @@ impl Qrow {
 /// `<`, or `:`, so long names and types break between their parts. A part
 /// wider than `width` breaks between its characters.
 fn part_lines(text: &str, width: Pixels, mut measure: impl FnMut(&str) -> Pixels) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation as _;
     let mut parts = Vec::new();
     let mut start = 0;
-    for (index, c) in text.char_indices() {
-        if matches!(c, '_' | '.' | ',' | '<' | ':') {
-            let end = index + c.len_utf8();
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if matches!(grapheme, "_" | "." | "," | "<" | ":") {
+            let end = index + grapheme.len();
             parts.push(&text[start..end]);
             start = end;
         }
@@ -1341,13 +1412,24 @@ fn part_lines(text: &str, width: Pixels, mut measure: impl FnMut(&str) -> Pixels
             lines.push(std::mem::take(&mut line));
             line = part.to_owned();
         }
-        // A part that alone is wider than the box breaks between characters.
-        while measure(&line) > width && line.chars().count() > 1 {
-            let mut cut = line.len();
-            while cut > 0 && measure(&line[..cut]) > width {
-                cut = line[..cut].char_indices().last().map_or(0, |(i, _)| i);
+        // A part that alone is wider than the box breaks between grapheme clusters.
+        while measure(&line) > width {
+            let mut offsets: Vec<usize> = line.grapheme_indices(true).map(|(i, _)| i).collect();
+            if offsets.len() <= 1 {
+                break;
             }
-            let cut = cut.max(line.chars().next().map_or(1, char::len_utf8));
+            offsets.push(line.len());
+            let mut lo = 1usize;
+            let mut hi = offsets.len() - 1;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if measure(&line[..offsets[mid]]) <= width {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let cut = offsets[lo];
             lines.push(line[..cut].to_owned());
             line = line[cut..].to_owned();
         }
@@ -1715,6 +1797,26 @@ mod tests {
         assert_eq!(
             part_lines("abcdefghij_k", px(4.), measure),
             ["abcd", "efgh", "ij_k"]
+        );
+        // Joined emoji (single grapheme cluster) are never split across lines.
+        let emoji = "👩‍❤️‍👨";
+        let emoji_measure = |text: &str| {
+            use unicode_segmentation::UnicodeSegmentation as _;
+            px(text.graphemes(true).count() as f32 * 2.)
+        };
+        assert_eq!(
+            part_lines(&format!("a{emoji}b"), px(4.), emoji_measure),
+            [format!("a{emoji}"), "b".to_owned()]
+        );
+        assert_eq!(part_lines(emoji, px(1.), emoji_measure), [emoji]);
+        // Combining marks attached to a separator are not split onto the next line.
+        let grapheme_measure = |text: &str| {
+            use unicode_segmentation::UnicodeSegmentation as _;
+            px(text.graphemes(true).count() as f32)
+        };
+        assert_eq!(
+            part_lines("abc_\u{0301}d", px(4.), grapheme_measure),
+            ["abc_\u{0301}", "d"]
         );
     }
 

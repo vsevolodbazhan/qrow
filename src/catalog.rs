@@ -221,7 +221,7 @@ pub struct Relation {
     #[serde(skip)]
     pub error_id: Option<Uuid>,
     /// `None` until Qrow reads the columns. Columns are in table order.
-    pub columns: Option<Vec<CatalogColumn>>,
+    pub columns: Option<Arc<[CatalogColumn]>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -412,16 +412,24 @@ impl Catalog {
         else {
             return;
         };
-        for (name, node) in relations.iter_mut() {
-            if relation.is_some_and(|relation| relation != name) {
-                continue;
-            }
+        let apply = |name: &str,
+                     node: &mut Arc<Relation>,
+                     columns: &mut BTreeMap<String, Vec<CatalogColumn>>| {
             let node = Arc::make_mut(node);
-            node.columns = Some(columns.remove(name).unwrap_or_default());
+            node.columns = Some(columns.remove(name).unwrap_or_default().into());
             node.fetched_at = Some(at);
             node.error = None;
             node.error_member = None;
             node.error_id = None;
+        };
+        if let Some(target) = relation {
+            if let Some(node) = relations.get_mut(target) {
+                apply(target, node, &mut columns);
+            }
+            return;
+        }
+        for (name, node) in relations.iter_mut() {
+            apply(name, node, &mut columns);
         }
     }
 
@@ -562,9 +570,11 @@ pub fn parse_relations(
             if relation.is_some_and(|relation| !name.eq_ignore_ascii_case(relation)) {
                 return None;
             }
-            let kind = if text(row, kind_index)
-                .is_some_and(|kind| kind.to_ascii_uppercase().contains("VIEW"))
-            {
+            let kind = if text(row, kind_index).is_some_and(|kind| {
+                kind.as_bytes()
+                    .windows(4)
+                    .any(|w| w.eq_ignore_ascii_case(b"view"))
+            }) {
                 RelationKind::View
             } else {
                 RelationKind::Table
@@ -605,12 +615,12 @@ pub fn parse_columns(
         if relation.is_some_and(|relation| !owner.eq_ignore_ascii_case(relation)) {
             continue;
         }
-        let owner = relation.map_or_else(|| owner.to_owned(), str::to_owned);
+        let owner_key = relation.unwrap_or(owner);
         let position = position_index
             .and_then(|index| text(row, index))
             .and_then(|value| value.parse().ok())
             .unwrap_or(i64::MAX);
-        grouped.entry(owner).or_default().push((
+        let entry = (
             position,
             row_index,
             CatalogColumn {
@@ -618,7 +628,12 @@ pub fn parse_columns(
                 data_type: text(row, type_index).unwrap_or_default().to_owned(),
                 comment: comment_index.and_then(|index| text(row, index).map(str::to_owned)),
             },
-        ));
+        );
+        if let Some(list) = grouped.get_mut(owner_key) {
+            list.push(entry);
+        } else {
+            grouped.insert(owner_key.to_owned(), vec![entry]);
+        }
     }
     Ok(grouped
         .into_iter()

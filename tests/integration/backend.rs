@@ -757,10 +757,10 @@ fn catalog_reads_exact_schemas_relations_and_columns() -> Result<()> {
         );
         let view: Vec<_> = catalog
             .relation(&schema, "recent")
-            .and_then(|relation| relation.columns.clone())
+            .and_then(|relation| relation.columns.as_deref())
             .context("No view columns")?
-            .into_iter()
-            .map(|c| c.name)
+            .iter()
+            .map(|c| c.name.clone())
             .collect();
         assert_eq!(view, ["id"]);
 
@@ -770,10 +770,10 @@ fn catalog_reads_exact_schemas_relations_and_columns() -> Result<()> {
         let catalog = refresh(Scope::Relation(schema.clone(), "orders".into()))?;
         let names: Vec<_> = catalog
             .relation(&schema, "orders")
-            .and_then(|relation| relation.columns.clone())
+            .and_then(|relation| relation.columns.as_deref())
             .context("No columns")?
-            .into_iter()
-            .map(|c| c.name)
+            .iter()
+            .map(|c| c.name.clone())
             .collect();
         ensure!(names.contains(&"currency".to_owned()), "{names:?}");
 

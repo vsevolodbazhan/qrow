@@ -225,6 +225,29 @@ impl Qrow {
         ))
     }
 
+    /// The dbt lookup of one connection, reusing the per-profile cache without
+    /// rebuilding lookups for unrelated connections.
+    pub(super) fn dbt_lookup(&self, profile_id: Uuid) -> Option<Rc<DbtLookup>> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)?;
+        let project = profile.dbt.as_ref()?;
+        let index = self.dbt.state(profile.id)?.index.clone()?;
+        let exact = profile.database_type == crate::model::DatabaseType::Postgres;
+        let mut cache = self.dbt.lookups.borrow_mut();
+        if let Some((cached_project, cached_exact, lookup)) = cache.get(&profile.id)
+            && cached_project == project
+            && *cached_exact == exact
+            && Arc::ptr_eq(&lookup.index, &index)
+        {
+            return Some(lookup.clone());
+        }
+        let lookup = Rc::new(DbtLookup::new(index, project, exact));
+        cache.insert(profile.id, (project.clone(), exact, lookup.clone()));
+        Some(lookup)
+    }
+
     /// The dbt resources of the tables of each connection with a dbt index.
     /// A lookup is made again only when its index, project, or match mode
     /// changes.
@@ -286,9 +309,46 @@ impl Qrow {
         .detach();
     }
 
-    /// What the dbt page shows about the manifest in the form.
-    fn dbt_view(&self, form: &ProfileEditor, cx: &App) -> DbtView {
+    /// What the dbt page shows about the manifest in the form, cached while
+    /// form fields, saved dbt settings, manifest index, and catalog remain unchanged.
+    fn dbt_view(&self, form: &ProfileEditor, cx: &App) -> Rc<DbtView> {
         let profile = form.profile.id;
+        let manifest_rev = form.dbt.manifest.read(cx).text_revision();
+        let rules_rev = form.dbt.rules.read(cx).text_revision();
+        let saved_manifest = self
+            .profiles
+            .iter()
+            .find(|candidate| candidate.id == profile)
+            .and_then(|profile| profile.dbt.as_ref())
+            .map(|dbt| dbt.manifest.clone());
+        let dbt_state = self.dbt.state(profile);
+        let index = dbt_state.and_then(|state| state.index.clone());
+        let parsing = dbt_state.is_some_and(|state| state.parsing);
+        let error = dbt_state
+            .and_then(|state| state.error.as_ref())
+            .map(ToString::to_string);
+        let catalog = self.catalog.catalog_arc(profile);
+        let browses = self
+            .profiles
+            .iter()
+            .find(|candidate| candidate.id == profile)
+            .is_some_and(|profile| profile.catalog.browses());
+        let key = DbtViewKey {
+            profile,
+            manifest_rev,
+            rules_rev,
+            saved_manifest,
+            index,
+            parsing,
+            error,
+            catalog,
+            browses,
+        };
+        if let Some((cached_key, cached_view)) = form.dbt.view_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_view.clone();
+        }
         let typed = expand_home(form.dbt.manifest.read(cx).value().trim());
         // The form shows the state of the saved manifest only while the
         // field still has its path.
@@ -317,12 +377,14 @@ impl Qrow {
             }),
             _ => None,
         };
-        DbtView {
+        let view = Rc::new(DbtView {
             saved: saved.is_some(),
             status,
             parsing,
             matches,
-        }
+        });
+        *form.dbt.view_cache.borrow_mut() = Some((key, view.clone()));
+        view
     }
 
     /// The dbt project of the connection: the manifest, its refresh, the
@@ -336,7 +398,7 @@ impl Qrow {
         let automatic = refresh_choice(&form.dbt.refresh, cx) == DbtRefresh::Automatic;
         // The Manifest and Schema Mapping fields share one view, because
         // matching reads every resource of the manifest.
-        let view = Rc::new(self.dbt_view(form, cx));
+        let view = self.dbt_view(form, cx);
         let manifest_view = view.clone();
         let project = SettingGroup::new()
             .item(connection_row(
@@ -698,11 +760,12 @@ impl DbtLookup {
         let description = match column {
             None => entry.description.as_ref(),
             Some(column) => {
+                let lowered = (!self.exact).then(|| column.to_lowercase());
                 let same = |name: &str| {
-                    if self.exact {
-                        name == column
+                    if let Some(lowered) = lowered.as_deref() {
+                        name.to_lowercase() == lowered
                     } else {
-                        name.to_lowercase() == column.to_lowercase()
+                        name == column
                     }
                 };
                 let mut matches = entry.columns.iter().filter(|c| same(&c.name));
@@ -789,21 +852,28 @@ pub(super) fn summary(text: &str, limit: usize) -> (String, bool) {
     let paragraph = text.split("\n\n").next().unwrap_or_default();
     let words: Vec<&str> = paragraph.split_whitespace().collect();
     let mut summary = String::new();
-    let mut taken = 0;
+    let mut char_count = 0usize;
+    let mut taken = 0usize;
     // The length and the word count of the longest part that is complete
     // Markdown.
     let mut complete = (0, 0);
+    let mut md = MarkdownOpen::default();
     for word in &words {
-        let length = summary.chars().count() + usize::from(taken > 0) + word.chars().count();
+        let word_chars = word.chars().count();
+        let added_space = usize::from(taken > 0);
+        let length = char_count + added_space + word_chars;
         if length > limit {
             break;
         }
         if taken > 0 {
             summary.push(' ');
+            md.feed(" ");
         }
         summary.push_str(word);
+        md.feed(word);
+        char_count = length;
         taken += 1;
-        if !markdown_open(&summary) {
+        if !md.is_open() {
             complete = (summary.len(), taken);
         }
     }
@@ -831,56 +901,112 @@ pub(super) fn summary(text: &str, limit: usize) -> (String, bool) {
     (summary, cut)
 }
 
-/// Whether `text` ends inside a code span, a link, or strong text.
-fn markdown_open(text: &str) -> bool {
-    // The length of the backtick run that opened the code span.
-    let mut code: Option<usize> = None;
-    let mut strong = false;
-    // In the text of a link, then in its target.
-    let (mut link_text, mut link_target) = (false, false);
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '`' => {
-                let mut run = 1;
-                while chars.peek() == Some(&'`') {
-                    chars.next();
-                    run += 1;
+/// Incremental tracker for whether text currently ends inside a code span,
+/// a link, or strong text.
+#[derive(Default)]
+struct MarkdownOpen {
+    code: Option<usize>,
+    strong: bool,
+    link_text: bool,
+    link_target: bool,
+    escaped: bool,
+}
+
+impl MarkdownOpen {
+    fn feed(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        if self.escaped {
+            if chars.next().is_some() {
+                self.escaped = false;
+            } else {
+                return;
+            }
+        }
+        while let Some(c) = chars.next() {
+            match c {
+                '`' => {
+                    let mut run = 1;
+                    while chars.peek() == Some(&'`') {
+                        chars.next();
+                        run += 1;
+                    }
+                    // Only a run of the same length closes a code span.
+                    self.code = match self.code {
+                        None => Some(run),
+                        Some(open) if open == run => None,
+                        open => open,
+                    };
                 }
-                // Only a run of the same length closes a code span.
-                code = match code {
-                    None => Some(run),
-                    Some(open) if open == run => None,
-                    open => open,
-                };
+                _ if self.code.is_some() => {}
+                '\\' => {
+                    if chars.next().is_none() {
+                        self.escaped = true;
+                    }
+                }
+                // Double underscores are common in identifiers, such as
+                // silver__orders, where they are not emphasis.
+                '*' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    self.strong = !self.strong;
+                }
+                '[' if !self.link_target => self.link_text = true,
+                ']' if self.link_text => {
+                    self.link_text = false;
+                    self.link_target = chars.peek() == Some(&'(');
+                }
+                ')' if self.link_target => self.link_target = false,
+                _ => {}
             }
-            _ if code.is_some() => {}
-            '\\' => {
-                chars.next();
-            }
-            // Double underscores are common in identifiers, such as
-            // silver__orders, where they are not emphasis.
-            '*' if chars.peek() == Some(&'*') => {
-                chars.next();
-                strong = !strong;
-            }
-            '[' if !link_target => link_text = true,
-            ']' if link_text => {
-                link_text = false;
-                link_target = chars.peek() == Some(&'(');
-            }
-            ')' if link_target => link_target = false,
-            _ => {}
         }
     }
-    code.is_some() || strong || link_text || link_target
+
+    fn is_open(&self) -> bool {
+        self.code.is_some() || self.strong || self.link_text || self.link_target
+    }
 }
+
+struct DbtViewKey {
+    profile: Uuid,
+    manifest_rev: u64,
+    rules_rev: u64,
+    saved_manifest: Option<String>,
+    index: Option<Arc<crate::dbt::Index>>,
+    parsing: bool,
+    error: Option<String>,
+    catalog: Option<Arc<crate::catalog::Catalog>>,
+    browses: bool,
+}
+
+fn option_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl PartialEq for DbtViewKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.manifest_rev == other.manifest_rev
+            && self.rules_rev == other.rules_rev
+            && self.saved_manifest == other.saved_manifest
+            && option_arc_ptr_eq(&self.index, &other.index)
+            && self.parsing == other.parsing
+            && self.error == other.error
+            && option_arc_ptr_eq(&self.catalog, &other.catalog)
+            && self.browses == other.browses
+    }
+}
+
+impl Eq for DbtViewKey {}
 
 /// The dbt fields of Connection Settings.
 pub(super) struct DbtForm {
     pub(super) manifest: Entity<InputState>,
     pub(super) refresh: connection_form::ChoiceSelect,
     pub(super) rules: Entity<TextareaState>,
+    view_cache: std::cell::RefCell<Option<(DbtViewKey, Rc<DbtView>)>>,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -914,16 +1040,25 @@ impl DbtForm {
                         .unwrap_or_default(),
                 )
         });
-        // The status and the match summary follow the fields.
+        // The status and the match summary follow the fields, including IME commits
+        // while skipping caret-blink notifications.
+        let mut last_manifest_rev = manifest.read(cx).text_revision();
+        let mut last_rules_rev = rules.read(cx).text_revision();
         let subscriptions = vec![
-            cx.subscribe(
-                &manifest,
-                |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
-            ),
-            cx.subscribe(
-                &rules,
-                |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
-            ),
+            cx.observe(&manifest, move |_, input, cx| {
+                let rev = input.read(cx).text_revision();
+                if rev != last_manifest_rev {
+                    last_manifest_rev = rev;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&rules, move |_, input, cx| {
+                let rev = input.read(cx).text_revision();
+                if rev != last_rules_rev {
+                    last_rules_rev = rev;
+                    cx.notify();
+                }
+            }),
             cx.subscribe(
                 &refresh,
                 |_, _, _: &gpui_kit::component::select::SelectEvent<SearchableVec<String>>, cx| {
@@ -935,6 +1070,7 @@ impl DbtForm {
             manifest,
             refresh,
             rules,
+            view_cache: std::cell::RefCell::new(None),
             _subscriptions: subscriptions,
         }
     }

@@ -859,6 +859,15 @@ impl Qrow {
                     success: false,
                     content: json!({"version": 1, "error": error}),
                 })?;
+            // Blocked SQL never asks for approval.
+            if let Some(profile) = self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == args.connection_id)
+                && let Err(error) = profile.check_read_only(&plan.sql)
+            {
+                return Err(failure("read_only_connection", error.to_string()));
+            }
             if self
                 .thread_run(&call.thread_id)
                 .is_some_and(|run| run.pending_query.is_some())

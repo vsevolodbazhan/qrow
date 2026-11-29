@@ -154,3 +154,8 @@ as one unit.
   and line-height changes snap to their new size. Reduced motion and zero
   duration settle immediately. Keyed transitions reverse from their current
   height and stop requesting frames when settled.
+- `src/input/base/state.rs`: `InputBaseState::text_revision` returns a counter
+  that increases whenever the text changes, including `default_value`,
+  `set_value`, `replace_all`, undo/redo, and IME edits, and stays unchanged on
+  cursor moves and caret blinks. Qrow uses it to skip repeated O(N) text
+  comparisons and re-indexing in statement highlighting and SQL autocomplete.

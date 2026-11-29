@@ -10,18 +10,18 @@ const BACKGROUND_INDEX_BYTES: usize = 64 * 1024;
 
 /// The statements of one text of the editor.
 struct Indexed {
-    text: Rope,
+    revision: u64,
     database_type: DatabaseType,
     sql: String,
     statements: StatementIndex,
 }
 
 impl Indexed {
-    fn new(text: Rope, database_type: DatabaseType) -> Self {
+    fn new(revision: u64, text: Rope, database_type: DatabaseType) -> Self {
         let sql = text.to_string();
         let statements = StatementIndex::new_for(&sql, database_type);
         Self {
-            text,
+            revision,
             database_type,
             sql,
             statements,
@@ -38,9 +38,13 @@ impl Indexed {
 #[derive(Default)]
 struct State {
     index: Option<Indexed>,
-    /// The text and dialect that index on a background thread, with its task.
-    /// An edit or dialect change replaces it; a cursor move or caret blink waits for it.
-    indexing: Option<(Rope, DatabaseType, Task<()>)>,
+    /// The text revision and dialect that index on a background thread, with
+    /// its task. An edit or dialect change replaces it; a cursor move or a
+    /// caret blink waits for it.
+    indexing: Option<(u64, DatabaseType, Task<()>)>,
+    /// The last `(text_revision, dialect, selected_range)` that updated the
+    /// tint, so caret blinks and unrelated notifications exit in O(1).
+    last_seen: Option<(u64, DatabaseType, Range<usize>)>,
 }
 
 /// Tints the statement that Run uses when nothing is selected, and keeps the
@@ -61,61 +65,86 @@ pub(super) fn track(
             .map_or(initial_database_type, |tab| {
                 this.tab_database_type(tab.saved.profile)
             });
-        let (text, selection) = {
+        let (revision, selection, text_len) = {
             let editor = input.read(cx);
-            (editor.text().clone(), editor.selected_range())
+            (
+                editor.text_revision(),
+                editor.selected_range(),
+                editor.text().len(),
+            )
         };
+        {
+            let borrowed = state.borrow();
+            if borrowed
+                .last_seen
+                .as_ref()
+                .is_some_and(|(rev, dialect, sel)| {
+                    *rev == revision && *dialect == database_type && *sel == selection
+                })
+                && (borrowed.indexing.is_none() || !selection.is_empty())
+            {
+                return;
+            }
+        }
         let target = if !selection.is_empty() {
+            state.borrow_mut().last_seen = Some((revision, database_type, selection));
             None
         } else {
             let current = state.borrow().index.as_ref().is_some_and(|indexed| {
-                indexed.text == text && indexed.database_type == database_type
+                indexed.revision == revision && indexed.database_type == database_type
             });
-            if !current && text.len() > BACKGROUND_INDEX_BYTES {
+            if !current && text_len > BACKGROUND_INDEX_BYTES {
                 // The tint stays until the index of this text is ready. The
                 // editor then notifies, and this observer runs again.
                 let mut pending = state.borrow_mut();
                 if pending
                     .indexing
                     .as_ref()
-                    .is_some_and(|(indexing, dialect, _)| {
-                        *indexing == text && *dialect == database_type
+                    .is_some_and(|(indexing_rev, dialect, _)| {
+                        *indexing_rev == revision && *dialect == database_type
                     })
                 {
                     return;
                 }
+                let text = input.read(cx).text().clone();
                 let finished = state.clone();
                 let input = input.downgrade();
-                let indexing = text.clone();
                 let task = cx.spawn(async move |_, cx| {
                     let indexed = cx
-                        .background_spawn(async move { Indexed::new(text, database_type) })
+                        .background_spawn(
+                            async move { Indexed::new(revision, text, database_type) },
+                        )
                         .await;
                     {
                         let mut state = finished.borrow_mut();
                         if state
                             .indexing
                             .as_ref()
-                            .is_some_and(|(indexing, dialect, _)| {
-                                *indexing == indexed.text && *dialect == indexed.database_type
+                            .is_some_and(|(indexing_rev, dialect, _)| {
+                                *indexing_rev == indexed.revision
+                                    && *dialect == indexed.database_type
                             })
-                            && let Some((_, _, task)) = state.indexing.take()
                         {
-                            // This task runs now, so it must not cancel itself.
-                            task.detach();
+                            if let Some((_, _, task)) = state.indexing.take() {
+                                // This task runs now, so it must not cancel itself.
+                                task.detach();
+                            }
+                            state.index = Some(indexed);
+                            state.last_seen = None;
                         }
-                        state.index = Some(indexed);
                     }
                     let _ = input.update(cx, |_, cx| cx.notify());
                 });
-                pending.indexing = Some((indexing, database_type, task));
+                pending.indexing = Some((revision, database_type, task));
                 return;
             }
             let mut state = state.borrow_mut();
             if !current {
                 state.indexing = None;
-                state.index = Some(Indexed::new(text, database_type));
+                let text = input.read(cx).text().clone();
+                state.index = Some(Indexed::new(revision, text, database_type));
             }
+            state.last_seen = Some((revision, database_type, selection.clone()));
             state
                 .index
                 .as_ref()
