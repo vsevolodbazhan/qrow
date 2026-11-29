@@ -1194,7 +1194,7 @@ fn the_read_only_switch_saves_and_clears_the_setting(cx: &mut TestAppContext) {
         );
         assert_eq!(
             label(window, "setting-help-Read-only").as_deref(),
-            Some("Blocks SQL that writes and makes the session read-only.")
+            Some("Runs only SQL that reads data.")
         );
     });
     fill_connection(&app, cx, "Reporting");

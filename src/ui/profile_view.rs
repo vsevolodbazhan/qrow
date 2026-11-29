@@ -430,11 +430,7 @@ impl Qrow {
             .item(connection_row(
                 qrow,
                 "Read-only",
-                if postgres {
-                    "Blocks SQL that writes and makes the session read-only."
-                } else {
-                    "Blocks SQL that can change data or schema."
-                },
+                "Runs only SQL that reads data.",
                 &["read-only", "readonly", "write", "safe", "production"],
                 false,
                 |_, form, _, cx| {
