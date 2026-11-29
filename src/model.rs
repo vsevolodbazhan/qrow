@@ -1229,8 +1229,7 @@ impl Profile {
     }
 
     /// The session parameter that would change a Postgres setting that a
-    /// read-only connection keeps. See
-    /// [`PROTECTED_SETTINGS`](crate::sql::read_only::PROTECTED_SETTINGS).
+    /// read-only connection keeps (see `sql::read_only::PROTECTED_SETTINGS`).
     pub fn read_only_parameter(&self) -> Option<&str> {
         if !self.read_only || self.database_type != DatabaseType::Postgres {
             return None;
