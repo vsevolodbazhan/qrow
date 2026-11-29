@@ -185,7 +185,12 @@ impl DbtWorker {
         let write_active = Arc::new(std::sync::Mutex::new(true));
         let changes = tx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event {
+            if let Ok(event) = event
+                && !matches!(
+                    event.kind,
+                    notify::EventKind::Access(_) | notify::EventKind::Other
+                )
+            {
                 let _ = changes.send(Command::Changed(event.paths));
             }
         })
@@ -283,21 +288,26 @@ struct Runner {
 
 impl Runner {
     fn run(mut self) {
+        let mut pending: Option<Command> = None;
         loop {
-            let next = self.due.values().map(|due| due.at).min();
-            let command = match next {
-                Some(at) => match self
-                    .rx
-                    .recv_timeout(at.saturating_duration_since(Instant::now()))
-                {
-                    Ok(command) => Some(command),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                },
-                None => match self.rx.recv() {
-                    Ok(command) => Some(command),
-                    Err(_) => return,
-                },
+            let command = if let Some(command) = pending.take() {
+                Some(command)
+            } else {
+                let next = self.due.values().map(|due| due.at).min();
+                match next {
+                    Some(at) => match self
+                        .rx
+                        .recv_timeout(at.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(command) => Some(command),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    },
+                    None => match self.rx.recv() {
+                        Ok(command) => Some(command),
+                        Err(_) => return,
+                    },
+                }
             };
             match command {
                 Some(Command::Configure(uses)) => self.configure(uses),
@@ -312,7 +322,24 @@ impl Runner {
                         );
                     }
                 }
-                Some(Command::Changed(paths)) => self.changed(paths),
+                Some(Command::Changed(paths)) => {
+                    let mut touched_any = self.mark_changed(&paths);
+                    // Drain any queued watcher bursts before re-syncing watches once.
+                    while let Ok(next_cmd) = self.rx.try_recv() {
+                        match next_cmd {
+                            Command::Changed(more) => {
+                                touched_any |= self.mark_changed(&more);
+                            }
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if touched_any {
+                        self.sync_watches();
+                    }
+                }
                 Some(Command::Shutdown) => return,
                 None => self.refresh_due(),
             }
@@ -452,8 +479,16 @@ impl Runner {
         }
     }
 
-    /// A change in a watched folder. The manifest is due after it settles.
+    #[cfg(test)]
     fn changed(&mut self, paths: Vec<PathBuf>) {
+        if self.mark_changed(&paths) {
+            self.sync_watches();
+        }
+    }
+
+    /// Record a change in a watched folder. Returns whether any manifest was
+    /// touched, so the caller can re-sync watches once after a burst.
+    fn mark_changed(&mut self, paths: &[PathBuf]) -> bool {
         let at = Instant::now() + self.settle;
         let mut touched_any = false;
         for (key, slot) in &self.manifests {
@@ -473,10 +508,7 @@ impl Runner {
                 self.due.insert(key.clone(), Due { at, forced });
             }
         }
-        // A new folder or a new link target needs other watches.
-        if touched_any {
-            self.sync_watches();
-        }
+        touched_any
     }
 
     fn refresh_due(&mut self) {

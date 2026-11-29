@@ -288,6 +288,28 @@ fn is_word(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.eq_ignore_ascii_case(word))
 }
 
+/// Binary search over a sorted slice of ASCII-uppercase keywords.
+fn is_sorted_word(text: &str, words: &[&str]) -> bool {
+    if !text.is_ascii() {
+        return false;
+    }
+    words
+        .binary_search_by(|word| {
+            let mut a = word.bytes();
+            let mut b = text.bytes().map(|byte| byte.to_ascii_uppercase());
+            loop {
+                match (a.next(), b.next()) {
+                    (Some(x), Some(y)) if x == y => {}
+                    (Some(x), Some(y)) => return x.cmp(&y),
+                    (None, None) => return std::cmp::Ordering::Equal,
+                    (None, Some(_)) => return std::cmp::Ordering::Less,
+                    (Some(_), None) => return std::cmp::Ordering::Greater,
+                }
+            }
+        })
+        .is_ok()
+}
+
 /// A token of the statement, with its range in the whole SQL text.
 struct Token<'a> {
     range: Range<usize>,
@@ -491,7 +513,8 @@ fn sources(tokens: &[Token], database_type: DatabaseType) -> Vec<Source> {
             .and_then(|token| name_part(token.text, token.kind, database_type))
             .filter(|_| parts.is_empty() || significant[index - 1].text == ".")
         {
-            if significant[index].kind == Kind::Plain && is_word(significant[index].text, &RESERVED)
+            if significant[index].kind == Kind::Plain
+                && is_sorted_word(significant[index].text, &RESERVED)
             {
                 break;
             }
@@ -522,7 +545,7 @@ fn sources(tokens: &[Token], database_type: DatabaseType) -> Vec<Source> {
                 !(token.kind == Kind::Plain
                     && (is_word(token.text, &NOT_ALIAS)
                         || is_word(token.text, &CLAUSE_WORDS)
-                        || is_word(token.text, &RESERVED)))
+                        || is_sorted_word(token.text, &RESERVED)))
             })
             .and_then(|token| name_part(token.text, token.kind, database_type));
         if alias.is_some() {
@@ -609,13 +632,19 @@ pub fn complete(
         completion.need(Need::Schemas, catalog.and_then(|c| c.error.clone()));
         return completion;
     };
+    let wanted: Vec<char> = request.prefix.chars().map(lower).collect();
+    let wanted_ascii = wanted
+        .iter()
+        .all(char::is_ascii)
+        .then(|| wanted.iter().map(|&c| c as u8).collect());
     let mut builder = Builder {
         catalog,
         request,
         settings,
         now,
         database_type,
-        wanted: request.prefix.chars().map(lower).collect(),
+        wanted,
+        wanted_ascii,
         candidates: Vec::new(),
         bound: None,
         found: 0,
@@ -624,6 +653,12 @@ pub fn complete(
     match &request.place {
         Place::Relation => {
             for (name, node) in &catalog.schemas {
+                if builder
+                    .bound
+                    .is_some_and(|bound| (0, 0, 0, builder.found) > bound)
+                {
+                    break;
+                }
                 let empty = node
                     .relations
                     .as_ref()
@@ -770,6 +805,8 @@ struct Builder<'a> {
     database_type: DatabaseType,
     /// The characters of the prefix, as [`fuzzy`] compares them.
     wanted: Vec<char>,
+    /// Lowercase ASCII bytes of the prefix when it is pure ASCII.
+    wanted_ascii: Option<Vec<u8>>,
     /// The best matches so far, with their ranks. [`Builder::trim`] keeps
     /// the list short.
     candidates: Vec<(Rank, Candidate<'a>)>,
@@ -799,7 +836,7 @@ impl<'a> Builder<'a> {
         &mut self,
         schema: &str,
         name: &str,
-    ) -> Option<(&'a String, &'a String, &'a Relation)> {
+    ) -> Option<(&'a String, &'a Schema, &'a String, &'a Relation)> {
         let (schema_name, node) = self.schema(schema)?;
         let Some(relations) = &node.relations else {
             self.completion
@@ -813,7 +850,7 @@ impl<'a> Builder<'a> {
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(name))
             })
-            .map(|(key, relation)| (schema_name, key, relation.as_ref()))
+            .map(|(key, relation)| (schema_name, node, key, relation.as_ref()))
     }
 
     fn mark_stale(&mut self, schema: &str, fetched_at: Option<u64>) {
@@ -830,13 +867,27 @@ impl<'a> Builder<'a> {
         let found = self.found;
         self.found += 1;
         // The best tier is 0, so a match cannot rank before this.
-        if self
-            .bound
-            .is_some_and(|bound| (0, group, order, found) > bound)
-        {
-            return;
-        }
-        let Some(tier) = tier(candidate.name(), &self.wanted) else {
+        let max_tier = match self.bound {
+            None => 2,
+            Some(bound) => {
+                if (0, group, order, found) > bound {
+                    return;
+                }
+                if (2, group, order, found) <= bound {
+                    2
+                } else if (1, group, order, found) <= bound {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        let Some(tier) = tier_for(
+            candidate.name(),
+            &self.wanted,
+            self.wanted_ascii.as_deref(),
+            max_tier,
+        ) else {
             return;
         };
         let rank = (tier, group, order, found);
@@ -862,6 +913,10 @@ impl<'a> Builder<'a> {
         let Some((schema_name, node)) = self.schema(schema) else {
             return;
         };
+        self.relations_in(schema_name, node);
+    }
+
+    fn relations_in(&mut self, schema_name: &'a String, node: &'a Schema) {
         let Some(relations) = &node.relations else {
             self.completion
                 .need(Need::Relations(schema_name.clone()), node.error.clone());
@@ -869,6 +924,12 @@ impl<'a> Builder<'a> {
         };
         self.mark_stale(schema_name, node.fetched_at);
         for (order, (name, relation)) in relations.iter().enumerate() {
+            if self
+                .bound
+                .is_some_and(|bound| (0, 1, order, self.found) > bound)
+            {
+                break;
+            }
             self.push(
                 1,
                 order,
@@ -897,10 +958,14 @@ impl<'a> Builder<'a> {
         }
         if parts.len() >= 2 {
             let schema = &parts[parts.len() - 2];
-            if self.schema(schema).is_some()
-                && let Some((schema, name, _)) = self.relation(schema, last)
-            {
-                self.columns(schema, name, None);
+            if let Some((schema_name, schema_node, name, relation)) = self.relation(schema, last) {
+                self.columns_for_relation(
+                    schema_name,
+                    schema_node.fetched_at,
+                    name,
+                    relation,
+                    |_| None,
+                );
                 return;
             }
         }
@@ -912,23 +977,34 @@ impl<'a> Builder<'a> {
             {
                 self.completion.empty_schema = Some(schema_name.clone());
             }
-            self.relations(last);
+            self.relations_in(schema_name, node);
         } else if !relation_place
             && parts.len() == 1
-            && self.relation(default_schema, last).is_some()
+            && let Some((schema_name, schema_node, name, relation)) =
+                self.relation(default_schema, last)
         {
-            self.columns(default_schema, last, None);
+            self.columns_for_relation(schema_name, schema_node.fetched_at, name, relation, |_| {
+                None
+            });
         }
     }
 
     /// The columns of the relations of the statement.
     fn statement_columns(&mut self, default_schema: &str) {
         let request = self.request;
-        let mut resolved: Vec<(&'a Source, &'a [CatalogColumn])> = Vec::new();
+        let mut resolved: Vec<(
+            &'a Source,
+            &'a String,
+            Option<u64>,
+            &'a String,
+            &'a Relation,
+        )> = Vec::new();
         let mut seen: Vec<(&'a String, &'a String, &'a str)> = Vec::new();
         for source in &request.sources {
             let schema = source.schema.as_deref().unwrap_or(default_schema);
-            let Some((schema_name, name, relation)) = self.relation(schema, &source.name) else {
+            let Some((schema_name, schema_node, name, relation)) =
+                self.relation(schema, &source.name)
+            else {
                 continue;
             };
             // A subquery can name the same relation with the same
@@ -948,7 +1024,7 @@ impl<'a> Builder<'a> {
                 continue;
             }
             seen.push(key);
-            resolved.push((source, relation.columns.as_deref().unwrap_or_default()));
+            resolved.push((source, schema_name, schema_node.fetched_at, name, relation));
         }
         // For each column name, without regard to ASCII letter case: the
         // first source that has it, and whether another source has it too.
@@ -956,8 +1032,18 @@ impl<'a> Builder<'a> {
         // more than one source has it.
         let mut owners: HashMap<NoCase<'a>, (usize, bool)> = HashMap::new();
         if resolved.len() > 1 {
-            for (index, (_, columns)) in resolved.iter().enumerate() {
-                for column in *columns {
+            let filter_wanted = !self.wanted.is_empty();
+            for (index, (_, _, _, _, relation)) in resolved.iter().enumerate() {
+                let Some(columns) = relation.columns.as_deref() else {
+                    continue;
+                };
+                for column in columns {
+                    if filter_wanted
+                        && tier_for(&column.name, &self.wanted, self.wanted_ascii.as_deref(), 2)
+                            .is_none()
+                    {
+                        continue;
+                    }
                     owners
                         .entry(NoCase(&column.name))
                         .and_modify(|(first, shared)| *shared |= *first != index)
@@ -971,10 +1057,9 @@ impl<'a> Builder<'a> {
                 .is_some_and(|(_, shared)| *shared)
         };
         let several = resolved.len() > 1;
-        for (source, _) in &resolved {
-            let schema = source.schema.as_deref().unwrap_or(default_schema);
+        for (source, schema_name, schema_fetched, name, relation) in &resolved {
             let qualifier = source.qualifier();
-            self.columns_with(schema, &source.name, |column| {
+            self.columns_for_relation(schema_name, *schema_fetched, name, relation, |column| {
                 if shared(column) {
                     Some(Qualify::Prefix(qualifier))
                 } else if several {
@@ -987,18 +1072,22 @@ impl<'a> Builder<'a> {
     }
 
     fn columns(&mut self, schema: &str, relation: &str, qualifier: Option<Qualify<'a>>) {
-        self.columns_with(schema, relation, |_| qualifier);
-    }
-
-    fn columns_with(
-        &mut self,
-        schema: &str,
-        relation: &str,
-        qualify: impl Fn(&str) -> Option<Qualify<'a>>,
-    ) {
-        let Some((schema_name, name, node)) = self.relation(schema, relation) else {
+        let Some((schema_name, schema_node, name, node)) = self.relation(schema, relation) else {
             return;
         };
+        self.columns_for_relation(schema_name, schema_node.fetched_at, name, node, |_| {
+            qualifier
+        });
+    }
+
+    fn columns_for_relation(
+        &mut self,
+        schema_name: &'a String,
+        schema_fetched: Option<u64>,
+        name: &'a String,
+        node: &'a Relation,
+        qualify: impl Fn(&str) -> Option<Qualify<'a>>,
+    ) {
         let Some(columns) = &node.columns else {
             self.completion.need(
                 Need::Columns(schema_name.clone(), name.clone()),
@@ -1006,11 +1095,14 @@ impl<'a> Builder<'a> {
             );
             return;
         };
-        let schema_fetched = self
-            .schema(schema_name)
-            .and_then(|(_, node)| node.fetched_at);
         self.mark_stale(schema_name, schema_fetched.min(node.fetched_at));
         for (order, column) in columns.iter().enumerate() {
+            if self
+                .bound
+                .is_some_and(|bound| (0, 2, order, self.found) > bound)
+            {
+                break;
+            }
             self.push(
                 2,
                 order,
@@ -1114,59 +1206,119 @@ fn lower(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
-/// The tier that [`fuzzy`] gives `name` for the characters `wanted` of a
-/// prefix, without the offsets of the matched characters. It does not
-/// allocate for names of up to 64 characters.
+#[cfg(test)]
 fn tier(name: &str, wanted: &[char]) -> Option<u8> {
+    let wanted_ascii = wanted
+        .iter()
+        .all(char::is_ascii)
+        .then(|| wanted.iter().map(|&c| c as u8).collect::<Vec<u8>>());
+    tier_for(name, wanted, wanted_ascii.as_deref(), 2)
+}
+
+/// The tier that [`fuzzy`] gives `name` for the characters `wanted` of a
+/// prefix, without the offsets of the matched characters. Stops searching once
+/// no tier `<= max_tier` can match. Does not allocate for names of up to 64
+/// characters.
+fn tier_for(name: &str, wanted: &[char], wanted_ascii: Option<&[u8]>, max_tier: u8) -> Option<u8> {
     if wanted.is_empty() {
         return Some(0);
     }
     if name.is_ascii() {
-        let bytes = name.as_bytes();
-        return tier_of(
-            bytes.len(),
-            |index| bytes[index].to_ascii_lowercase() as char,
-            wanted,
-        );
+        let wanted_bytes = wanted_ascii?;
+        return tier_ascii(name.as_bytes(), wanted_bytes, max_tier);
     }
     let mut chars = ['\0'; 64];
     let mut count = 0;
     for c in name.chars() {
         let Some(slot) = chars.get_mut(count) else {
             let long: Vec<char> = name.chars().map(lower).collect();
-            return tier_of(long.len(), |index| long[index], wanted);
+            return tier_of(long.len(), |index| long[index], wanted, max_tier);
         };
         *slot = lower(c);
         count += 1;
     }
-    tier_of(count, |index| chars[index], wanted)
+    tier_of(count, |index| chars[index], wanted, max_tier)
 }
 
-/// [`tier`] of the `len` characters that `at` gives.
-fn tier_of(len: usize, at: impl Fn(usize) -> char, wanted: &[char]) -> Option<u8> {
+fn tier_ascii(bytes: &[u8], wanted: &[u8], max_tier: u8) -> Option<u8> {
+    let wlen = wanted.len();
+    if bytes.len() < wlen {
+        return None;
+    }
+    if bytes[..wlen]
+        .iter()
+        .zip(wanted)
+        .all(|(&b, &w)| b.to_ascii_lowercase() == w)
+    {
+        return Some(0);
+    }
+    if max_tier == 0 {
+        return None;
+    }
+    let first = wanted[0];
+    let last_start = bytes.len() - wlen;
+    if last_start >= 1 {
+        let tail = &wanted[1..];
+        for start in 1..=last_start {
+            if bytes[start].to_ascii_lowercase() == first
+                && bytes[start + 1..start + wlen]
+                    .iter()
+                    .zip(tail)
+                    .all(|(&b, &w)| b.to_ascii_lowercase() == w)
+            {
+                return Some(1);
+            }
+        }
+    }
+    if max_tier == 1 || bytes[0].to_ascii_lowercase() != first {
+        return None;
+    }
+    let mut next = 1;
+    for &b in &bytes[1..] {
+        if b.to_ascii_lowercase() == wanted[next] {
+            next += 1;
+            if next == wlen {
+                return Some(2);
+            }
+        }
+    }
+    None
+}
+
+/// [`tier_for`] of the `len` characters that `at` gives.
+fn tier_of(len: usize, at: impl Fn(usize) -> char, wanted: &[char], max_tier: u8) -> Option<u8> {
+    if len < wanted.len() {
+        return None;
+    }
     let starts_at = |start: usize| {
-        wanted.len() <= len - start
-            && wanted
-                .iter()
-                .enumerate()
-                .all(|(index, want)| at(start + index) == *want)
+        wanted
+            .iter()
+            .enumerate()
+            .all(|(index, want)| at(start + index) == *want)
     };
     if starts_at(0) {
         return Some(0);
     }
-    if (1..len).any(starts_at) {
-        return Some(1);
-    }
-    if len == 0 || at(0) != wanted[0] {
+    if max_tier == 0 {
         return None;
     }
-    let mut next = 0;
-    for index in 0..len {
-        if next < wanted.len() && at(index) == wanted[next] {
+    let last_start = len - wanted.len();
+    if last_start >= 1 && (1..=last_start).any(starts_at) {
+        return Some(1);
+    }
+    if max_tier == 1 || at(0) != wanted[0] {
+        return None;
+    }
+    let mut next = 1;
+    for index in 1..len {
+        if at(index) == wanted[next] {
             next += 1;
+            if next == wanted.len() {
+                return Some(2);
+            }
         }
     }
-    (next == wanted.len()).then_some(2)
+    None
 }
 
 /// How `name` matches `prefix`, without regard to letter case: 0 for a
@@ -1220,14 +1372,28 @@ pub fn sql_name(name: &str, database_type: DatabaseType) -> String {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_word(name, &RESERVED)
-        && !is_word(name, reserved_in(database_type))
+        && !is_sorted_word(name, &RESERVED)
+        && !is_sorted_word(name, reserved_in(database_type))
         // Postgres and Trino fold names without quotes to lowercase.
         && (database_type == DatabaseType::Kyuubi || !name.chars().any(|c| c.is_ascii_uppercase()));
     if plain {
         name.to_owned()
     } else {
         database_type.quote_identifier(name)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_tables_are_strictly_sorted() {
+    assert!(RESERVED.windows(2).all(|pair| pair[0] < pair[1]));
+    for db in [
+        DatabaseType::Kyuubi,
+        DatabaseType::Postgres,
+        DatabaseType::Trino,
+    ] {
+        let extra = reserved_in(db);
+        assert!(extra.windows(2).all(|pair| pair[0] < pair[1]), "{db:?}");
     }
 }
 

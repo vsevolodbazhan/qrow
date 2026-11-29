@@ -539,6 +539,7 @@ impl Runner {
             if !self.handle(command) {
                 break;
             }
+            let mut last_saved = Instant::now();
             while let Some(request) = self.queue.pop_front() {
                 let Some(profile) = self.config.member(request.member).cloned() else {
                     continue;
@@ -623,7 +624,10 @@ impl Runner {
                     Err(Interrupt::Cancelled) => {
                         self.queue.retain(|queued| queued.member != member)
                     }
-                    Err(Interrupt::Stopped) => break 'commands,
+                    Err(Interrupt::Stopped) => {
+                        self.save();
+                        break 'commands;
+                    }
                     Err(Interrupt::Unavailable(message)) => {
                         // The other refreshes of the member would fail in the
                         // same way. Other members connect with other settings.
@@ -658,11 +662,17 @@ impl Runner {
                     format!("{outcome} ({})", format_duration(duration)),
                     Some(duration),
                 );
-                self.save();
+                // Coalesce disk writes across queued relation refreshes while
+                // still persisting periodic checkpoints and idle boundaries.
+                if self.queue.is_empty() || last_saved.elapsed() >= Duration::from_secs(2) {
+                    self.save();
+                    last_saved = Instant::now();
+                }
                 if close_session {
                     self.close_session();
                 }
             }
+            self.save();
             self.close_session();
         }
         self.close_session();
