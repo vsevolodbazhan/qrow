@@ -200,12 +200,23 @@ pub fn load(directory: &Path, thread_id: &str) -> std::io::Result<Option<StoredT
     }
 }
 
-enum Job {
-    SaveBytes(String, PathBuf, Vec<u8>),
-    SaveTranscript(String, PathBuf, StoredTranscript),
-    Delete(String, PathBuf),
-    Flush(mpsc::Sender<()>),
+enum Payload {
+    Bytes(Vec<u8>),
+    Transcript(StoredTranscript),
+    Delete,
 }
+
+#[derive(Default)]
+struct PendingQueue {
+    /// Latest pending write/delete per file path so bursts overwrite in place
+    /// before the writer wakes instead of stacking unbounded transcript clones.
+    ops: std::collections::HashMap<PathBuf, (String, Payload)>,
+    order: std::collections::VecDeque<PathBuf>,
+    flushes: Vec<mpsc::Sender<()>>,
+    closed: bool,
+}
+
+type Queue = Arc<(Mutex<PendingQueue>, std::sync::Condvar)>;
 
 /// The conversations whose last save failed.
 type Failed = Arc<Mutex<BTreeSet<String>>>;
@@ -214,23 +225,27 @@ type Failed = Arc<Mutex<BTreeSet<String>>>;
 /// window thread does not wait for the disk.
 pub struct TranscriptStore {
     directory: PathBuf,
-    jobs: Option<mpsc::Sender<Job>>,
+    queue: Queue,
     writer: Option<JoinHandle<()>>,
     failed: Failed,
 }
 
 impl TranscriptStore {
     pub fn new(directory: PathBuf) -> std::io::Result<Self> {
-        let (jobs, receiver) = mpsc::channel();
+        let queue = Arc::new((
+            Mutex::new(PendingQueue::default()),
+            std::sync::Condvar::new(),
+        ));
+        let writer_queue = Arc::clone(&queue);
         let writer_directory = directory.clone();
         let failed = Failed::default();
         let writer_failed = Arc::clone(&failed);
         let writer = thread::Builder::new()
             .name("qrow-transcripts".into())
-            .spawn(move || write_jobs(&writer_directory, &receiver, &writer_failed))?;
+            .spawn(move || write_jobs(&writer_directory, &writer_queue, &writer_failed))?;
         Ok(Self {
             directory,
-            jobs: Some(jobs),
+            queue,
             writer: Some(writer),
             failed,
         })
@@ -242,7 +257,7 @@ impl TranscriptStore {
 
     pub fn save(&self, thread_id: &str, bytes: Vec<u8>) {
         if let Some(path) = transcript_path(&self.directory, thread_id) {
-            self.send(Job::SaveBytes(thread_id.to_owned(), path, bytes));
+            self.enqueue(thread_id.to_owned(), path, Payload::Bytes(bytes));
         }
     }
 
@@ -250,13 +265,13 @@ impl TranscriptStore {
     /// JSONL serialization off the UI thread.
     pub fn save_transcript(&self, thread_id: &str, transcript: StoredTranscript) {
         if let Some(path) = transcript_path(&self.directory, thread_id) {
-            self.send(Job::SaveTranscript(thread_id.to_owned(), path, transcript));
+            self.enqueue(thread_id.to_owned(), path, Payload::Transcript(transcript));
         }
     }
 
     pub fn delete(&self, thread_id: &str) {
         if let Some(path) = transcript_path(&self.directory, thread_id) {
-            self.send(Job::Delete(thread_id.to_owned(), path));
+            self.enqueue(thread_id.to_owned(), path, Payload::Delete);
         }
     }
 
@@ -271,82 +286,100 @@ impl TranscriptStore {
     /// Waits at most `timeout` until the writer has done the earlier jobs.
     pub fn flush(&self, timeout: Duration) -> bool {
         let (done, wait) = mpsc::channel();
-        self.send(Job::Flush(done));
+        {
+            let mut queue = self.queue.0.lock_unpoisoned();
+            if queue.closed {
+                return true;
+            }
+            queue.flushes.push(done);
+        }
+        self.queue.1.notify_one();
         wait.recv_timeout(timeout).is_ok()
     }
 
-    fn send(&self, job: Job) {
-        if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(job);
+    fn enqueue(&self, thread_id: String, path: PathBuf, payload: Payload) {
+        {
+            let mut queue = self.queue.0.lock_unpoisoned();
+            if queue.closed {
+                return;
+            }
+            if !queue.ops.contains_key(&path) {
+                queue.order.push_back(path.clone());
+            }
+            queue.ops.insert(path, (thread_id, payload));
         }
+        self.queue.1.notify_one();
     }
 }
 
 impl Drop for TranscriptStore {
     fn drop(&mut self) {
-        self.jobs.take();
+        {
+            let mut queue = self.queue.0.lock_unpoisoned();
+            queue.closed = true;
+        }
+        self.queue.1.notify_all();
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
     }
 }
 
-fn write_jobs(directory: &Path, receiver: &mpsc::Receiver<Job>, failed: &Failed) {
-    while let Ok(job) = receiver.recv() {
-        // Only the last job for a file counts. A burst of saves writes once.
-        let mut batch = vec![job];
-        batch.extend(receiver.try_iter());
-        let mut flushes = Vec::new();
-        enum Payload {
-            Bytes(Vec<u8>),
-            Transcript(StoredTranscript),
-            Delete,
-        }
-        let mut last: Vec<(String, PathBuf, Payload)> = Vec::new();
-        for job in batch {
-            let (thread, path, payload) = match job {
-                Job::SaveBytes(thread, path, bytes) => (thread, path, Payload::Bytes(bytes)),
-                Job::SaveTranscript(thread, path, transcript) => {
-                    (thread, path, Payload::Transcript(transcript))
-                }
-                Job::Delete(thread, path) => (thread, path, Payload::Delete),
-                Job::Flush(done) => {
-                    flushes.push(done);
-                    continue;
-                }
-            };
-            last.retain(|(_, earlier, _)| *earlier != path);
-            last.push((thread, path, payload));
-        }
-        for (thread, path, payload) in last {
-            let result = match payload {
-                Payload::Bytes(bytes) => std::fs::create_dir_all(directory)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|()| crate::storage::write_atomically(&path, &bytes)),
-                Payload::Transcript(transcript) => {
-                    let bytes = encode(&transcript);
-                    std::fs::create_dir_all(directory)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|()| crate::storage::write_atomically(&path, &bytes))
-                }
-                Payload::Delete => match std::fs::remove_file(&path) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-                    _ => Ok(()),
-                },
-            };
-            let mut failed = failed.lock_unpoisoned();
-            match result {
-                Ok(()) => {
-                    failed.remove(&thread);
-                }
-                Err(error) => {
-                    eprintln!("Could not save an assistant transcript: {error:#}");
-                    failed.insert(thread);
-                }
+fn write_jobs(directory: &Path, queue: &Queue, failed: &Failed) {
+    loop {
+        let next = {
+            let mut state = queue.0.lock_unpoisoned();
+            while state.order.is_empty() && state.flushes.is_empty() && !state.closed {
+                state = queue
+                    .1
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
-        }
-        for done in flushes {
-            let _ = done.send(());
+            if let Some(path) = state.order.pop_front() {
+                state
+                    .ops
+                    .remove(&path)
+                    .map(|(thread, payload)| (thread, path, payload))
+            } else if !state.flushes.is_empty() {
+                let flushes = std::mem::take(&mut state.flushes);
+                drop(state);
+                for done in flushes {
+                    let _ = done.send(());
+                }
+                continue;
+            } else if state.closed {
+                break;
+            } else {
+                continue;
+            }
+        };
+        let Some((thread, path, payload)) = next else {
+            continue;
+        };
+        let result = match payload {
+            Payload::Bytes(bytes) => std::fs::create_dir_all(directory)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| crate::storage::write_atomically(&path, &bytes)),
+            Payload::Transcript(transcript) => {
+                let bytes = encode(&transcript);
+                std::fs::create_dir_all(directory)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| crate::storage::write_atomically(&path, &bytes))
+            }
+            Payload::Delete => match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            },
+        };
+        let mut failed = failed.lock_unpoisoned();
+        match result {
+            Ok(()) => {
+                failed.remove(&thread);
+            }
+            Err(error) => {
+                eprintln!("Could not save an assistant transcript: {error:#}");
+                failed.insert(thread);
+            }
         }
     }
 }
@@ -529,5 +562,22 @@ mod tests {
         assert!(store.flush(Duration::from_secs(5)));
         assert!(store.take_failed().is_empty());
         assert!(load(&folder, "thread-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn save_transcript_coalesces_bursts_and_persists_latest() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("transcripts");
+        let store = TranscriptStore::new(folder.clone()).unwrap();
+        let entries = every_kind();
+        for n in 1..=entries.len() {
+            store.save_transcript("thread-burst", transcript(&entries[..n]));
+        }
+        assert!(store.flush(Duration::from_secs(5)));
+        assert_eq!(
+            load(&folder, "thread-burst").unwrap(),
+            Some(transcript(&entries))
+        );
+        assert!(store.take_failed().is_empty());
     }
 }

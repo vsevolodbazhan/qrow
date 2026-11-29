@@ -1359,7 +1359,7 @@ impl Qrow {
                     return;
                 };
                 if e.pressed_button != Some(MouseButton::Left) {
-                    this.resize = None;
+                    this.finish_resize(window, cx);
                     return;
                 }
                 *moved = true;

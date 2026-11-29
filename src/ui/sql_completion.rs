@@ -1389,11 +1389,12 @@ impl Qrow {
 /// `<`, or `:`, so long names and types break between their parts. A part
 /// wider than `width` breaks between its characters.
 fn part_lines(text: &str, width: Pixels, mut measure: impl FnMut(&str) -> Pixels) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation as _;
     let mut parts = Vec::new();
     let mut start = 0;
-    for (index, c) in text.char_indices() {
-        if matches!(c, '_' | '.' | ',' | '<' | ':') {
-            let end = index + c.len_utf8();
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if matches!(grapheme, "_" | "." | "," | "<" | ":") {
+            let end = index + grapheme.len();
             parts.push(&text[start..end]);
             start = end;
         }
@@ -1413,7 +1414,6 @@ fn part_lines(text: &str, width: Pixels, mut measure: impl FnMut(&str) -> Pixels
         }
         // A part that alone is wider than the box breaks between grapheme clusters.
         while measure(&line) > width {
-            use unicode_segmentation::UnicodeSegmentation as _;
             let mut offsets: Vec<usize> = line.grapheme_indices(true).map(|(i, _)| i).collect();
             if offsets.len() <= 1 {
                 break;
@@ -1809,6 +1809,15 @@ mod tests {
             [format!("a{emoji}"), "b".to_owned()]
         );
         assert_eq!(part_lines(emoji, px(1.), emoji_measure), [emoji]);
+        // Combining marks attached to a separator are not split onto the next line.
+        let grapheme_measure = |text: &str| {
+            use unicode_segmentation::UnicodeSegmentation as _;
+            px(text.graphemes(true).count() as f32)
+        };
+        assert_eq!(
+            part_lines("abc_\u{0301}d", px(4.), grapheme_measure),
+            ["abc_\u{0301}", "d"]
+        );
     }
 
     #[::core::prelude::v1::test]

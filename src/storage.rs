@@ -1240,8 +1240,12 @@ mod linux_secrets {
                 .await;
                 match result {
                     Ok(()) => return Ok(()),
-                    Err(_) if attempt == 0 => clear_keyring(),
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        clear_keyring();
+                        if attempt == 1 {
+                            return Err(error);
+                        }
+                    }
                 }
             }
             unreachable!()
@@ -1260,8 +1264,12 @@ mod linux_secrets {
                 .await;
                 match result {
                     Ok(()) => return Ok(()),
-                    Err(_) if attempt == 0 => clear_keyring(),
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        clear_keyring();
+                        if attempt == 1 {
+                            return Err(error);
+                        }
+                    }
                 }
             }
             unreachable!()

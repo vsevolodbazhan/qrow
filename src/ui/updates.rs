@@ -53,6 +53,10 @@ pub(super) struct Updates {
     /// The update that the last Restart to update did not install, until the
     /// window reports it.
     failed_install: Option<update::FailedInstall>,
+    /// True while startup download cleanup is still running on a background thread.
+    cleanup_in_flight: bool,
+    /// True when the user triggered a manual check while startup cleanup was running.
+    pending_manual_check: bool,
 }
 
 #[derive(Clone, Default)]
@@ -238,19 +242,27 @@ impl Qrow {
         let Some(setup) = self.updates.setup.clone() else {
             return;
         };
+        self.updates.cleanup_in_flight = true;
         let cleanup = cx
             .background_executor()
             .spawn(async move { setup.clean_downloads() });
         cx.spawn_in(window, async move |weak, cx| {
-            if let Some(failed) = cleanup.await {
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    this.updates.status =
-                        Status::Failed(format!("Qrow {} did not install.", failed.version));
+            let failed = cleanup.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.updates.cleanup_in_flight = false;
+                if let Some(failed) = failed {
+                    if matches!(this.updates.status, Status::Idle) {
+                        this.updates.status =
+                            Status::Failed(format!("Qrow {} did not install.", failed.version));
+                    }
                     this.updates.failed_install = Some(failed);
                     this.report_failed_install(window, cx);
                     cx.notify();
-                });
-            }
+                }
+                if std::mem::take(&mut this.updates.pending_manual_check) {
+                    this.check_for_updates(true, window, cx);
+                }
+            });
             cx.background_executor().timer(FIRST_CHECK_DELAY).await;
             loop {
                 let checked = weak.update_in(cx, |this, window, cx| {
@@ -290,6 +302,12 @@ impl Qrow {
         let Some(setup) = self.updates.setup.clone() else {
             return;
         };
+        if self.updates.cleanup_in_flight {
+            if manual {
+                self.updates.pending_manual_check = true;
+            }
+            return;
+        }
         // A found update stays until the restart; a later check would only
         // download it again.
         if self.updates.busy() || (!manual && self.updates.can_restart()) {

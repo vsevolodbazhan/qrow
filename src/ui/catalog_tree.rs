@@ -671,8 +671,20 @@ impl Builder<'_> {
         tone: Tone,
         refresh: Option<Scope>,
     ) -> TreeItem {
+        self.notice_keyed(parent, "notice", profile, text, tone, refresh)
+    }
+
+    fn notice_keyed(
+        &mut self,
+        parent: &SharedString,
+        key: &str,
+        profile: Uuid,
+        text: impl Into<String>,
+        tone: Tone,
+        refresh: Option<Scope>,
+    ) -> TreeItem {
         let text = text.into();
-        let id = child_id(parent, "notice");
+        let id = child_id(parent, key);
         self.add(
             id,
             text.clone(),
@@ -922,7 +934,10 @@ impl Builder<'_> {
             } else {
                 format!("Loading schemas… {}/{}", status.done, status.total)
             };
-            children.insert(0, self.notice(id, profile, text, Tone::Loading, None));
+            children.insert(
+                0,
+                self.notice_keyed(id, "loading", profile, text, Tone::Loading, None),
+            );
         }
         children
     }

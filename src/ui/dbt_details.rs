@@ -643,7 +643,7 @@ impl DbtDetailsView {
             filter,
             matching: Vec::new(),
             rows: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_all(),
             shown_changed: false,
             rem_size: None,
             sql: Default::default(),
@@ -1004,8 +1004,8 @@ impl DbtDetailsView {
     }
 
     /// Parse the first page of column descriptions before the user opens the
-    /// columns, for example while the pointer is on their header. Remaining
-    /// columns parse lazily when scrolled into view.
+    /// columns, for example while the pointer is on their header, without
+    /// eagerly parsing hundreds of columns on hover alone.
     fn prefetch_columns(&self, cx: &mut Context<Self>) {
         const PREFETCH_LIMIT: usize = 20;
         let Some(data) = &self.data else {

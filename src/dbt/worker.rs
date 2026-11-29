@@ -188,7 +188,16 @@ impl DbtWorker {
         let changes = tx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(event) = event {
-                if event.need_rescan() && event.paths.is_empty() {
+                if event.need_rescan()
+                    || matches!(
+                        event.kind,
+                        notify::EventKind::Remove(
+                            notify::event::RemoveKind::Folder
+                                | notify::event::RemoveKind::Any
+                                | notify::event::RemoveKind::Other
+                        )
+                    )
+                {
                     let _ = changes.send(Command::Rescan);
                 } else if !matches!(
                     event.kind,

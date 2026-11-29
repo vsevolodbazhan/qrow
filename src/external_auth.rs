@@ -410,11 +410,11 @@ impl Source {
             });
         }
         let deadline = Instant::now() + timeout;
-        let mut guard = flight.result.lock_unpoisoned();
         loop {
             if self.control.is_cancelled() || !self.entry.valid.load(Ordering::SeqCst) {
                 return Err(Cancelled.into());
             }
+            let guard = flight.result.lock_unpoisoned();
             if let Some(result) = guard.as_ref() {
                 return result
                     .as_ref()
@@ -424,7 +424,7 @@ impl Source {
             let remaining = deadline.saturating_duration_since(Instant::now());
             anyhow::ensure!(!remaining.is_zero(), "Trino browser sign-in timed out");
             let wait_for = remaining.min(Duration::from_millis(50));
-            guard = flight
+            let _guard = flight
                 .done
                 .wait_timeout(guard, wait_for)
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
