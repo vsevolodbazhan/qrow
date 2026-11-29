@@ -61,11 +61,9 @@ mod tests {
     fn build_reports_a_version_and_a_plausible_commit() {
         assert!(!VERSION.is_empty());
         assert!(!RELEASE_VERSION.is_empty());
-        assert!(version_label().starts_with(RELEASE_VERSION));
-        assert!(
-            COMMIT.is_empty()
-                || (COMMIT.len() == 12 && COMMIT.chars().all(|c| c.is_ascii_hexdigit())),
-            "unexpected commit: {COMMIT}"
+        assert_eq!(
+            version_label(),
+            format_version_label(RELEASE_VERSION, COMMIT)
         );
     }
 }

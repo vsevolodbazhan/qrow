@@ -154,7 +154,12 @@ pub enum Event {
 enum Command {
     Configure(Vec<Use>),
     Refresh(PathBuf),
-    Changed(Vec<PathBuf>),
+    Changed {
+        paths: Vec<PathBuf>,
+        /// True for directory/name removals or renames that can invalidate an
+        /// active OS watch handle even when the path keeps its inode or exists again.
+        structural: bool,
+    },
     /// Watcher overflow or pathless rescan notification: re-check all automatic manifests.
     Rescan,
     Shutdown,
@@ -198,7 +203,15 @@ impl DbtWorker {
                             | notify::event::AccessKind::Close(notify::event::AccessMode::Read)
                     )
                 ) {
-                    let _ = changes.send(Command::Changed(event.paths));
+                    let structural = matches!(
+                        event.kind,
+                        notify::EventKind::Remove(_)
+                            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                    );
+                    let _ = changes.send(Command::Changed {
+                        paths: event.paths,
+                        structural,
+                    });
                 }
             }
         })
@@ -348,14 +361,24 @@ impl Runner {
                         );
                     }
                 }
-                Some(Command::Changed(paths)) => {
+                Some(Command::Changed { paths, structural }) => {
                     let mut touched_any = self.mark_changed(&paths);
+                    let mut force_paths = HashSet::new();
+                    if structural {
+                        self.collect_affected_watches(&paths, &mut force_paths);
+                    }
                     let mut rescan = false;
                     // Drain any queued watcher bursts before re-syncing watches once.
                     while let Ok(next_cmd) = self.rx.try_recv() {
                         match next_cmd {
-                            Command::Changed(more) => {
+                            Command::Changed {
+                                paths: more,
+                                structural: more_structural,
+                            } => {
                                 touched_any |= self.mark_changed(&more);
+                                if more_structural {
+                                    self.collect_affected_watches(&more, &mut force_paths);
+                                }
                             }
                             Command::Rescan => {
                                 touched_any |= self.mark_all_changed();
@@ -368,16 +391,16 @@ impl Runner {
                         }
                     }
                     if rescan {
-                        self.resync_watches(true);
-                    } else if touched_any {
-                        self.sync_watches();
+                        self.resync_watches(true, &force_paths);
+                    } else if touched_any || !force_paths.is_empty() {
+                        self.resync_watches(false, &force_paths);
                     }
                 }
                 Some(Command::Rescan) => {
                     let _ = self.mark_all_changed();
                     while let Ok(next_cmd) = self.rx.try_recv() {
                         match next_cmd {
-                            Command::Changed(more) => {
+                            Command::Changed { paths: more, .. } => {
                                 let _ = self.mark_changed(&more);
                             }
                             Command::Rescan => {}
@@ -387,7 +410,7 @@ impl Runner {
                             }
                         }
                     }
-                    self.resync_watches(true);
+                    self.resync_watches(true, &HashSet::new());
                 }
                 Some(Command::Shutdown) => return,
                 None => self.refresh_due(),
@@ -473,10 +496,24 @@ impl Runner {
     /// folder that does not exist yet, like `target` before the first dbt
     /// command, is watched through the closest folder above it that exists.
     fn sync_watches(&mut self) {
-        self.resync_watches(false);
+        self.resync_watches(false, &HashSet::new());
     }
 
-    fn resync_watches(&mut self, force: bool) {
+    /// Records watched directories affected by a structural event (removal or
+    /// rename) so only those watches are re-registered without touching other
+    /// projects' watches.
+    fn collect_affected_watches(&self, paths: &[PathBuf], out: &mut HashSet<PathBuf>) {
+        for watched in self.watched.keys() {
+            if paths
+                .iter()
+                .any(|path| watched.starts_with(path) || path.starts_with(watched))
+            {
+                out.insert(watched.clone());
+            }
+        }
+    }
+
+    fn resync_watches(&mut self, force_all: bool, force_paths: &HashSet<PathBuf>) {
         let Some(watcher) = &mut self.watcher else {
             return;
         };
@@ -493,7 +530,7 @@ impl Runner {
             .filter_map(|path| path.ancestors().skip(1).find(|folder| folder.is_dir()))
             .map(Path::to_owned)
             .collect();
-        if force {
+        if force_all {
             for (folder, _) in self.watched.drain() {
                 let _ = watcher.unwatch(&folder);
             }
@@ -507,13 +544,15 @@ impl Runner {
         let mut watched = HashMap::new();
         for folder in wanted {
             let current = dir_identity(&folder);
-            if !force && self.watched.get(&folder) == Some(&current) {
+            let forced = force_all || force_paths.contains(&folder);
+            if !forced && self.watched.get(&folder) == Some(&current) {
                 watched.insert(folder, current);
                 continue;
             }
             if self.watched.contains_key(&folder) {
-                // The watched path now resolves to a different directory inode
-                // (e.g., deleted/recreated or renamed in place on Linux).
+                // Re-register when the directory inode changed or a structural
+                // rename/remove event hit this watched path (including Linux
+                // move-away-and-back and Windows handle-based directory swaps).
                 let _ = watcher.unwatch(&folder);
             }
             if watcher.watch(&folder, RecursiveMode::NonRecursive).is_ok() {
