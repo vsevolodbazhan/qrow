@@ -2175,7 +2175,10 @@ impl Qrow {
                         },
                     )
                     .metadata("Host", profile.host.clone())
-                    .metadata("User", profile.username.clone());
+                    .metadata("User", profile.username.clone())
+                    .when(profile.read_only, |tooltip| {
+                        tooltip.metadata("Access", "Read-only")
+                    });
                     (
                         id,
                         ConnectionRow {

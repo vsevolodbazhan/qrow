@@ -340,6 +340,11 @@ impl PostgresConnector {
             profile.authentication == Authentication::Password,
             "Postgres connections use password authentication."
         );
+        if let Some(name) = profile.read_only_parameter() {
+            anyhow::bail!(
+                "Session parameter \"{name}\" cannot change a setting that keeps the connection read-only"
+            );
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -432,28 +437,55 @@ impl PostgresConnector {
             control.register(transport.clone())?;
         }
         // Parameters remain separate from SQL, including names and values with quotes.
-        if !profile.parameters.is_empty() {
+        if !profile.parameters.is_empty() || profile.read_only {
             runtime.block_on(async {
-                if let Some(control) = control {
-                    control.check()?;
-                }
-                let statement = tokio::time::timeout(
-                    timeout,
-                    client.prepare_bounded("SELECT pg_catalog.set_config($1, $2, false)"),
-                )
-                .await
-                .context("Postgres did not answer the session settings request in time")?
-                .context("Could not prepare Postgres session settings request")?;
-                for (name, value) in &profile.parameters {
+                if !profile.parameters.is_empty() {
                     if let Some(control) = control {
                         control.check()?;
                     }
-                    tokio::time::timeout(timeout, client.query(&statement, &[name, value]))
-                        .await
-                        .context("Postgres did not answer the session settings request in time")?
-                        .with_context(|| {
-                            format!("Could not set Postgres session parameter \"{name}\"")
-                        })?;
+                    let statement = tokio::time::timeout(
+                        timeout,
+                        client.prepare_bounded("SELECT pg_catalog.set_config($1, $2, false)"),
+                    )
+                    .await
+                    .context("Postgres did not answer the session settings request in time")?
+                    .context("Could not prepare Postgres session settings request")?;
+                    for (name, value) in &profile.parameters {
+                        if let Some(control) = control {
+                            control.check()?;
+                        }
+                        tokio::time::timeout(timeout, client.query(&statement, &[name, value]))
+                            .await
+                            .context("Postgres did not answer the session settings request in time")?
+                            .with_context(|| {
+                                format!("Could not set Postgres session parameter \"{name}\"")
+                            })?;
+                    }
+                }
+                if profile.read_only {
+                    if let Some(control) = control {
+                        control.check()?;
+                    }
+                    // After the parameters, so that no parameter can turn it off.
+                    // Standard strings keep the strings of the server the same
+                    // as the strings that the read-only check reads.
+                    let row = tokio::time::timeout(
+                        timeout,
+                        client.query_one(
+                            "SELECT pg_catalog.set_config('default_transaction_read_only', 'on', false), \
+                             pg_catalog.set_config('standard_conforming_strings', 'on', false)",
+                            &[],
+                        ),
+                    )
+                    .await
+                    .context("Postgres did not answer the read-only request in time")?
+                    .context("Could not make the Postgres session read-only")?;
+                    let (read_only, standard): (String, String) =
+                        (row.try_get(0)?, row.try_get(1)?);
+                    anyhow::ensure!(
+                        read_only == "on" && standard == "on",
+                        "Postgres did not make the session read-only"
+                    );
                 }
                 Ok::<_, anyhow::Error>(())
             })?;

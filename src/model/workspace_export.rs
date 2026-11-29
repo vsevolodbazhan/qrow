@@ -108,6 +108,8 @@ struct ExportedProfile {
     parameters: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_default")]
     tls: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     postgres_ssl_mode: Option<PostgresSslMode>,
     #[serde(default, skip_serializing_if = "ExportedAuthentication::is_password")]
@@ -221,6 +223,7 @@ pub fn export_workspace_with_options(
                     BTreeMap::new()
                 },
                 tls: profile.tls,
+                read_only: profile.read_only,
                 postgres_ssl_mode: (profile.database_type == DatabaseType::Postgres)
                     .then(|| profile.postgres_ssl_mode()),
                 authentication,
@@ -390,6 +393,7 @@ pub fn import_workspace(text: &str) -> Result<ImportedWorkspace> {
             catalog_column_reads: raw_profile.catalog_column_reads,
             shared_catalog,
             tls: raw_profile.tls,
+            read_only: raw_profile.read_only,
             postgres_ssl_mode: raw_profile.postgres_ssl_mode,
             authentication,
             assistant_notes: raw_profile.assistant_notes.trim().to_owned(),
@@ -524,6 +528,7 @@ mod tests {
                 sign_in: sign_in.id,
             },
             assistant_notes: "Internal secret note".into(),
+            read_only: true,
             lifecycle: ConnectionLifecycle {
                 idle_seconds: 900,
                 keep_alive_seconds: 60,
@@ -597,6 +602,7 @@ mod tests {
         assert_ne!(p.id, orig_profile_id);
         assert!(p.parameters.is_empty());
         assert!(p.assistant_notes.is_empty());
+        assert!(p.read_only);
         assert_eq!(p.lifecycle.keep_alive_seconds, 0);
         assert_eq!(p.lifecycle.keep_alive_sql, "SELECT 1");
         assert_eq!(

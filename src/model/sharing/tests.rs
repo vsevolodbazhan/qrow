@@ -105,6 +105,7 @@ fn a_pasted_connection_is_new_and_has_the_same_settings() {
     original.lifecycle.idle_seconds = 120;
     original.transfer.preset = crate::model::transfer::TransferPreset::Fast;
     original.catalog_column_reads = CatalogColumnReads::Schema;
+    original.read_only = true;
     let text = original.to_shared_text(&original.catalog, None);
     let message = format!("Our database:\n```\n{text}\n```\nUse {{your name}}.");
     let pasted = Profile::from_shared_text(&message).unwrap();

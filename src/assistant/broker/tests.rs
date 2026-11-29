@@ -342,6 +342,7 @@ fn context_serialization_contains_only_allow_list_fields() {
             name: "Analytics".into(),
             connector: "spark_kyuubi",
             initial_database: "warehouse".into(),
+            read_only: true,
             state: ConnectionState::Connected,
         }],
         vec![],
@@ -371,6 +372,7 @@ fn context_serialization_contains_only_allow_list_fields() {
     let json = serde_json::to_string(&context).unwrap();
 
     assert!(json.contains("Analytics"));
+    assert!(json.contains(r#""read_only":true"#));
     for forbidden in ["host", "port", "username", "password", "parameters"] {
         assert!(!json.contains(forbidden));
     }

@@ -757,6 +757,24 @@ impl Runner {
         self.current_execution = Some(execution_id);
         self.execution = None;
         profile.lifecycle.validate()?;
+        // Before the session opens, so that blocked SQL does not connect.
+        // The session stays: the statement did not reach the server.
+        if let Err(error) = profile.check_read_only(&sql) {
+            let message = error.to_string();
+            self.log(
+                Some(execution_id),
+                Severity::Error,
+                LogKind::Error,
+                message.clone(),
+                None,
+            );
+            self.emit(Event::Error {
+                message,
+                disconnected: false,
+                sign_in_required: false,
+            });
+            return Ok(());
+        }
         self.rows = 0;
         self.bytes = 0;
         self.clear_target();

@@ -655,6 +655,7 @@ struct ProfileEditor {
     sign_in: connection_form::RowCombobox,
     sign_in_choices: Vec<(Uuid, String)>,
     tls: bool,
+    read_only: bool,
     _authentication_subscription: Subscription,
     _sign_in_subscription: Subscription,
     /// The dbt project fields.
@@ -3029,7 +3030,10 @@ impl Qrow {
             cx.notify();
             return false;
         };
-        if let Err(error) = profile.validate() {
+        if let Err(error) = profile
+            .validate()
+            .and_then(|()| profile.check_read_only(&query))
+        {
             let message = error.to_string();
             Self::record_log(
                 tab,
@@ -4197,6 +4201,7 @@ impl Qrow {
             sign_in,
             sign_in_choices,
             tls: profile.tls,
+            read_only: profile.read_only,
             _authentication_subscription: authentication_subscription,
             _sign_in_subscription: sign_in_subscription,
             profile,
@@ -4446,6 +4451,7 @@ impl Qrow {
             } else {
                 profile.tls = form.tls;
             }
+            profile.read_only = form.read_only;
             profile.assistant_notes = form.assistant_notes.read(cx).value().trim().to_owned();
             profile.dbt = form.dbt.project(cx)?;
             profile.authentication = if profile.database_type == crate::model::DatabaseType::Trino

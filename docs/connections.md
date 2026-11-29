@@ -62,16 +62,18 @@ search field above the pages to find a field.
 
    For Postgres, enter the role name and password. For Trino, see [Use Trino](#use-trino).
 6. Enter the initial database. For Trino, enter the initial catalog and optional schema.
-7. Enter session parameters as a JSON object with string values.
-8. Optional: To [browse the schemas](#browse-schemas) of the connection, go
+7. Optional: Turn on **Read-only** to block SQL that can change data. See
+   [Make a connection read-only](#make-a-connection-read-only).
+8. Enter session parameters as a JSON object with string values.
+9. Optional: To [browse the schemas](#browse-schemas) of the connection, go
    to the **Metadata** page and set **Refresh** to **Manual** or **While
    connected**. Then you can enter [schema patterns](#show-or-hide-schemas).
-9. Optional: On the **dbt** page, attach a
-   [dbt project](#attach-a-dbt-project).
-10. Optional: On the **Assistant** page, enter **Assistant Notes**. See
+10. Optional: On the **dbt** page, attach a
+    [dbt project](#attach-a-dbt-project).
+11. Optional: On the **Assistant** page, enter **Assistant Notes**. See
     [Give the assistant facts about a
     connection](#give-the-assistant-facts-about-a-connection).
-11. Click **Save**.
+12. Click **Save**.
 
 Connection names must be unique. **Save** checks **Name**, **Host**, **Port**,
 **Username**, and **Initial Database** together. If a field has an error, Qrow
@@ -88,6 +90,86 @@ For example, a session parameter can select an engine-sharing subdomain:
 ```
 
 macOS can request Keychain access when you save the password.
+
+## Make a connection read-only
+
+Turn on **Read-only** on the **General** page of Connection Settings to
+protect a connection from changes, for example a production database. On a
+read-only connection, Qrow runs only statements that read data. Qrow blocks
+other statements before it sends them to the server, and a blocked statement
+does not open a session. The error shows in the Results and Logs of the tab.
+To run a blocked statement, turn off **Read-only**. There is no override for
+one statement.
+
+The check applies to:
+
+- SQL that you run in a query tab.
+- Assistant queries, in **Ask before running** and in **Run automatically**.
+  A blocked query does not ask for approval. The assistant receives the error.
+- Exports and **Copy as** that run the SQL again, also a retry of an export
+  that started before you turned on **Read-only**.
+- The keep-alive query. **Save** rejects a keep-alive query that the check
+  blocks.
+
+Qrow allows a statement that starts with `SELECT`, `WITH`, `VALUES`, `TABLE`,
+`FROM`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, `USE`, `SET`, `RESET`, or a
+transaction command: `BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `END`,
+`ABORT`, `SAVEPOINT`, or `RELEASE`. Qrow blocks all other statements. The
+statement after `EXPLAIN` and its options must also be allowed, because
+`EXPLAIN ANALYZE` runs it. It also
+blocks an allowed statement that contains one of these keywords: `INSERT`,
+`UPDATE`, `DELETE`, `MERGE`, `UPSERT`, `INTO`, `CREATE`, `DROP`, `ALTER`,
+`TRUNCATE`, `RENAME`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `EXECUTE`, or
+`set_config`. For example, Qrow blocks `EXPLAIN ANALYZE DELETE` and a `DELETE`
+in a `WITH` clause. `SHOW`, `DESCRIBE`, `DESC`, and `USE` statements can
+contain these keywords, for example `SHOW CREATE TABLE`. Keywords in strings,
+quoted names, and comments do not count, but a quoted `set_config` does. Qrow
+blocks names with Unicode escapes, for example `U&"name"`, because it cannot
+confirm what they mean.
+
+Qrow also blocks SQL when the server can find the end of a string or comment
+at a different place than Qrow does:
+
+- On Kyuubi, SQL with `${...}` substitution.
+- A string right after a name or number without a space, for example
+  `X'0f'` or `name'x'`. Postgres `E'...'` strings are allowed.
+- On Trino, a comment inside a `/* */` comment.
+- A carriage return inside a `--` comment that more text follows on the same
+  line. Line ends with a carriage return and a line feed are allowed.
+
+For Postgres, Qrow also sets `default_transaction_read_only` and
+`standard_conforming_strings` to `on` in each session of the connection, after
+the session parameters. Postgres then rejects writes, also from functions.
+SQL cannot change these settings: Qrow blocks `READ WRITE`, `RESET ALL`, and
+statements that name `transaction_read_only` or `standard_conforming_strings`.
+A session parameter cannot name them either. When you turn
+**Read-only** on or off, the open Postgres sessions reconnect before the next
+query.
+
+Kyuubi and Trino have no session setting for this. Only the Qrow check
+protects these connections. A change of **Read-only** applies to the next
+statement and keeps the session.
+
+The tooltip of the connection in the sidebar shows **Access: Read-only**. The
+assistant receives `read_only` in its connection context. Shared connection
+settings and exported workspaces keep the setting.
+
+### Read-only limits
+
+- The check reads keywords. It does not parse SQL. It can block a statement
+  that only reads, for example a query of a column with the name `update`
+  without quotes. Put such names in quotes.
+- The check cannot see what a function does. On Kyuubi and Trino, a function
+  with side effects can change data. On Postgres, the session setting rejects
+  most writes. Some functions, for example `pg_terminate_backend` or
+  `dblink_exec`, do actions that the setting does not stop.
+- **Read-only** does not replace server permissions. For strong protection,
+  use a database account that can only read.
+- Through a connection pooler in transaction mode, for example PgBouncer, the
+  Postgres session setting can apply to a different server connection. The
+  Qrow check still applies.
+- Earlier versions of Qrow keep the setting in the workspace, but they do not
+  apply it.
 
 ## Export transfer policy
 
