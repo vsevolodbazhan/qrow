@@ -1,0 +1,11 @@
+[package]
+name = "qrow-build-info"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true

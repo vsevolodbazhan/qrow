@@ -858,19 +858,39 @@ impl Runner {
             }
             QueryState::Streaming { has_results } | QueryState::Finished { has_results } => {
                 if self.cancelled.load(Ordering::SeqCst) {
+                    let finished = if finished {
+                        true
+                    } else {
+                        cancellation.cancel()?;
+                        matches!(
+                            self.session_mut()?.finish_execution()?,
+                            Completion::Finished { .. }
+                        )
+                    };
                     self.session_mut()?.close_operation()?;
                     self.clear_target();
-                    self.log(
-                        Some(execution_id),
-                        Severity::Info,
-                        LogKind::Cancelled,
-                        "Query finished after cancellation was requested",
-                        self.execution_duration(),
-                    );
-                    self.emit(Event::Ready {
-                        more: false,
-                        limited: false,
-                    });
+                    if finished {
+                        self.log(
+                            Some(execution_id),
+                            Severity::Info,
+                            LogKind::Cancelled,
+                            "Query finished after cancellation was requested",
+                            self.execution_duration(),
+                        );
+                        self.emit(Event::Ready {
+                            more: false,
+                            limited: false,
+                        });
+                    } else {
+                        self.log(
+                            Some(execution_id),
+                            Severity::Info,
+                            LogKind::Cancelled,
+                            "Query cancelled by the server",
+                            self.execution_duration(),
+                        );
+                        self.emit(Event::Cancelled);
+                    }
                     return Ok(());
                 }
                 if !has_results {
@@ -1131,6 +1151,7 @@ impl Runner {
         self.set_cursor(Cursor::Draining);
         let started = Instant::now();
         let mut count = 0usize;
+        let mut progress_dirty = false;
         let context = source.table(None).rows.context().clone();
         let mut preview = run_export::ExportPreview::new(self.rows, self.bytes);
         let result = (|| -> Result<()> {
@@ -1154,6 +1175,7 @@ impl Runner {
             }
             let transfer_started = Instant::now();
             let initial_bytes = download.spool().unwrap().bytes();
+            let mut last_progress: Option<Instant> = None;
             loop {
                 crate::export::check_cancelled(download.cancelled())?;
                 let _fetch_memory = producer.reserve_fetch()?;
@@ -1174,24 +1196,32 @@ impl Runner {
                 producer.append(&batch.rows, download.cancelled())?;
                 count += batch.rows.len();
                 preview.append(self, execution, &mut batch.rows, &context)?;
-                self.emit(Event::DownloadProgress {
-                    execution,
-                    rows: count,
-                    bytes: download
-                        .spool()
-                        .expect("A cursor drain has a spool")
-                        .bytes(),
-                    elapsed: started.elapsed(),
-                    percentage: None,
-                });
+                let bytes = download
+                    .spool()
+                    .expect("A cursor drain has a spool")
+                    .bytes();
+                let now = Instant::now();
+                let should_emit = last_progress
+                    .is_none_or(|prev| now.duration_since(prev) >= run_export::PROGRESS_INTERVAL)
+                    || (profile.database_type == crate::model::DatabaseType::Kyuubi
+                        && profile.transfer.settings().speed_limit_mb > 0);
+                if should_emit {
+                    last_progress = Some(now);
+                    progress_dirty = false;
+                    self.emit(Event::DownloadProgress {
+                        execution,
+                        rows: count,
+                        bytes,
+                        elapsed: started.elapsed(),
+                        percentage: None,
+                    });
+                } else {
+                    progress_dirty = true;
+                }
                 drop(batch);
                 run_export::pace(
                     &profile,
-                    download
-                        .spool()
-                        .unwrap()
-                        .bytes()
-                        .saturating_sub(initial_bytes),
+                    bytes.saturating_sub(initial_bytes),
                     transfer_started,
                     download.cancelled(),
                 )?;
@@ -1200,6 +1230,18 @@ impl Runner {
             download.complete(producer)?;
             Ok(())
         })();
+        if progress_dirty {
+            self.emit(Event::DownloadProgress {
+                execution,
+                rows: count,
+                bytes: download
+                    .spool()
+                    .expect("A cursor drain has a spool")
+                    .bytes(),
+                elapsed: started.elapsed(),
+                percentage: None,
+            });
+        }
         self.rows = preview.rows;
         self.bytes = preview.bytes;
         if result.is_ok() {

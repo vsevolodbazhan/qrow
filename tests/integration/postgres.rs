@@ -537,6 +537,46 @@ fn preview_and_export_publish_rows_before_eof_and_defer_session_reuse() -> Resul
 
 #[test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn preview_publishes_small_prefix_before_pause() -> Result<()> {
+    let mut observer = connect();
+    let key = advisory_key();
+    complete(&mut *observer, &format!("SELECT pg_advisory_lock({key})"))?;
+    let mut session = connect();
+    complete(
+        &mut *session,
+        "CREATE FUNCTION pg_temp.preview_pause(i int, key bigint) RETURNS bool LANGUAGE plpgsql AS $$ BEGIN IF i = 11 THEN RAISE NOTICE 'flush prefix'; PERFORM pg_advisory_lock(key); END IF; RETURN true; END $$",
+    )?;
+    session.execute(&format!(
+        "SELECT i, pg_temp.preview_pause(i, {key}) FROM generate_series(1, 11) i"
+    ))?;
+    assert_eq!(
+        wait_for_result(
+            &mut *session,
+            Some(Instant::now() + Duration::from_secs(10))
+        )?,
+        QueryState::Streaming { has_results: true }
+    );
+    let mut rows = Vec::new();
+    while rows.len() < 10 {
+        let batch = session.fetch(10 - rows.len())?.rows;
+        assert!(!batch.is_empty());
+        rows.extend(batch);
+    }
+    assert_eq!(rows[0][0].as_deref(), Some("1"));
+    assert_eq!(rows[9][0].as_deref(), Some("10"));
+    complete(&mut *observer, &format!("SELECT pg_advisory_unlock({key})"))?;
+    assert_eq!(session.fetch(10)?.rows[0][0].as_deref(), Some("11"));
+    assert!(session.fetch(10)?.rows.is_empty());
+    assert_eq!(
+        session.finish_execution()?,
+        Completion::Finished { has_results: true }
+    );
+    session.close_operation()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn direct_export_exceeds_both_preview_limits_in_order() -> Result<()> {
     let mut session = connect();
     for (total, width) in [(100123, 0), (2000, 40000)] {

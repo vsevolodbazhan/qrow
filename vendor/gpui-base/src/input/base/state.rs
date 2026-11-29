@@ -354,6 +354,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) focus_handle: FocusHandle,
     pub(super) mode: LayoutMode,
     pub(super) text: Rope,
+    /// Monotonically incremented whenever `text` changes.
+    pub(super) text_revision: u64,
     pub(super) display_map: DisplayMap,
     pub(super) undo_manager: UndoManager,
     pub(super) search_session: super::SearchSession,
@@ -710,6 +712,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             extras: M::Extras::default(),
             focus_handle: focus_handle.clone(),
             text: "".into(),
+            text_revision: 0,
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             search_session: super::SearchSession::default(),
             search_activation_revision: 0,
@@ -1232,6 +1235,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn default_value(mut self, value: impl Into<SharedString>) -> Self {
         let text: SharedString = value.into();
         self.text = Rope::from(self.normalize_input(&text).as_ref());
+        self.text_revision = self.text_revision.wrapping_add(1);
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
             diagnostics.reset(&self.text)
         }
@@ -1277,6 +1281,14 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// nothing. See [`Self::value`] when an owned string is wanted.
     pub fn text(&self) -> &Rope {
         &self.text
+    }
+
+    /// Return a monotonically increasing revision counter that changes every
+    /// time the text content is modified (including `set_value`, `replace_all`,
+    /// undo/redo, and IME edits), and stays unchanged on cursor moves or caret
+    /// blinks.
+    pub fn text_revision(&self) -> u64 {
+        self.text_revision
     }
 
     /// Return the (0-based) [`Position`] of the cursor.
@@ -3650,6 +3662,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let old_text = self.text.clone();
             self.mode.adjust_auto_closed_pair(range, new_text.len());
             self.text.replace(range.clone(), new_text);
+            self.text_revision = self.text_revision.wrapping_add(1);
 
             M::adjust_annotations(self, range, new_text.len());
             recorded |= self.push_history(
@@ -4005,6 +4018,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         } else {
             M::adjust_annotations(self, &range, new_text.len());
         }
+        self.text_revision = self.text_revision.wrapping_add(1);
         if mask_changed {
             // A segment-based history entry no longer matches the masked
             // document, record a whole-document change instead, so that
@@ -4135,6 +4149,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
 
         M::adjust_annotations(self, &range, new_text.len());
+        self.text_revision = self.text_revision.wrapping_add(1);
         if let Some(diagnostics) = self.mode.diagnostics_mut() {
             diagnostics.reset(&self.text)
         }

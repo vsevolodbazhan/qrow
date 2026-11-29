@@ -86,12 +86,12 @@ export RUSTC_WRAPPER=sccache
 export SCCACHE_CLIENT_SIDE=1
 ```
 
-sccache does not cache the crates that Cargo builds incrementally: the `qrow`
-crate and the crates in `vendor/`. It also does not cache procedural macros,
-build scripts, or links. In a different worktree, the crates that depend on
-these crates, or whose build inputs contain the worktree path, can miss the
-cache. In one measurement, a new worktree got 78% cache hits, and the first
-UI test build took 8.5 minutes instead of 11.5 minutes.
+sccache does not cache the crates that Cargo builds incrementally: the workspace
+crates (`qrow` and the crates in `crates/`). It also does not cache procedural macros,
+build scripts, or links. Dependency crates (including `vendor/`) build with
+`incremental = false` in dev profiles so sccache can cache them across worktrees. In a
+different worktree, crates whose build inputs contain the worktree path can miss the
+cache.
 
 Do not set one `CARGO_TARGET_DIR` for many worktrees. Cargo compares file
 times to find changed files, so a worktree can use the build of the `qrow`
@@ -169,12 +169,15 @@ each hook and each CI job. Hooks export snapshots into temporary directories
 and share a build cache under `target/hook-checks`. They do not stash,
 restage, or modify working files. They do not package the application.
 
-The release profile uses one code generation unit to keep the macOS package
-within its size budget. The `perf` profile uses 16 units and no link-time
-optimization to reduce build time. Debug and test builds optimize the
-dependencies, like GPUI, but not Qrow. The UI tests run about 5 times faster
-and the E2E tests 3 times faster. The first build after a dependency change
-takes longer. Later builds compile only Qrow, as before.
+The release profile optimizes Qrow at level 2, keeps most dependencies at size
+level `s` to stay within the macOS package budget, and optimizes hot compute
+and serialization crates at level 3. Both the release and `perf` profiles use
+16 code generation units; `perf` and `bench` disable link-time optimization to
+compile faster. Debug and test builds keep line tables for Qrow and optimize
+dependencies at level 2 without incremental compilation, so `sccache` can cache
+vendored crates. The UI tests run about 5 times faster and the E2E tests 3
+times faster. The first build after a dependency change takes longer. Later
+builds compile only Qrow, as before.
 
 Optimized dependencies also make the app react faster in tests. A test must
 not depend on slow work: wait for the condition that it checks. For example,
@@ -342,9 +345,9 @@ the [packaging script](../scripts/package/macos.sh) puts it in
 place only. macOS accepts up to three numbers in a version; packaging stops if
 the version has a different form.
 
-The [build script](../build.rs) records the short Git commit of the working tree
+The [build script](../crates/qrow-build-info/build.rs) records the short Git commit of the working tree
 in the executable. The About dialog shows it with the version. Cargo runs
-the script again when `HEAD` or a reference changes. A build without Git history
+the script again when `HEAD`, the active branch reference, or `packed-refs` changes. A build without Git history
 reports the version alone. Set `QROW_COMMIT` to record the commit for such a
 build:
 

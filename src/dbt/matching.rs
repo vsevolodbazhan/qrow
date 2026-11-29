@@ -76,29 +76,26 @@ pub fn mapped_schema(index: &Index, entry: &Entry, project: &DbtProject) -> Stri
 
 /// Find the relation of `entry` in the catalog.
 pub fn find(index: &Index, entry: &Entry, project: &DbtProject, names: &CatalogNames) -> Match {
-    if !is_ephemeral(entry)
-        && !relations(index, project).contains_key(&(
-            mapped_schema(index, entry, project).to_lowercase(),
-            entry.identifier.to_lowercase(),
-        ))
-    {
-        return Match::NoRelation;
-    }
-    find_catalog(index, entry, project, names)
-}
-
-fn find_catalog(index: &Index, entry: &Entry, project: &DbtProject, names: &CatalogNames) -> Match {
     if is_ephemeral(entry) {
         return Match::NotARelation;
     }
-    let schema = mapped_schema(index, entry, project).to_lowercase();
-    let Some((schema_name, relations)) = names.schemas.get(&schema) else {
+    let schema = mapped_schema(index, entry, project);
+    let schema_lower = schema.to_lowercase();
+    let identifier_lower = entry.identifier.to_lowercase();
+    if entry_for_lower(index, project, &schema_lower, &identifier_lower).is_none() {
+        return Match::NoRelation;
+    }
+    find_catalog_lower(&schema_lower, &identifier_lower, names)
+}
+
+fn find_catalog_lower(schema_lower: &str, identifier_lower: &str, names: &CatalogNames) -> Match {
+    let Some((schema_name, relations)) = names.schemas.get(schema_lower) else {
         return Match::NoSchema;
     };
     let Some(relations) = relations else {
         return Match::NotLoaded;
     };
-    match relations.get(&entry.identifier.to_lowercase()) {
+    match relations.get(identifier_lower) {
         Some(relation) => Match::Relation {
             schema: schema_name.clone(),
             relation: relation.clone(),
@@ -109,6 +106,49 @@ fn find_catalog(index: &Index, entry: &Entry, project: &DbtProject, names: &Cata
 
 fn is_ephemeral(entry: &Entry) -> bool {
     entry.kind == Kind::Model && entry.relation_name.is_none()
+}
+
+/// Cached schema mappings per unique [`super::Symbol`], plus which lowercase
+/// mapped schema names are unambiguous across all non-ephemeral entries.
+struct SchemaCache {
+    /// `symbol -> (mapped, mapped_lower, is_unique_case)`.
+    by_symbol: HashMap<u32, (String, String, bool)>,
+}
+
+impl SchemaCache {
+    fn build(index: &Index, project: &DbtProject) -> Self {
+        let mut mapped_by_symbol: HashMap<u32, (String, String)> = HashMap::new();
+        for entry in index.entries() {
+            if is_ephemeral(entry) {
+                continue;
+            }
+            mapped_by_symbol.entry(entry.schema.0).or_insert_with(|| {
+                let mapped = mapped_schema(index, entry, project);
+                let lower = mapped.to_lowercase();
+                (mapped, lower)
+            });
+        }
+        let mut unique: HashMap<String, Option<String>> =
+            HashMap::with_capacity(mapped_by_symbol.len());
+        for (mapped, lower) in mapped_by_symbol.values() {
+            unique
+                .entry(lower.clone())
+                .and_modify(|known| {
+                    if known.as_ref().is_some_and(|old| old != mapped) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(mapped.clone()));
+        }
+        let by_symbol = mapped_by_symbol
+            .into_iter()
+            .map(|(symbol, (mapped, lower))| {
+                let is_unique = unique.get(&lower).is_some_and(Option::is_some);
+                (symbol, (mapped, lower, is_unique))
+            })
+            .collect();
+        Self { by_symbol }
+    }
 }
 
 /// How many dbt resources of a connection match catalog relations.
@@ -126,24 +166,29 @@ pub struct Summary {
 
 pub fn summary(index: &Index, project: &DbtProject, names: &CatalogNames) -> Summary {
     let mut summary = Summary::default();
-    let identities = relations(index, project);
+    let cache = SchemaCache::build(index, project);
+    let identities = relations_with_cache(index, &cache);
     for (position, entry) in index.entries().iter().enumerate() {
-        let found = if !is_ephemeral(entry)
-            && !identities.contains_key(&(
-                mapped_schema(index, entry, project).to_lowercase(),
-                entry.identifier.to_lowercase(),
-            )) {
+        if is_ephemeral(entry) {
+            continue;
+        }
+        let (mapped, schema_lower, is_unique) = &cache.by_symbol[&entry.schema.0];
+        let identifier_lower = entry.identifier.to_lowercase();
+        let found = if !*is_unique
+            || !identities.contains_key(&(schema_lower.clone(), identifier_lower.clone()))
+        {
             Match::NoRelation
         } else {
-            find_catalog(index, entry, project, names)
+            find_catalog_lower(schema_lower, &identifier_lower, names)
         };
         match found {
             Match::NotARelation => continue,
             Match::Relation { .. } => summary.matched += 1,
             Match::NotLoaded => summary.not_loaded += 1,
             Match::NoSchema | Match::NoRelation => {
-                let schema = mapped_schema(index, entry, project);
-                summary.unmatched.push((position as u32, schema, found));
+                summary
+                    .unmatched
+                    .push((position as u32, mapped.clone(), found));
             }
         }
         summary.total += 1;
@@ -154,9 +199,67 @@ pub fn summary(index: &Index, project: &DbtProject, names: &CatalogNames) -> Sum
 /// The dbt resource of the catalog relation `relation` in `schema`. A model
 /// comes before a snapshot, a seed, and a source of the same relation.
 pub fn entry_for(index: &Index, project: &DbtProject, schema: &str, relation: &str) -> Option<u32> {
-    relations(index, project)
-        .get(&(schema.to_lowercase(), relation.to_lowercase()))
-        .copied()
+    entry_for_lower(
+        index,
+        project,
+        &schema.to_lowercase(),
+        &relation.to_lowercase(),
+    )
+}
+
+fn entry_for_lower(
+    index: &Index,
+    project: &DbtProject,
+    want_schema: &str,
+    want_relation: &str,
+) -> Option<u32> {
+    // Cache mapped schema per symbol; only symbols matching `want_schema` matter,
+    // and if two distinct mapped strings fold to `want_schema` the schema is ambiguous.
+    let mut seen_symbols: HashMap<u32, Option<String>> = HashMap::new();
+    let mut canonical_schema: Option<String> = None;
+    let mut found: Option<(&str, u32)> = None;
+    let ascii_relation = want_relation.is_ascii();
+    for (position, entry) in index.entries().iter().enumerate() {
+        if is_ephemeral(entry) {
+            continue;
+        }
+        let mapped = seen_symbols.entry(entry.schema.0).or_insert_with(|| {
+            let mapped = mapped_schema(index, entry, project);
+            let matches = if want_schema.is_ascii() && mapped.is_ascii() {
+                mapped.eq_ignore_ascii_case(want_schema)
+            } else {
+                mapped.to_lowercase() == want_schema
+            };
+            matches.then_some(mapped)
+        });
+        let Some(mapped) = mapped.as_deref() else {
+            continue;
+        };
+        match &canonical_schema {
+            None => canonical_schema = Some(mapped.to_owned()),
+            Some(prev) if prev != mapped => return None,
+            Some(_) => {}
+        }
+        let ident_matches = if ascii_relation && entry.identifier.is_ascii() {
+            entry.identifier.eq_ignore_ascii_case(want_relation)
+        } else {
+            entry.identifier.to_lowercase() == want_relation
+        };
+        if !ident_matches {
+            continue;
+        }
+        let position = position as u32;
+        match found {
+            None => found = Some((&entry.identifier, position)),
+            Some((prev_ident, _)) if prev_ident != &*entry.identifier => return None,
+            Some((_, ref mut best)) => {
+                if rank(entry.kind) < rank(index.entry(*best).kind) {
+                    *best = position;
+                }
+            }
+        }
+    }
+    found.map(|(_, position)| position)
 }
 
 fn rank(kind: Kind) -> u8 {
@@ -171,43 +274,38 @@ fn rank(kind: Kind) -> u8 {
 /// The dbt resource of each catalog relation, by lowercase schema and
 /// relation, for many lookups. It chooses like [`entry_for`].
 pub fn relations(index: &Index, project: &DbtProject) -> HashMap<(String, String), u32> {
-    let schemas = unique_names(
-        index
-            .entries()
-            .iter()
-            .filter(|entry| !is_ephemeral(entry))
-            .map(|entry| mapped_schema(index, entry, project)),
-    );
+    let cache = SchemaCache::build(index, project);
+    relations_with_cache(index, &cache)
+}
+
+fn relations_with_cache(index: &Index, cache: &SchemaCache) -> HashMap<(String, String), u32> {
     type Identity = (String, String);
-    let mut relations: HashMap<Identity, Option<(Identity, u32)>> = HashMap::new();
+    let mut relations: HashMap<Identity, Option<(&str, &str, u32)>> = HashMap::new();
     for (position, entry) in index.entries().iter().enumerate() {
         if is_ephemeral(entry) {
             continue;
         }
-        let identity = (
-            mapped_schema(index, entry, project),
-            entry.identifier.to_string(),
-        );
-        if !schemas.contains_key(&identity.0.to_lowercase()) {
+        let (mapped, schema_lower, is_unique) = &cache.by_symbol[&entry.schema.0];
+        if !*is_unique {
             continue;
         }
-        let key = (identity.0.to_lowercase(), identity.1.to_lowercase());
+        let key = (schema_lower.clone(), entry.identifier.to_lowercase());
         let position = position as u32;
         relations
             .entry(key)
             .and_modify(|known| {
-                if let Some((previous, known_position)) = known {
-                    if previous != &identity {
+                if let Some((prev_schema, prev_ident, known_position)) = known {
+                    if *prev_schema != mapped.as_str() || *prev_ident != &*entry.identifier {
                         *known = None;
                     } else if rank(entry.kind) < rank(index.entry(*known_position).kind) {
                         *known_position = position;
                     }
                 }
             })
-            .or_insert(Some((identity, position)));
+            .or_insert(Some((mapped.as_str(), &entry.identifier, position)));
     }
     relations
         .into_iter()
-        .filter_map(|(key, entry)| entry.map(|(_, position)| (key, position)))
+        .filter_map(|(key, entry)| entry.map(|(_, _, position)| (key, position)))
         .collect()
 }

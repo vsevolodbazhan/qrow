@@ -1,11 +1,49 @@
-[package]
-name = "qrow"
+[workspace]
+members = [
+    "crates/qrow-build-info",
+    "crates/qrow-thrift",
+    "crates/qrow-test-support",
+]
+exclude = ["target"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
 version = "0.6.0"
 edition = "2024"
-description = "Desktop SQL workbench, written in Rust."
 license = "MIT"
 homepage = "https://qrow.dev"
 repository = "https://github.com/vsevolodbazhan/qrow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+bare_urls = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+large_stack_arrays = "warn"
+large_futures = "warn"
+needless_collect = "warn"
+redundant_clone = "warn"
+inefficient_to_string = "warn"
+
+[package]
+name = "qrow"
+version.workspace = true
+edition.workspace = true
+description = "Desktop SQL workbench, written in Rust."
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 # Qrow ships as release packages. crates.io ignores the patches in vendor/.
 publish = false
 default-run = "qrow"
@@ -26,6 +64,8 @@ required-features = ["ui"]
 embed-resource = "=3.0.11"
 
 [dependencies]
+qrow-build-info = { path = "crates/qrow-build-info" }
+qrow-thrift = { path = "crates/qrow-thrift" }
 anyhow = "1"
 async-channel = { version = "2", optional = true }
 gpui-kit = { version = "=0.6.6", features = ["tree-sitter"], optional = true }
@@ -42,6 +82,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 # JSON objects keep the order of the file, such as the columns of a dbt model.
 # GPUI turns this on for the app; the core library must not depend on it.
+# arbitrary_precision keeps unknown numeric fields in workspace files exact across saves.
 serde_json = { version = "1", features = ["preserve_order", "raw_value", "arbitrary_precision"] }
 sqlformat = "0.5"
 # Reports the workspace fields that this build does not know, so a save keeps them.
@@ -82,27 +123,23 @@ oo7 = { version = "0.6", default-features = false, features = ["async-std", "nat
 futures-lite = "2"
 
 [dev-dependencies]
+qrow-test-support = { path = "crates/qrow-test-support" }
 # Signs synthetic release checksums with synthetic keys in update tests.
 minisign = "0.7"
 csv = "1"
 proptest = "=1.11.0"
 
-# Headless UI integration tests of the real Qrow window. Keep the version and
-# source equal to the normal dependency.
-[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
-gpui-kit = { version = "=0.6.6", features = ["tree-sitter", "test-support"] }
-
 [[test]]
 name = "ui"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 [[test]]
 name = "e2e"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 [[test]]
 name = "perf"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 # AppKit's native font backend must be created on the process main thread.
 [[example]]
@@ -131,48 +168,62 @@ gpui-component = { path = "vendor/gpui-component" }
 # Remove this patch when a GPUI release includes the fix.
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 
-# Performance probes build like the release, without link-time optimization,
-# so that they compile faster.
-# Optimize dependencies, like GPUI, in debug and test builds. The UI tests run
-# about 5 times faster and the E2E tests 3 times faster. Qrow itself stays
-# unoptimized, so a change to it compiles as fast as before.
+# Keep line tables for clear backtraces while reducing debug binary size and
+# link times. Optimize dependencies, like GPUI, in debug and test builds and
+# disable incremental compilation on dependencies so sccache caches vendor/*.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+incremental = false
 
+# Performance probes build like the release, without link-time optimization,
+# so that they compile faster.
 [profile.perf]
 inherits = "release"
 lto = false
 incremental = false
 codegen-units = 16
 
+[profile.bench]
+inherits = "perf"
+
 [profile.release]
-# Keep the optional GPUI assistant inside the macOS package size budget.
-opt-level = "s"
+# Optimize Qrow itself for speed while keeping dependencies compact ("s") inside
+# the macOS package size budget, and promote hot compute crates to opt-level 3.
+opt-level = 2
 lto = "thin"
 strip = true
-codegen-units = 1
+codegen-units = 16
 
-[lints.rust]
-unsafe_code = "forbid"
-unused_must_use = "deny"
+[profile.release.package."*"]
+opt-level = "s"
 
-[lints.rustdoc]
-broken_intra_doc_links = "deny"
-bare_urls = "warn"
+[profile.release.package.parquet]
+opt-level = 3
 
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-await_holding_lock = "deny"
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
-mem_forget = "deny"
-large_stack_arrays = "warn"
-large_futures = "warn"
-needless_collect = "warn"
-redundant_clone = "warn"
-inefficient_to_string = "warn"
+[profile.release.package.lz4_flex]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.snap]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.postcard]
+opt-level = 3
+
+[lints]
+workspace = true
 
 [[bench]]
 name = "sql"

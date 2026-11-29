@@ -96,6 +96,27 @@ impl Status {
             || self.queued.iter().any(|request| request.scope == *scope)
     }
 
+    /// Return whether a schema scope for `schema` is in progress or waits,
+    /// without allocating a `Scope::Schema`.
+    pub fn includes_schema(&self, schema: &str) -> bool {
+        let matches = |s: &Scope| matches!(s, Scope::Schema(name) if name == schema);
+        self.active.as_ref().is_some_and(matches)
+            || self.queued.iter().any(|request| matches(&request.scope))
+    }
+
+    /// Return whether a relation scope for `(schema, relation)` is in progress
+    /// or waits, without allocating a `Scope::Relation`.
+    pub fn includes_relation(&self, schema: &str, relation: &str) -> bool {
+        let matches = |s: &Scope| {
+            matches!(
+                s,
+                Scope::Relation(s_name, r_name) if s_name == schema && r_name == relation
+            )
+        };
+        self.active.as_ref().is_some_and(matches)
+            || self.queued.iter().any(|request| matches(&request.scope))
+    }
+
     pub fn is_idle(&self) -> bool {
         self.active.is_none() && self.queued.is_empty()
     }
@@ -623,7 +644,10 @@ impl Runner {
                     Err(Interrupt::Cancelled) => {
                         self.queue.retain(|queued| queued.member != member)
                     }
-                    Err(Interrupt::Stopped) => break 'commands,
+                    Err(Interrupt::Stopped) => {
+                        self.save();
+                        break 'commands;
+                    }
                     Err(Interrupt::Unavailable(message)) => {
                         // The other refreshes of the member would fail in the
                         // same way. Other members connect with other settings.
@@ -648,6 +672,9 @@ impl Runner {
                     queued: self.queue.iter().cloned().collect(),
                     ..Status::default()
                 };
+                // Persist before publishing completion so closing a workspace
+                // right after a refresh finishes cannot lose the cached result.
+                self.save();
                 self.publish(true);
                 // Activity can mark the outcome read as soon as it arrives.
                 // Send the failure snapshot first so that acknowledgement
@@ -658,11 +685,11 @@ impl Runner {
                     format!("{outcome} ({})", format_duration(duration)),
                     Some(duration),
                 );
-                self.save();
                 if close_session {
                     self.close_session();
                 }
             }
+            self.save();
             self.close_session();
         }
         self.close_session();
@@ -851,6 +878,7 @@ impl Runner {
             .retain(|queued| config.member(queued.member).is_some());
         self.status.queued = self.queue.iter().cloned().collect();
         self.config = config;
+        self.save();
         self.publish(true);
     }
 

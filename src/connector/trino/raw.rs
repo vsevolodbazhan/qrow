@@ -104,42 +104,108 @@ pub(super) fn columns(raw: &RawValue) -> Result<Vec<Column>> {
     Ok(columns)
 }
 
+enum RawSource {
+    Raw(Box<RawValue>),
+    Owned(String),
+}
+
+impl RawSource {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Raw(raw) => raw.get(),
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+}
+
 pub(super) struct Rows {
-    raw: Box<RawValue>,
+    source: RawSource,
     offset: usize,
+    validate_end: bool,
+    has_read_row: bool,
+    finished: bool,
+}
+
+#[inline]
+fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn trim_json_start(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\r', '\n'])
 }
 
 impl Rows {
     pub fn new(raw: Box<RawValue>) -> Result<Self> {
-        anyhow::ensure!(
-            raw.get().trim_start().starts_with('['),
-            "Trino data is not an array"
-        );
-        let offset = raw.get().find('[').unwrap() + 1;
-        Ok(Self { raw, offset })
+        let trimmed = trim_json_start(raw.get());
+        anyhow::ensure!(trimmed.starts_with('['), "Trino data is not an array");
+        let offset = raw.get().len() - trimmed.len() + 1;
+        Ok(Self {
+            source: RawSource::Raw(raw),
+            offset,
+            validate_end: false,
+            has_read_row: false,
+            finished: false,
+        })
+    }
+
+    /// Takes ownership of a JSON array payload without copying it into a second
+    /// `Box<RawValue>` buffer. Syntax is validated as rows are decoded.
+    pub fn from_json_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let text = String::from_utf8(bytes).context("Trino segment is not valid UTF-8")?;
+        let trimmed = trim_json_start(&text);
+        anyhow::ensure!(trimmed.starts_with('['), "Trino data is not an array");
+        let offset = text.len() - trimmed.len() + 1;
+        Ok(Self {
+            source: RawSource::Owned(text),
+            offset,
+            validate_end: true,
+            has_read_row: false,
+            finished: false,
+        })
     }
 
     pub fn next(&mut self, width: usize, direct: bool) -> Result<Option<Row>> {
-        let source = self.raw.get();
+        if self.finished {
+            return Ok(None);
+        }
+        let source = self.source.as_str();
         while source
             .as_bytes()
             .get(self.offset)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.offset += 1;
-        }
-        if source.as_bytes().get(self.offset) == Some(&b',') {
-            self.offset += 1;
-        }
-        while source
-            .as_bytes()
-            .get(self.offset)
-            .is_some_and(u8::is_ascii_whitespace)
+            .copied()
+            .is_some_and(is_json_whitespace)
         {
             self.offset += 1;
         }
         if source.as_bytes().get(self.offset) == Some(&b']') {
+            if self.validate_end {
+                anyhow::ensure!(
+                    trim_json_start(&source[self.offset + 1..]).is_empty(),
+                    "Unexpected trailing Trino JSON data"
+                );
+            }
+            self.finished = true;
             return Ok(None);
+        }
+        if self.has_read_row {
+            anyhow::ensure!(
+                source.as_bytes().get(self.offset) == Some(&b','),
+                "Expected ',' between Trino JSON rows"
+            );
+            self.offset += 1;
+            while source
+                .as_bytes()
+                .get(self.offset)
+                .copied()
+                .is_some_and(is_json_whitespace)
+            {
+                self.offset += 1;
+            }
+            anyhow::ensure!(
+                source.as_bytes().get(self.offset) != Some(&b']'),
+                "Unexpected trailing comma in Trino JSON rows"
+            );
         }
         let mut sequence =
             serde_json::Deserializer::from_str(&source[self.offset..]).into_iter::<&RawValue>();
@@ -148,6 +214,7 @@ impl Rows {
         let mut deserializer = serde_json::Deserializer::from_str(raw.get());
         let row = RowSeed { width, direct }.deserialize(&mut deserializer)?;
         deserializer.end()?;
+        self.has_read_row = true;
         Ok(Some(row))
     }
 }
@@ -181,16 +248,33 @@ impl<'de> Visitor<'de> for RowSeed {
             let value = if value == "null" {
                 None
             } else if value.starts_with('"') {
-                let mut deserializer = serde_json::Deserializer::from_str(value);
-                let value = de::Deserializer::deserialize_str(
-                    &mut deserializer,
-                    CellText {
-                        direct: self.direct,
-                        remaining: budget::MAX_ROW_BYTES.saturating_sub(bytes),
-                    },
-                )
-                .map_err(de::Error::custom)?;
-                Some(value)
+                let inner = &value[1..value.len() - 1];
+                let remaining = budget::MAX_ROW_BYTES.saturating_sub(bytes);
+                let decoded = if !inner.as_bytes().contains(&b'\\') {
+                    // Fast path for unescaped JSON strings: validate bounds directly
+                    // without spawning a third serde_json::Deserializer.
+                    if self.direct && inner.len() > budget::MAX_CELL_BYTES {
+                        return Err(de::Error::custom("Trino export cell exceeds 8 MiB"));
+                    }
+                    if self.direct && inner.len() > remaining {
+                        return Err(de::Error::custom("Trino export row exceeds 16 MiB"));
+                    }
+                    if inner.len() > budget::MAX_ROW_BYTES {
+                        return Err(de::Error::custom("Trino cell exceeds 16 MiB"));
+                    }
+                    inner.to_owned()
+                } else {
+                    let mut deserializer = serde_json::Deserializer::from_str(value);
+                    de::Deserializer::deserialize_str(
+                        &mut deserializer,
+                        CellText {
+                            direct: self.direct,
+                            remaining,
+                        },
+                    )
+                    .map_err(de::Error::custom)?
+                };
+                Some(decoded)
             } else {
                 if self.direct && value.len() > budget::MAX_CELL_BYTES {
                     return Err(de::Error::custom("Trino export cell exceeds 8 MiB"));
@@ -321,6 +405,45 @@ mod tests {
         let mut rows = Rows::new(serde_json::from_str(&page)?)?;
         assert_eq!(rows.next(1, true)?, Some(vec![None]));
         assert!(rows.next(2, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn from_json_bytes_rejects_malformed_row_separators() -> Result<()> {
+        for bad in [
+            "[[1][2]]",
+            "[[1],]",
+            "[,]",
+            "[[1]], [2]",
+            "[[1]] extra",
+            "[[1]]\u{00A0}",
+            "[[1]\x0c,[2]]",
+        ] {
+            let mut rows = Rows::from_json_bytes(bad.as_bytes().to_vec())?;
+            let mut outcome = Ok(());
+            loop {
+                match rows.next(1, true) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(err) => {
+                        outcome = Err(err);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                outcome.is_err(),
+                "expected error for malformed JSON {bad:?}"
+            );
+        }
+        assert!(Rows::from_json_bytes("\u{00A0}[[1]]".as_bytes().to_vec()).is_err());
+        let mut empty = Rows::from_json_bytes(b" [ ] ".to_vec())?;
+        assert_eq!(empty.next(1, true)?, None);
+        assert_eq!(empty.next(1, true)?, None);
+        let mut valid = Rows::from_json_bytes(b"[[1], [2]]".to_vec())?;
+        assert_eq!(valid.next(1, true)?, Some(vec![Some("1".into())]));
+        assert_eq!(valid.next(1, true)?, Some(vec![Some("2".into())]));
+        assert_eq!(valid.next(1, true)?, None);
         Ok(())
     }
 }

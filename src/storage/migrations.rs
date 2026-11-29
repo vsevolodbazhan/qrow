@@ -212,6 +212,31 @@ pub fn migrate_value(mut value: Value, spec: &VersionSpec) -> Result<MigratedDoc
     })
 }
 
+/// Serializes `body` as pretty-printed JSON with envelope metadata
+/// (`min_reader_version`, `written_by`) appended directly, avoiding an
+/// intermediate `serde_json::Value` DOM when there are no unknown fields or
+/// preserved newer-version metadata to merge.
+pub fn serialize_pretty_enveloped<T: serde::Serialize>(
+    body: &T,
+    spec: &VersionSpec,
+) -> Result<Vec<u8>> {
+    use std::io::Write as _;
+    let mut bytes = serde_json::to_vec_pretty(body)?;
+    if bytes.ends_with(b"\n}") {
+        bytes.truncate(bytes.len() - 2);
+        write!(
+            &mut bytes,
+            ",\n  \"{MIN_READER_VERSION}\": {},\n  \"{WRITTEN_BY}\": {}\n}}",
+            spec.min_reader,
+            serde_json::to_string(crate::build_info::RELEASE_VERSION)?
+        )?;
+        return Ok(bytes);
+    }
+    let mut value = serde_json::to_value(body)?;
+    stamp_envelope(&mut value, spec, None);
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
 /// Applies file envelope metadata (`version`, `min_reader_version`,
 /// `written_by`) to a serialized JSON value before writing it to disk.
 pub fn stamp_envelope(value: &mut Value, spec: &VersionSpec, preserved: Option<PreservedVersion>) {
@@ -429,5 +454,23 @@ mod tests {
             error.contains("Unsupported test document version 3"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn serialize_pretty_enveloped_matches_stamp_envelope() {
+        #[derive(serde::Serialize)]
+        struct Doc {
+            version: u32,
+            name: &'static str,
+        }
+        let doc = Doc {
+            version: TEST_SPEC.current,
+            name: "sample",
+        };
+        let direct = serialize_pretty_enveloped(&doc, &TEST_SPEC).unwrap();
+        let mut value = serde_json::to_value(&doc).unwrap();
+        stamp_envelope(&mut value, &TEST_SPEC, None);
+        let stamped = serde_json::to_vec_pretty(&value).unwrap();
+        assert_eq!(direct, stamped);
     }
 }

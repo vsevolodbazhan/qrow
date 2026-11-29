@@ -106,21 +106,17 @@ pub fn write(
             }
             for row in table.lines() {
                 check_cancelled(cancel)?;
-                let number = (row + 1).to_string();
+                let number = row_numbers.then(|| (row + 1).to_string());
                 if options.pretty {
                     pretty_line(
                         out,
-                        row_numbers.then_some((number.as_str(), number_width)),
+                        number.as_deref().map(|n| (n, number_width)),
                         table.values(row),
                         &widths,
                         cancel,
                     )?;
                 } else {
-                    line(
-                        out,
-                        row_numbers.then_some(number.as_str()),
-                        table.values(row),
-                    )?;
+                    line(out, number.as_deref(), table.values(row))?;
                 }
             }
         }
@@ -153,10 +149,10 @@ pub fn write(
             )?;
             for row in table.lines() {
                 check_cancelled(cancel)?;
-                let number = (row + 1).to_string();
+                let number = row_numbers.then(|| (row + 1).to_string());
                 code_line(
                     out,
-                    row_numbers.then_some((number.as_str(), number_width)),
+                    number.as_deref().map(|n| (n, number_width)),
                     table.values(row),
                     &widths,
                     cap,
@@ -177,31 +173,56 @@ pub(crate) fn line<'a>(
     out.write_all(b"|")?;
     for value in number.into_iter().map(Some).chain(values) {
         out.write_all(b" ")?;
-        write_cell(out, value.unwrap_or("NULL"), false)?;
+        write_cell(out, value.unwrap_or("NULL"), false, false)?;
         out.write_all(b" |")?;
     }
     out.write_all(b"\n")
 }
-fn write_cell(out: &mut impl Write, value: &str, escape_tabs: bool) -> io::Result<()> {
-    let mut chars = value.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\t' if escape_tabs => out.write_all(b"&#9;")?,
-            '\\' => out.write_all(b"\\\\")?,
-            '|' => out.write_all(b"\\|")?,
-            '\r' | '\n' => {
-                if ch == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                out.write_all(b"<br>")?;
-            }
-            _ => {
-                let mut bytes = [0; 4];
-                out.write_all(ch.encode_utf8(&mut bytes).as_bytes())?;
+fn write_cell(
+    out: &mut impl Write,
+    value: &str,
+    escape_tabs: bool,
+    measure: bool,
+) -> io::Result<usize> {
+    let mut width = 0usize;
+    let mut start = 0usize;
+    let mut chars = value.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        let replacement: Option<(&[u8], usize)> = match ch {
+            '\t' if escape_tabs => Some((b"&#9;", 4)),
+            '\\' => Some((b"\\\\", 2)),
+            '|' => Some((b"\\|", 2)),
+            '\r' | '\n' => Some((b"<br>", 4)),
+            _ => None,
+        };
+        let Some((escaped, escaped_width)) = replacement else {
+            continue;
+        };
+        let span = &value[start..index];
+        if !span.is_empty() {
+            out.write_all(span.as_bytes())?;
+            if measure {
+                width += span.width();
             }
         }
+        out.write_all(escaped)?;
+        if measure {
+            width += escaped_width;
+        }
+        start = index + ch.len_utf8();
+        if ch == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+            let (next_index, _) = chars.next().unwrap();
+            start = next_index + 1;
+        }
     }
-    Ok(())
+    let tail = &value[start..];
+    if !tail.is_empty() {
+        out.write_all(tail.as_bytes())?;
+        if measure {
+            width += tail.width();
+        }
+    }
+    Ok(width)
 }
 
 /// Width after Markdown escaping, without allocating another cell buffer.
@@ -258,8 +279,8 @@ pub(crate) fn pretty_line<'a>(
             .map(|(value, width)| (value.unwrap_or("NULL"), *width)),
     ) {
         out.write_all(b" ")?;
-        write_cell(out, text, true)?;
-        padding(out, width.saturating_sub(table_width(text)), b' ', cancel)?;
+        let written = write_cell(out, text, true, true)?;
+        padding(out, width.saturating_sub(written), b' ', cancel)?;
         out.write_all(b" |")?;
     }
     out.write_all(b"\n")
@@ -391,16 +412,28 @@ pub(crate) fn code_line<'a>(
             cap
         };
         let (prefix, written, truncated) = clipped(text, limit);
-        for ch in prefix.chars() {
-            let ch = if ch.is_control() { ' ' } else { ch };
-            let mut bytes = [0; 4];
-            out.write_all(ch.encode_utf8(&mut bytes).as_bytes())?;
+        let mut start = 0usize;
+        for (index, ch) in prefix.char_indices() {
+            if ch.is_control() {
+                if start < index {
+                    out.write_all(&prefix.as_bytes()[start..index])?;
+                }
+                out.write_all(b" ")?;
+                start = index + ch.len_utf8();
+            }
+        }
+        if start < prefix.len() {
+            out.write_all(&prefix.as_bytes()[start..])?;
         }
         if truncated {
             out.write_all("…".as_bytes())?;
         }
-        for _ in written..width {
-            out.write_all(b" ")?;
+        let mut pad = width.saturating_sub(written);
+        const SPACES: [u8; 64] = [b' '; 64];
+        while pad > 0 {
+            let chunk = pad.min(SPACES.len());
+            out.write_all(&SPACES[..chunk])?;
+            pad -= chunk;
         }
         out.write_all(b" |")?;
     }

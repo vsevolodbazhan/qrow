@@ -137,6 +137,9 @@ pub struct ClaudeHarness {
     /// Events that one message gave in addition to the event that
     /// `next_input` returned for it.
     queued: VecDeque<AssistantEvent>,
+    /// Snapshot parsed from the initial `start_control()` during launch so the
+    /// first `snapshot()` call does not kill and respawn the control process.
+    initial_snapshot: Option<HarnessSnapshot>,
 }
 
 impl ClaudeHarness {
@@ -171,8 +174,10 @@ impl ClaudeHarness {
             config_dir,
             web_search,
             queued: VecDeque::new(),
+            initial_snapshot: None,
         };
-        harness.start_control()?;
+        let response = harness.start_control()?;
+        harness.initial_snapshot = Some(snapshot_from_initialize(&response));
         Ok(harness)
     }
 
@@ -304,6 +309,9 @@ impl ClaudeHarness {
     }
 
     pub fn snapshot(&mut self) -> Result<HarnessSnapshot> {
+        if let Some(snapshot) = self.initial_snapshot.take() {
+            return Ok(snapshot);
+        }
         let response = self.start_control()?;
         Ok(snapshot_from_initialize(&response))
     }

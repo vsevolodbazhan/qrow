@@ -4,7 +4,6 @@ import base64
 import argparse
 import os
 from pathlib import Path
-import platform
 import socket
 import ssl
 import shutil
@@ -25,9 +24,9 @@ IMAGE = "trinodb/trino:483@sha256:db58cc93e593a2706553745f276bb119c9810e69918be5
 STORAGE_IMAGE = "adobe/s3mock:5.2.3@sha256:ab01a6946750f451ca215a47e91030695b260e4003b8a5a6201d25029b8fca92"
 
 
-# The real-window tests run on macOS and Linux. On Linux, GPUI's test support
-# is behind the ui-test feature.
-UI_TEST_FEATURE = ("--features", "ui-test") if platform.system() == "Linux" else ()
+# The real-window tests run on macOS and Linux. GPUI's test support is behind
+# the ui-test feature on every platform.
+UI_TEST_FEATURE = ("--features", "ui-test")
 
 
 def command(*args, **kwargs):

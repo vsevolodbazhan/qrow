@@ -30,6 +30,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Default)]
 pub(super) struct Updates {
     setup: Option<Arc<Setup>>,
+    trust: crate::tls::Trust,
     updater: Option<Arc<Updater>>,
     pub(super) status: Status,
     /// Wall-clock time, so that time asleep counts toward the next check.
@@ -52,6 +53,10 @@ pub(super) struct Updates {
     /// The update that the last Restart to update did not install, until the
     /// window reports it.
     failed_install: Option<update::FailedInstall>,
+    /// True while startup download cleanup is still running on a background thread.
+    cleanup_in_flight: bool,
+    /// True when the user triggered a manual check while startup cleanup was running.
+    pending_manual_check: bool,
 }
 
 #[derive(Clone, Default)]
@@ -72,23 +77,10 @@ pub(super) enum Status {
 
 impl Updates {
     pub(super) fn new(setup: Option<Arc<Setup>>, trust: &crate::tls::Trust) -> Self {
-        let updater = setup.as_ref().and_then(|setup| {
-            Updater::new(setup.source.clone(), trust)
-                .map_err(|error| eprintln!("Update checks are off: {error:#}"))
-                .ok()
-                .map(Arc::new)
-        });
-        let setup = updater.is_some().then_some(setup).flatten();
-        let failed_install = setup.as_ref().and_then(|setup| setup.clean_downloads());
-        let status = match &failed_install {
-            Some(failed) => Status::Failed(format!("Qrow {} did not install.", failed.version)),
-            None => Status::Idle,
-        };
         Self {
             setup,
-            updater,
-            status,
-            failed_install,
+            trust: trust.clone(),
+            updater: None,
             ..Self::default()
         }
     }
@@ -247,13 +239,29 @@ impl Qrow {
     /// Starts the daily check. The timer runs for the life of the window and
     /// reads the setting at each tick, so the switch applies at once.
     pub(super) fn start_update_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.updates.enabled() {
+        let Some(setup) = self.updates.setup.clone() else {
             return;
-        }
+        };
+        self.updates.cleanup_in_flight = true;
+        let cleanup = cx
+            .background_executor()
+            .spawn(async move { setup.clean_downloads() });
         cx.spawn_in(window, async move |weak, cx| {
-            // The window is open now and can show the toast.
+            let failed = cleanup.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.report_failed_install(window, cx)
+                this.updates.cleanup_in_flight = false;
+                if let Some(failed) = failed {
+                    if matches!(this.updates.status, Status::Idle) {
+                        this.updates.status =
+                            Status::Failed(format!("Qrow {} did not install.", failed.version));
+                    }
+                    this.updates.failed_install = Some(failed);
+                    this.report_failed_install(window, cx);
+                    cx.notify();
+                }
+                if std::mem::take(&mut this.updates.pending_manual_check) {
+                    this.check_for_updates(true, window, cx);
+                }
             });
             cx.background_executor().timer(FIRST_CHECK_DELAY).await;
             loop {
@@ -291,11 +299,15 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(setup), Some(updater)) =
-            (self.updates.setup.clone(), self.updates.updater.clone())
-        else {
+        let Some(setup) = self.updates.setup.clone() else {
             return;
         };
+        if self.updates.cleanup_in_flight {
+            if manual {
+                self.updates.pending_manual_check = true;
+            }
+            return;
+        }
         // A found update stays until the restart; a later check would only
         // download it again.
         if self.updates.busy() || (!manual && self.updates.can_restart()) {
@@ -312,13 +324,33 @@ impl Qrow {
         let current = setup.current.clone();
         let channel = self.update_channel();
         self.updates.checked_channel = Some(channel);
-        let check = cx
-            .background_executor()
-            .spawn(async move { updater.check(&current, channel) });
+        let existing_updater = self.updates.updater.clone();
+        let trust = self.updates.trust.clone();
+        let check = cx.background_executor().spawn(async move {
+            let updater = match existing_updater {
+                Some(updater) => updater,
+                None => match Updater::new(setup.source.clone(), &trust) {
+                    Ok(updater) => Arc::new(updater),
+                    Err(error) => {
+                        eprintln!("Update checks are off: {error:#}");
+                        return (None, Err(error));
+                    }
+                },
+            };
+            let result = updater.check(&current, channel);
+            (Some(updater), result)
+        });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = check.await;
+            let (updater, result) = check.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.finish_update_check(result, manual, window, cx)
+                if let Some(updater) = updater {
+                    this.updates.updater = Some(updater);
+                    this.finish_update_check(result, manual, window, cx);
+                } else {
+                    this.updates.setup = None;
+                    this.updates.status = Status::Idle;
+                    cx.notify();
+                }
             });
         })
         .detach();

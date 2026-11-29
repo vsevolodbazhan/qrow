@@ -10,16 +10,26 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     net::TcpStream,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+
+const SYSTEM_CONFIG_TTL: Duration = Duration::from_secs(60);
+
+static SYSTEM_CONFIG: Mutex<Option<(Instant, u64, Arc<ClientConfig>)>> = Mutex::new(None);
+static SYSTEM_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+static SYSTEM_REFRESH: Mutex<()> = Mutex::new(());
 
 /// The certificate authorities that verify servers.
 #[derive(Clone)]
 pub struct Trust {
     authorities: Authorities,
-    config: Arc<OnceLock<Result<Arc<ClientConfig>, String>>>,
+    config: Option<Arc<Mutex<Option<Arc<ClientConfig>>>>>,
 }
 
 #[derive(Clone)]
@@ -48,7 +58,7 @@ impl Trust {
     pub fn system() -> Self {
         Self {
             authorities: Authorities::System,
-            config: Arc::default(),
+            config: None,
         }
     }
 
@@ -63,35 +73,73 @@ impl Trust {
         );
         Ok(Self {
             authorities: Authorities::Only(Arc::new(certificates)),
-            config: Arc::default(),
+            config: Some(Arc::default()),
         })
     }
 
     pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>> {
-        self.config
-            .get_or_init(|| self.build().map_err(|error| format!("{error:#}")))
-            .clone()
-            .map_err(anyhow::Error::msg)
+        Ok(self.client_config_with_generation()?.0)
     }
 
-    fn build(&self) -> Result<Arc<ClientConfig>> {
+    pub(crate) fn client_config_with_generation(&self) -> Result<(Arc<ClientConfig>, u64)> {
+        if let Some(cache) = &self.config {
+            if let Some(existing) = crate::sync::LockExt::lock_unpoisoned(cache.as_ref()).clone() {
+                return Ok((existing, 0));
+            }
+            let (built, _) = self.build()?;
+            let mut slot = crate::sync::LockExt::lock_unpoisoned(cache.as_ref());
+            Ok((slot.get_or_insert(built).clone(), 0))
+        } else {
+            {
+                let slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+                if let Some((loaded_at, generation, config)) = slot.as_ref()
+                    && (cfg!(windows) || loaded_at.elapsed() < SYSTEM_CONFIG_TTL)
+                {
+                    return Ok((config.clone(), *generation));
+                }
+            }
+            let _refresh = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_REFRESH);
+            {
+                let slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+                if let Some((loaded_at, generation, config)) = slot.as_ref()
+                    && (cfg!(windows) || loaded_at.elapsed() < SYSTEM_CONFIG_TTL)
+                {
+                    return Ok((config.clone(), *generation));
+                }
+            }
+            let (built, cacheable) = self.build()?;
+            let generation = SYSTEM_CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed);
+            if cacheable {
+                let mut slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+                *slot = Some((Instant::now(), generation, built.clone()));
+            }
+            Ok((built, generation))
+        }
+    }
+
+    fn build(&self) -> Result<(Arc<ClientConfig>, bool)> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder =
             ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
         #[cfg(windows)]
         if matches!(self.authorities, Authorities::System) {
             use rustls_platform_verifier::BuilderVerifierExt;
-            return Ok(Arc::new(
-                builder
-                    .with_platform_verifier()
-                    .context("Could not use the Windows certificate verifier")?
-                    .with_no_client_auth(),
+            return Ok((
+                Arc::new(
+                    builder
+                        .with_platform_verifier()
+                        .context("Could not use the Windows certificate verifier")?
+                        .with_no_client_auth(),
+                ),
+                true,
             ));
         }
         let mut roots = RootCertStore::empty();
+        let mut cacheable = true;
         match &self.authorities {
             Authorities::System => {
                 let found = rustls_native_certs::load_native_certs();
+                cacheable = found.errors.is_empty();
                 let (added, _) = roots.add_parsable_certificates(found.certs);
                 anyhow::ensure!(
                     added > 0,
@@ -107,7 +155,7 @@ impl Trust {
             }
         }
         let config = builder.with_root_certificates(roots).with_no_client_auth();
-        Ok(Arc::new(config))
+        Ok((Arc::new(config), cacheable))
     }
 
     /// Completes a TLS handshake on `stream` and verifies that the server

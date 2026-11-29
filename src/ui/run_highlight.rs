@@ -9,17 +9,17 @@ const BACKGROUND_INDEX_BYTES: usize = 64 * 1024;
 
 /// The statements of one text of the editor.
 struct Indexed {
-    text: Rope,
+    revision: u64,
     sql: String,
     statements: StatementIndex,
 }
 
 impl Indexed {
-    fn new(text: Rope) -> Self {
+    fn new(revision: u64, text: Rope) -> Self {
         let sql = text.to_string();
         let statements = StatementIndex::new(&sql);
         Self {
-            text,
+            revision,
             sql,
             statements,
         }
@@ -35,9 +35,12 @@ impl Indexed {
 #[derive(Default)]
 struct State {
     index: Option<Indexed>,
-    /// The text that indexes on a background thread, with its task. An edit
-    /// replaces it; a cursor move or a caret blink waits for it.
-    indexing: Option<(Rope, Task<()>)>,
+    /// The text revision that indexes on a background thread, with its task.
+    /// An edit replaces it; a cursor move or a caret blink waits for it.
+    indexing: Option<(u64, Task<()>)>,
+    /// The last `(text_revision, selected_range)` that updated the tint, so
+    /// caret blinks and unrelated notifications exit in O(1).
+    last_seen: Option<(u64, Range<usize>)>,
 }
 
 /// Tints the statement that Run uses when nothing is selected, and keeps the
@@ -45,57 +48,79 @@ struct State {
 pub(super) fn track<T: 'static>(input: &Entity<EditorState>, cx: &mut Context<T>) -> Subscription {
     let state: Rc<RefCell<State>> = Rc::default();
     let subscription = cx.observe(input, move |_, input, cx| {
-        let (text, selection) = {
+        let (revision, selection, text_len) = {
             let editor = input.read(cx);
-            (editor.text().clone(), editor.selected_range())
+            (
+                editor.text_revision(),
+                editor.selected_range(),
+                editor.text().len(),
+            )
         };
+        {
+            let borrowed = state.borrow();
+            if borrowed
+                .last_seen
+                .as_ref()
+                .is_some_and(|(rev, sel)| *rev == revision && *sel == selection)
+                && (borrowed.indexing.is_none() || !selection.is_empty())
+            {
+                return;
+            }
+        }
         let target = if !selection.is_empty() {
+            state.borrow_mut().last_seen = Some((revision, selection));
             None
         } else {
             let current = state
                 .borrow()
                 .index
                 .as_ref()
-                .is_some_and(|indexed| indexed.text == text);
-            if !current && text.len() > BACKGROUND_INDEX_BYTES {
+                .is_some_and(|indexed| indexed.revision == revision);
+            if !current && text_len > BACKGROUND_INDEX_BYTES {
                 // The tint stays until the index of this text is ready. The
                 // editor then notifies, and this observer runs again.
                 let mut pending = state.borrow_mut();
                 if pending
                     .indexing
                     .as_ref()
-                    .is_some_and(|(indexing, _)| *indexing == text)
+                    .is_some_and(|(indexing_rev, _)| *indexing_rev == revision)
                 {
                     return;
                 }
+                let text = input.read(cx).text().clone();
                 let finished = state.clone();
                 let input = input.downgrade();
-                let indexing = text.clone();
                 let task = cx.spawn(async move |_, cx| {
-                    let indexed = cx.background_spawn(async move { Indexed::new(text) }).await;
+                    let indexed = cx
+                        .background_spawn(async move { Indexed::new(revision, text) })
+                        .await;
                     {
                         let mut state = finished.borrow_mut();
                         if state
                             .indexing
                             .as_ref()
-                            .is_some_and(|(indexing, _)| *indexing == indexed.text)
-                            && let Some((_, task)) = state.indexing.take()
+                            .is_some_and(|(indexing_rev, _)| *indexing_rev == indexed.revision)
                         {
-                            // This task runs now, so it must not cancel itself.
-                            task.detach();
+                            if let Some((_, task)) = state.indexing.take() {
+                                // This task runs now, so it must not cancel itself.
+                                task.detach();
+                            }
+                            state.index = Some(indexed);
+                            state.last_seen = None;
                         }
-                        state.index = Some(indexed);
                     }
                     let _ = input.update(cx, |_, cx| cx.notify());
                 });
-                pending.indexing = Some((indexing, task));
+                pending.indexing = Some((revision, task));
                 return;
             }
             let mut state = state.borrow_mut();
             if !current {
                 state.indexing = None;
-                state.index = Some(Indexed::new(text));
+                let text = input.read(cx).text().clone();
+                state.index = Some(Indexed::new(revision, text));
             }
+            state.last_seen = Some((revision, selection.clone()));
             state
                 .index
                 .as_ref()

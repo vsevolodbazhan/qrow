@@ -21,7 +21,7 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     highlighter::{HighlightTheme, SyntaxHighlighter},
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputState},
     scroll::ScrollableElement as _,
     tag::Tag,
     text::{TextView, TextViewState, TextViewStyle},
@@ -623,8 +623,13 @@ impl DbtDetailsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter columns"));
-        let subscription = cx.subscribe(&filter, |this, _, _: &InputEvent, cx| {
-            this.filter_changed(cx)
+        let mut last_filter_rev = filter.read(cx).text_revision();
+        let subscription = cx.observe(&filter, move |this, input, cx| {
+            let rev = input.read(cx).text_revision();
+            if rev != last_filter_rev {
+                last_filter_rev = rev;
+                this.filter_changed(cx);
+            }
         });
         let mut view = Self {
             profile,
@@ -998,12 +1003,15 @@ impl DbtDetailsView {
         state
     }
 
-    /// Parse the column descriptions before the user opens the columns, for
-    /// example while the pointer is on their header.
+    /// Parse the first page of column descriptions before the user opens the
+    /// columns, for example while the pointer is on their header, without
+    /// eagerly parsing hundreds of columns on hover alone.
     fn prefetch_columns(&self, cx: &mut Context<Self>) {
+        const PREFETCH_LIMIT: usize = 20;
         let Some(data) = &self.data else {
             return;
         };
+        let mut prefetched = 0;
         for (position, column) in data.columns.iter().enumerate() {
             if !column.description.is_empty() {
                 self.markdown_state(
@@ -1012,6 +1020,10 @@ impl DbtDetailsView {
                     Row::Column(position),
                     cx,
                 );
+                prefetched += 1;
+                if prefetched >= PREFETCH_LIMIT {
+                    break;
+                }
             }
         }
     }

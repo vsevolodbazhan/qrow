@@ -1101,7 +1101,35 @@ impl CatalogSettings {
 }
 
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.trim().to_lowercase().chars().collect();
+    let trimmed = pattern.trim();
+    if trimmed.is_ascii() && text.is_ascii() {
+        let pattern = trimmed.as_bytes();
+        let text = text.as_bytes();
+        let (mut p, mut t) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while t < text.len() {
+            match pattern.get(p) {
+                Some(&b'*') => {
+                    star = Some((p, t));
+                    p += 1;
+                }
+                Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&text[t]) => {
+                    p += 1;
+                    t += 1;
+                }
+                _ => match star {
+                    Some((star_p, star_t)) => {
+                        p = star_p + 1;
+                        t = star_t + 1;
+                        star = Some((star_p, star_t + 1));
+                    }
+                    None => return false,
+                },
+            }
+        }
+        return pattern[p..].iter().all(|&c| c == b'*');
+    }
+    let pattern: Vec<char> = trimmed.to_lowercase().chars().collect();
     let text: Vec<char> = text.to_lowercase().chars().collect();
     // Iterative matching with one backtrack point keeps the cost linear in practice.
     let (mut p, mut t) = (0, 0);

@@ -199,27 +199,21 @@ fn markdown(
         for row in table.row_indices.clone() {
             check_cancelled(cancel)?;
             count += 1;
-            let number = count.to_string();
+            let number = options.row_numbers.then(|| count.to_string());
             match options.style {
                 markdown::Style::Table if pretty => markdown::pretty_line(
                     out,
-                    options
-                        .row_numbers
-                        .then_some((number.as_str(), number_width)),
+                    number.as_deref().map(|n| (n, number_width)),
                     table.values(row),
                     &widths,
                     cancel,
                 )?,
-                markdown::Style::Table => markdown::line(
-                    out,
-                    options.row_numbers.then_some(number.as_str()),
-                    table.values(row),
-                )?,
+                markdown::Style::Table => {
+                    markdown::line(out, number.as_deref(), table.values(row))?
+                }
                 markdown::Style::CodeBlock => markdown::code_line(
                     out,
-                    options
-                        .row_numbers
-                        .then_some((number.as_str(), number_width)),
+                    number.as_deref().map(|n| (n, number_width)),
                     table.values(row),
                     &widths,
                     options.max_cell_width,

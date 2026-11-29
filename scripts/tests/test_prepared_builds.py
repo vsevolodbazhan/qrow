@@ -31,6 +31,14 @@ class VariantTests(unittest.TestCase):
         self.assertIn("--run-ignored", runtime)
         self.assertIn("ci", runtime)
 
+    def test_multiple_target_flags_are_unioned_then_intersected_with_filters(self):
+        command = ["cargo", "nextest", "run", "--features", "ui-test", "--lib", "--test", "integration",
+                   "-E", "not binary(ui)"]
+        _, selection, runtime = builds.split(command)
+        self.assertEqual(selection, ["--lib", "--test", "integration"])
+        self.assertIn("(kind(lib) | binary(=integration)) & (not binary(ui))", runtime)
+        self.assertEqual(runtime.count("-E"), 1)
+
     def test_backend_and_connector_suites_share_one_no_ui_archive(self):
         value = contract.plan(ROOT, targets.host_target().name, ["backend", "postgres-core", "trino-core"], "docker")
         variants = builds.variants(value)

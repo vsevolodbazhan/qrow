@@ -12,9 +12,10 @@ metadata = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target], text=True, encoding="utf-8"
 ))
 resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
+workspace_members = set(metadata.get("workspace_members", ()))
 sections = ["Qrow: third-party license notices\n\nIncludes target dependencies and build/test dependencies.\n"]
 for package in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
-    if package["id"] not in resolved or package["name"] == "qrow":
+    if package["id"] not in resolved or package["id"] in workspace_members or package["name"] == "qrow":
         continue
     root = pathlib.Path(package["manifest_path"]).parent
     sections.append(f"\n{'=' * 72}\n{package['name']} {package['version']}\nLicense: {package.get('license') or 'see supplied license file'}\nSource: {package.get('repository') or package.get('source')}\n")

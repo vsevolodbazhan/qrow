@@ -18,7 +18,7 @@ impl Fixture {
             directory: None,
             manifests: HashMap::new(),
             watcher: None,
-            watched: HashSet::new(),
+            watched: HashMap::new(),
             due: HashMap::new(),
             settle: SETTLE,
             rx,

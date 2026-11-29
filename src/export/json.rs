@@ -70,12 +70,21 @@ pub fn write(
 pub(crate) struct Stream<'a, W> {
     out: &'a mut W,
     names: Vec<String>,
+    cached_keys: Option<CachedKeys>,
     kinds: Vec<Kind>,
     options: &'a Options,
     lines: bool,
     count: usize,
     _memory: std::sync::Arc<super::budget::Allowance>,
 }
+
+struct CachedKeys {
+    data: Vec<u8>,
+    ranges: Vec<std::ops::Range<usize>>,
+    _allocation: super::budget::Allocation,
+}
+
+const MAX_CACHED_KEYS_BYTES: usize = 4 * super::budget::MIB;
 
 impl<'a, W: Write> Stream<'a, W> {
     pub(crate) fn new<'b>(
@@ -87,6 +96,8 @@ impl<'a, W: Write> Stream<'a, W> {
         let memory = super::budget::GLOBAL.allowance(64 * super::budget::MIB)?;
         let columns: Vec<_> = columns.collect();
         let names = value::column_names(columns.iter().map(|column| column.name.as_str()));
+        let pretty = options.pretty && !lines;
+        let cached_keys = build_key_prefixes(&names, pretty, &memory)?;
         let kinds = columns
             .iter()
             .map(|column| Kind::of(&column.data_type))
@@ -97,6 +108,7 @@ impl<'a, W: Write> Stream<'a, W> {
         Ok(Self {
             out,
             names,
+            cached_keys,
             kinds,
             options,
             lines,
@@ -130,14 +142,18 @@ impl<'a, W: Write> Stream<'a, W> {
             }
             out.write_all(b"{")?;
             for (column, text) in table.values(row).enumerate() {
-                if column > 0 {
-                    out.write_all(b",")?;
+                if let Some(keys) = &self.cached_keys {
+                    out.write_all(&keys.data[keys.ranges[column].clone()])?;
+                } else {
+                    if column > 0 {
+                        out.write_all(b",")?;
+                    }
+                    if pretty {
+                        out.write_all(b"\n    ")?;
+                    }
+                    serde_json::to_writer(&mut *out, &self.names[column])?;
+                    out.write_all(if pretty { b": " } else { b":" })?;
                 }
-                if pretty {
-                    out.write_all(b"\n    ")?;
-                }
-                serde_json::to_writer(&mut *out, &self.names[column])?;
-                out.write_all(if pretty { b": " } else { b":" })?;
                 let kind = match line_kind {
                     // The column names of a transposed table are text.
                     Some(_) if column == 0 => Kind::Text,
@@ -146,6 +162,12 @@ impl<'a, W: Write> Stream<'a, W> {
                 };
                 let result = write_value(out, kind, text, options, pretty, cancel);
                 result.map_err(|error| {
+                    if error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<super::Cancelled>())
+                    {
+                        return error;
+                    }
                     // Name the result cell, also for a transposed line.
                     let (name, number) = match table.line_column(row) {
                         Some(source) => (source.name.as_str(), table.row_indices.start + column),
@@ -185,6 +207,57 @@ impl<'a, W: Write> Stream<'a, W> {
     }
 }
 
+fn build_key_prefixes(
+    names: &[String],
+    pretty: bool,
+    memory: &std::sync::Arc<super::budget::Allowance>,
+) -> io::Result<Option<CachedKeys>> {
+    let ranges_bytes = names
+        .len()
+        .checked_mul(std::mem::size_of::<std::ops::Range<usize>>());
+    let Some(ranges_bytes) = ranges_bytes else {
+        return Ok(None);
+    };
+    let mut worst_data = 0usize;
+    for name in names {
+        // Worst-case JSON string escape is 6x (control characters -> \uXXXX),
+        // plus comma, indentation, quotes, and colon.
+        let Some(entry) = name.len().checked_mul(6).and_then(|n| n.checked_add(16)) else {
+            return Ok(None);
+        };
+        let Some(next) = worst_data.checked_add(entry) else {
+            return Ok(None);
+        };
+        worst_data = next;
+        if ranges_bytes.saturating_add(worst_data) > MAX_CACHED_KEYS_BYTES {
+            return Ok(None);
+        }
+    }
+    let reserved = ranges_bytes.saturating_add(worst_data);
+    let Ok(allocation) = memory.acquire(reserved) else {
+        return Ok(None);
+    };
+    let mut data = Vec::with_capacity(worst_data);
+    let mut ranges = Vec::with_capacity(names.len());
+    for (column, name) in names.iter().enumerate() {
+        let start = data.len();
+        if column > 0 {
+            data.push(b',');
+        }
+        if pretty {
+            data.extend_from_slice(b"\n    ");
+        }
+        serde_json::to_writer(&mut data, name)?;
+        data.extend_from_slice(if pretty { b": " } else { b":" });
+        ranges.push(start..data.len());
+    }
+    Ok(Some(CachedKeys {
+        data,
+        ranges,
+        _allocation: allocation,
+    }))
+}
+
 fn write_value(
     out: &mut impl Write,
     kind: Kind,
@@ -198,22 +271,84 @@ fn write_value(
         return Ok(());
     }
     match value::normalize(kind, text)? {
-        Value::Null => serde_json::to_writer(out, &Option::<bool>::None)?,
-        Value::Boolean(value) => serde_json::to_writer(out, &value)?,
+        Value::Null => out.write_all(b"null")?,
+        Value::Boolean(value) => out.write_all(if value { b"true" } else { b"false" })?,
         Value::Integer(value) => serde_json::to_writer(out, &value)?,
         Value::Float(value) if value.is_finite() => serde_json::to_writer(out, &value)?,
         Value::Float(_) => serde_json::to_writer(out, &text)?,
         Value::Decimal(value) if options.decimals_as_numbers && !special(value) => {
-            let number: serde_json::Number = value
-                .parse()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            serde_json::to_writer(out, &number)?;
+            if !is_json_number(value) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid JSON number: {value}"),
+                ));
+            }
+            out.write_all(value.as_bytes())?;
         }
         Value::Decimal(value) | Value::Text(value) => serde_json::to_writer(out, &value)?,
-        Value::Bytes(value) => serde_json::to_writer(out, &STANDARD.encode(value))?,
+        Value::Bytes(value) => write_base64_string(out, &value, cancel)?,
         Value::Nested(value) => write_nested(out, value.get(), pretty, cancel)?,
     }
     Ok(())
+}
+
+/// Validates RFC 8259 Section 6 JSON number syntax without allocating.
+fn is_json_number(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return false;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return false;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Writes `bytes` as a Base64-encoded JSON string without allocating a whole-cell buffer.
+/// Standard Base64 uses only `[A-Za-z0-9+/=]`, which require no JSON escaping.
+fn write_base64_string(out: &mut impl Write, bytes: &[u8], cancel: &AtomicBool) -> io::Result<()> {
+    // 3 KiB input encodes to exact 4 KiB chunks with no mid-stream padding.
+    const CHUNK_IN: usize = 3 * 1024;
+    const CHUNK_OUT: usize = 4 * 1024;
+    out.write_all(b"\"")?;
+    let mut encoded = [0u8; CHUNK_OUT];
+    for chunk in bytes.chunks(CHUNK_IN) {
+        check_cancelled(cancel)?;
+        let written = STANDARD
+            .encode_slice(chunk, &mut encoded)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        out.write_all(&encoded[..written])?;
+    }
+    out.write_all(b"\"")
 }
 
 /// The fragment is already validated by RawValue. Copy spans directly, removing
@@ -471,6 +606,79 @@ mod tests {
                 &AtomicBool::new(true)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn rfc_8259_json_number_validation_and_chunked_base64() {
+        for valid in [
+            "0",
+            "-0",
+            "42",
+            "-42",
+            "0.0",
+            "-0.125",
+            "123456789012345678901234567890.123456789",
+            "1e10",
+            "1E+10",
+            "-2.5e-3",
+        ] {
+            assert!(is_json_number(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "", "+", "-", "+1", "01", "-01", ".5", "1.", "1e", "1e+", "1e-", "NaN", "Infinity",
+            " 1", "1 ", "1.2.3", "0x10",
+        ] {
+            assert!(!is_json_number(invalid), "expected invalid: {invalid}");
+        }
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let mut out = Vec::new();
+        write_base64_string(&mut out, &payload, &AtomicBool::new(false)).unwrap();
+        let decoded: String = serde_json::from_slice(&out).unwrap();
+        assert_eq!(decoded, STANDARD.encode(&payload));
+
+        // Cancelling mid-cell during Base64 streaming must preserve Cancelled.
+        struct CancelAfterFirstChunk<'a> {
+            cancel: &'a AtomicBool,
+            chunks: usize,
+        }
+        impl Write for CancelAfterFirstChunk<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if buf.len() == 4 * 1024 {
+                    self.chunks += 1;
+                    self.cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let columns = vec![Column {
+            name: "blob".into(),
+            data_type: "varbinary".into(),
+        }];
+        let rows: Rows = vec![vec![Some(STANDARD.encode(&payload))]].into();
+        let mut sink = CancelAfterFirstChunk {
+            cancel: &cancel,
+            chunks: 0,
+        };
+        let error = write(
+            &mut sink,
+            &table(&columns, &rows),
+            &Options::default(),
+            false,
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(sink.chunks, 1);
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|source| source.is::<super::super::Cancelled>()),
+            "expected Cancelled error, got: {error}"
         );
     }
 }

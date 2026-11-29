@@ -11,13 +11,16 @@ use reqwest::{
     Client,
     header::{HeaderMap, LOCATION},
 };
+use rustls::ClientConfig;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
+
+type PooledClient = (String, u64, Arc<ClientConfig>, Client);
 
 #[derive(Clone)]
 pub(super) struct Control {
@@ -28,8 +31,69 @@ pub(super) struct Control {
     pub trust: Trust,
     pub timeout: Duration,
     pub threads: Arc<super::segment_threads::Threads>,
+    runtime: Arc<OnceLock<Arc<Runtime>>>,
+    /// Single-origin pooled client so keep-alive connections are reused across
+    /// segments on the same storage origin without accumulating idle sockets
+    /// across origins against `Transport`'s socket limit.
+    client: Arc<Mutex<Option<PooledClient>>>,
 }
 impl Control {
+    pub fn new(
+        scope: Arc<Transport>,
+        requested: Arc<AtomicBool>,
+        external: Option<Arc<AtomicBool>>,
+        allowance: Arc<budget::Allowance>,
+        trust: Trust,
+        timeout: Duration,
+        threads: Arc<super::segment_threads::Threads>,
+    ) -> Self {
+        Self {
+            scope,
+            requested,
+            external,
+            allowance,
+            trust,
+            timeout,
+            threads,
+            runtime: Arc::new(OnceLock::new()),
+            client: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn runtime(&self) -> Result<Arc<Runtime>> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime.clone());
+        }
+        let created = Arc::new(Runtime::new()?);
+        let _ = self.runtime.set(created);
+        Ok(self.runtime.get().expect("initialized runtime").clone())
+    }
+
+    fn pooled_client(&self, url: &url::Url) -> Result<Client> {
+        let origin = url.origin().ascii_serialization();
+        let (mut tls, mut generation) = self.trust.client_config_with_generation()?;
+        loop {
+            let mut slot = crate::sync::LockExt::lock_unpoisoned(&*self.client);
+            if let Some((cached_origin, cached_gen, cached_tls, client)) = slot.as_ref() {
+                if cached_origin == &origin
+                    && (*cached_gen > generation || Arc::ptr_eq(cached_tls, &tls))
+                {
+                    return Ok(client.clone());
+                }
+                if *cached_gen > generation {
+                    drop(slot);
+                    let refreshed = self.trust.client_config_with_generation()?;
+                    tls = refreshed.0;
+                    generation = refreshed.1;
+                    continue;
+                }
+            }
+            *slot = None;
+            let created = self.client(&tls)?;
+            *slot = Some((origin, generation, tls, created.clone()));
+            return Ok(created);
+        }
+    }
     pub fn check(&self) -> Result<()> {
         ensure!(
             !self.scope.is_closed()
@@ -57,7 +121,7 @@ impl Control {
         }
         self.check()
     }
-    fn client(&self) -> Result<Client> {
+    fn client(&self, tls: &ClientConfig) -> Result<Client> {
         let scope = self.scope.clone();
         let allowance = self.allowance.clone();
         Ok(Client::builder()
@@ -66,9 +130,10 @@ impl Control {
                 Ok(Arc::new((lease, allowance.clone())) as Arc<dyn Send + Sync>)
             })
             .http1_max_buf_size(1024 * 1024)
+            .pool_max_idle_per_host(1)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .use_preconfigured_tls((*self.trust.client_config()?).clone())
+            .use_preconfigured_tls(tls.clone())
             .timeout(self.timeout)
             .connect_timeout(self.timeout)
             .build()?)
@@ -117,9 +182,8 @@ impl Control {
             wire
         };
         self.check().map_err(Failure::terminal)?;
-        let value = serde_json::from_slice(&bytes)
+        let rows = raw::Rows::from_json_bytes(bytes)
             .map_err(|_| Failure::terminal(anyhow::anyhow!("Invalid Trino segment JSON")))?;
-        let rows = raw::Rows::new(value).map_err(Failure::terminal)?;
         Ok(Decoded {
             rows,
             _allowance: self.allowance.clone(),
@@ -134,12 +198,17 @@ impl Control {
         spec: &Spec,
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, Failure> {
-        let runtime = Runtime::new().map_err(Failure::terminal)?;
-        let client = self.client().map_err(Failure::terminal)?;
+        let runtime = self.runtime().map_err(Failure::terminal)?;
         runtime
             .block_on(self.scope.run(async {
                 let result = async {
                     for redirect in 0..=2 {
+                        self.check().map_err(Failure::terminal)?;
+                        spec.check_expiry().map_err(Failure::terminal)?;
+                        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                            return Err(Failure::retry("Trino segment request timed out"));
+                        }
+                        let client = self.pooled_client(&url).map_err(Failure::terminal)?;
                         self.check().map_err(Failure::terminal)?;
                         spec.check_expiry().map_err(Failure::terminal)?;
                         let remaining = deadline.saturating_duration_since(Instant::now());

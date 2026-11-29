@@ -250,10 +250,10 @@ fn main() {
     if args.get(1).is_some_and(|arg| arg == "--sample") {
         sample(
             &args[2],
-            if args[3] == "csv" {
-                Format::Csv
-            } else {
-                Format::Parquet
+            match args[3].as_str() {
+                "csv" => Format::Csv,
+                "json" => Format::Json,
+                _ => Format::Parquet,
             },
         );
         return;
@@ -261,7 +261,7 @@ fn main() {
     let executable = std::env::current_exe().unwrap();
     decoder_probes(&executable);
     for case in ["narrow", "wide", "null_heavy"] {
-        for format in ["csv", "parquet"] {
+        for format in ["csv", "json", "parquet"] {
             let mut latency = Vec::new();
             let mut peak = Vec::new();
             let mut ratio = Vec::new();

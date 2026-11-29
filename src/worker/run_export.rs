@@ -8,6 +8,8 @@ use crate::{
 use std::io;
 use uuid::Uuid;
 
+pub(super) const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Retain export rows for the result grid within the normal preview limits.
 pub(super) struct ExportPreview {
     pub rows: usize,
@@ -56,7 +58,13 @@ impl ExportPreview {
                 return Ok(());
             }
         };
-        let kept = rows.drain(..keep).collect();
+        let kept = if keep == rows.len() {
+            let mut kept = std::mem::take(rows);
+            kept.shrink_to_fit();
+            kept
+        } else {
+            rows.drain(..keep).collect()
+        };
         self.rows += keep;
         self.bytes += bytes;
         runner.emit(Event::PreviewRows {
@@ -331,9 +339,10 @@ impl Runner {
             "SQL accepted by the server",
             None,
         );
+        let mut poll_interval = crate::connector::INITIAL_POLL_INTERVAL;
+        let mut state = self.session_mut()?.poll()?;
         let state = loop {
             export::check_cancelled(request.download.cancelled())?;
-            let state = self.session_mut()?.poll()?;
             request
                 .download
                 .set_progress_percentage(self.session_ref()?.progress_percentage());
@@ -349,7 +358,8 @@ impl Runner {
             if state != QueryState::Running {
                 break state;
             }
-            thread::sleep(Duration::from_millis(100));
+            state = self.session_mut()?.wait_poll(poll_interval)?;
+            poll_interval = crate::connector::next_poll_interval(poll_interval);
         };
         let finished = matches!(state, QueryState::Finished { .. });
         match state {
@@ -389,6 +399,9 @@ impl Runner {
         }
         self.set_cursor(Cursor::Draining);
         let mut count = 0usize;
+        let mut last_progress: Option<Instant> = None;
+        let mut last_percentage: Option<f64> = None;
+        let mut progress_dirty = false;
         let mut preview = ExportPreview::new(0, 0);
         let transfer_started = Instant::now();
         let initial_bytes = spool.bytes();
@@ -402,9 +415,11 @@ impl Runner {
                     "Invalid export fetch count"
                 );
                 let mut batch = self.session_mut()?.fetch(requested)?;
-                request
-                    .download
-                    .set_progress_percentage(self.session_ref()?.progress_percentage());
+                let percentage = self.session_ref()?.progress_percentage();
+                request.download.set_progress_percentage(percentage);
+                if percentage != last_percentage {
+                    progress_dirty = true;
+                }
                 export::check_cancelled(request.download.cancelled())?;
                 anyhow::ensure!(
                     batch.rows.len() <= requested,
@@ -412,6 +427,18 @@ impl Runner {
                 );
                 if batch.rows.is_empty() {
                     if self.session_mut()?.commit_export_rows(0)? {
+                        if percentage != last_percentage {
+                            last_progress = Some(Instant::now());
+                            last_percentage = percentage;
+                            progress_dirty = false;
+                            self.emit(Event::DownloadProgress {
+                                execution: request.execution,
+                                rows: count,
+                                bytes: spool.bytes(),
+                                elapsed: started.elapsed(),
+                                percentage,
+                            });
+                        }
                         continue;
                     }
                     break;
@@ -423,17 +450,32 @@ impl Runner {
                     .commit_export_rows(batch.rows.len())?;
                 count += batch.rows.len();
                 preview.append(self, request.execution, &mut batch.rows, &context)?;
-                self.emit(Event::DownloadProgress {
-                    execution: request.execution,
-                    rows: count,
-                    bytes: spool.bytes(),
-                    elapsed: started.elapsed(),
-                    percentage: request.download.progress_percentage(),
-                });
+                let now = Instant::now();
+                let bytes = spool.bytes();
+                let percentage = request.download.progress_percentage();
+                let should_emit = last_progress
+                    .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL)
+                    || percentage != last_percentage
+                    || (request.profile.database_type == DatabaseType::Kyuubi
+                        && request.profile.transfer.settings().speed_limit_mb > 0);
+                if should_emit {
+                    last_progress = Some(now);
+                    last_percentage = percentage;
+                    progress_dirty = false;
+                    self.emit(Event::DownloadProgress {
+                        execution: request.execution,
+                        rows: count,
+                        bytes,
+                        elapsed: started.elapsed(),
+                        percentage,
+                    });
+                } else {
+                    progress_dirty = true;
+                }
                 drop(batch);
                 pace(
                     &request.profile,
-                    spool.bytes().saturating_sub(initial_bytes),
+                    bytes.saturating_sub(initial_bytes),
                     transfer_started,
                     request.download.cancelled(),
                 )?;
@@ -455,6 +497,15 @@ impl Runner {
             self.session_mut()?.close_operation()?;
             Ok(())
         })();
+        if progress_dirty || request.download.progress_percentage() != last_percentage {
+            self.emit(Event::DownloadProgress {
+                execution: request.execution,
+                rows: count,
+                bytes: spool.bytes(),
+                elapsed: started.elapsed(),
+                percentage: request.download.progress_percentage(),
+            });
+        }
         if let Err(error) = &result {
             if error.is::<export::Cancelled>() {
                 spool.cancel();

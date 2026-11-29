@@ -285,7 +285,7 @@ pub(in crate::ui) struct AssistantState {
     pub draft_modes: BTreeMap<Uuid, AssistantExecutionMode>,
     /// Tabs opened by New Conversation before their first message creates a thread.
     pub new_conversation_tabs: BTreeSet<Uuid>,
-    pub resizing: Option<(Point<Pixels>, Pixels)>,
+    pub resizing: Option<(Point<Pixels>, Pixels, bool)>,
     pub notice: Option<AssistantNotice>,
     pub sign_in: SignIn,
     pub previous_focus: Option<FocusHandle>,

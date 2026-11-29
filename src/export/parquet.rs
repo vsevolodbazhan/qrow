@@ -173,12 +173,16 @@ pub fn write(
         let mut bytes = 0usize;
         let mut encoding = vec![0usize; fields.len()];
         while end < table.row_indices.end {
+            let row_slice = table.rows.get(end);
             let row_bytes: usize = table
                 .values(end)
                 .map(|value| value.map_or(24, |text| text.len().saturating_add(24)))
                 .sum();
             let fits = fields.iter().enumerate().all(|(index, field)| {
-                encoding[index].saturating_add(value_memory(field, cell(table, end, field.column)))
+                let value = row_slice
+                    .and_then(|row| row.get(field.column))
+                    .and_then(Option::as_deref);
+                encoding[index].saturating_add(value_memory(field, value))
                     <= WRITER_MEMORY.saturating_sub(schema_bytes + ENCODER_HEADROOM)
             });
             if end > start && (bytes.saturating_add(row_bytes) > ROW_GROUP_BYTES || !fits) {
@@ -190,13 +194,16 @@ pub fn write(
                 ));
             }
             for (index, field) in fields.iter().enumerate() {
-                encoding[index] += value_memory(field, cell(table, end, field.column));
+                let value = row_slice
+                    .and_then(|row| row.get(field.column))
+                    .and_then(Option::as_deref);
+                encoding[index] += value_memory(field, value);
             }
             bytes = bytes.saturating_add(row_bytes);
             end += 1;
         }
         let mut group = writer.next_row_group().map_err(error)?;
-        for field in &fields {
+        for (index, field) in fields.iter().enumerate() {
             check_cancelled(cancel)?;
             let mut column = group
                 .next_column()
@@ -207,6 +214,7 @@ pub fn write(
                 table,
                 field,
                 start..end,
+                encoding[index],
                 &Encoding {
                     row_offset: 0,
                     memory: &memory,
@@ -242,9 +250,9 @@ fn open<W: Write + Send>(
             .set_compression(options.compression.codec())
             .set_dictionary_enabled(true)
             .set_dictionary_page_size_limit(1024 * 1024)
-            // Limit the dictionary/page check to one cell. A wide cell cannot
-            // hide behind a batch of 1,024 similarly wide values.
-            .set_write_batch_size(1)
+            // Primitives use full 1,024-value mini-batches; write_column slices
+            // Binary/Text writes by byte budget so wide cells stay bounded.
+            .set_write_batch_size(1024)
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_max_row_group_bytes(Some(ROW_GROUP_BYTES))
             .build(),
@@ -262,33 +270,39 @@ pub(crate) fn write_spool(
     let schema_bytes = schema_memory(spool.columns().iter())?;
     let _schema = memory.acquire(schema_bytes)?;
     let mut stats = vec![Stats::default(); spool.columns().len()];
-    if options.column_types == ColumnTypes::Typed
-        && options.numeric == Numeric::Decimal
-        && spool
-            .columns()
-            .iter()
-            .any(|column| Kind::of(&column.data_type) == Kind::Decimal)
-    {
+    let decimal_columns: Vec<usize> =
+        if options.column_types == ColumnTypes::Typed && options.numeric == Numeric::Decimal {
+            spool
+                .columns()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, column)| {
+                    (Kind::of(&column.data_type) == Kind::Decimal).then_some(index)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    if !decimal_columns.is_empty() {
         let mut reader = spool.reader()?;
         let mut count = 0usize;
         while let Some(batch) = reader.next(cancel)? {
-            for row in 0..batch.rows().len() {
+            for (row_index, row) in batch.rows().iter_range(0..batch.rows().len()) {
                 check_cancelled(cancel)?;
-                for (column, definition) in spool.columns().iter().enumerate() {
-                    if Kind::of(&definition.data_type) == Kind::Decimal {
-                        let value = batch.rows()[row][column].as_deref();
-                        stats[column].observe(value).map_err(|error| {
-                            io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "Column {}, row {}, value {:?}: {error}",
-                                    definition.name,
-                                    count + row + 1,
-                                    value.map(|text| text.chars().take(100).collect::<String>())
-                                ),
-                            )
-                        })?;
-                    }
+                for &column in &decimal_columns {
+                    let value = row[column].as_deref();
+                    stats[column].observe(value).map_err(|error| {
+                        let definition = &spool.columns()[column];
+                        io::Error::new(
+                            error.kind(),
+                            format!(
+                                "Column {}, row {}, value {:?}: {error}",
+                                definition.name,
+                                count + row_index + 1,
+                                value.map(|text| text.chars().take(100).collect::<String>())
+                            ),
+                        )
+                    })?;
                 }
             }
             count += batch.rows().len();
@@ -329,23 +343,13 @@ pub(crate) fn write_spool(
             else {
                 break;
             };
-            let table = Table {
-                columns: spool.columns(),
-                rows: batch.rows(),
-                row_indices: 0..batch.rows().len(),
-                column_indices: 0..=spool.columns().len() - 1,
-                transposed: false,
-            };
-            let additional: Vec<_> = fields
-                .iter()
-                .map(|field| {
-                    table
-                        .row_indices
-                        .clone()
-                        .map(|row| value_memory(field, cell(&table, row, field.column)))
-                        .sum::<usize>()
-                })
-                .collect();
+            let mut additional = vec![0usize; fields.len()];
+            for (_, row) in batch.rows().iter_range(0..batch.rows().len()) {
+                for (index, field) in fields.iter().enumerate() {
+                    let value = row.get(field.column).and_then(Option::as_deref);
+                    additional[index] += value_memory(field, value);
+                }
+            }
             let fits = additional.iter().enumerate().all(|(index, bytes)| {
                 encoding[index].saturating_add(*bytes)
                     <= WRITER_MEMORY.saturating_sub(schema_bytes + ENCODER_HEADROOM)
@@ -389,7 +393,7 @@ pub(crate) fn write_spool(
             rows: &rows,
         };
         let mut group = writer.next_row_group().map_err(error)?;
-        for field in &fields {
+        for (index, field) in fields.iter().enumerate() {
             check_cancelled(cancel)?;
             let mut column = group
                 .next_column()
@@ -400,6 +404,7 @@ pub(crate) fn write_spool(
                 &table,
                 field,
                 0..rows.len(),
+                encoding[index],
                 &Encoding {
                     row_offset: count,
                     memory: &memory,
@@ -577,19 +582,19 @@ fn field_type(field: &Field) -> io::Result<TypePtr> {
     Ok(Arc::new(builder.build().map_err(error)?))
 }
 
+const BYTE_ARRAY_CHUNK_ROWS: usize = 1024;
+const BYTE_ARRAY_CHUNK_BYTES: usize = 1024 * 1024;
+
 fn write_column(
     column: &mut SerializedColumnWriter<'_>,
     table: &Table<'_>,
     field: &Field,
     rows: Range<usize>,
+    bytes: usize,
     encoding: &Encoding<'_>,
 ) -> io::Result<()> {
     let row_offset = encoding.row_offset;
     let cancel = encoding.cancel;
-    let bytes = rows
-        .clone()
-        .map(|row| value_memory(field, cell(table, row, field.column)))
-        .sum::<usize>();
     let _column_memory = encoding
         .memory
         .acquire(bytes.saturating_add(ENCODER_HEADROOM))?;
@@ -597,14 +602,14 @@ fn write_column(
     macro_rules! values {
         ($convert:expr) => {{
             let mut values = Vec::with_capacity(rows.len());
-            for row in rows.clone() {
+            for (row_index, row) in table.rows.iter_range(rows.clone()) {
                 check_cancelled(cancel)?;
-                match cell(table, row, field.column) {
+                match row.get(field.column).and_then(Option::as_deref) {
                     None => definitions.push(0),
                     Some(text) => {
                         definitions.push(1);
                         values.push(($convert)(text).map_err(|error| {
-                            cell_error_at(table, row, field.column, row_offset, error)
+                            cell_error_at(table, row_index, field.column, row_offset, error)
                         })?);
                     }
                 }
@@ -619,6 +624,54 @@ fn write_column(
                 .typed::<$type>()
                 .write_batch(&values, Some(&definitions), None)
                 .map_err(error)?;
+        }};
+    }
+    macro_rules! write_byte_array_chunks {
+        ($convert:expr) => {{
+            let typed = column.typed::<ByteArrayType>();
+            let mut values = Vec::with_capacity(rows.len().min(BYTE_ARRAY_CHUNK_ROWS));
+            let mut chunk_defs = Vec::with_capacity(rows.len().min(BYTE_ARRAY_CHUNK_ROWS));
+            let mut chunk_bytes = 0usize;
+            for (row_index, row) in table.rows.iter_range(rows.clone()) {
+                check_cancelled(cancel)?;
+                match row.get(field.column).and_then(Option::as_deref) {
+                    None => chunk_defs.push(0),
+                    Some(text) => {
+                        let converted: ByteArray = ($convert)(text).map_err(|error| {
+                            cell_error_at(table, row_index, field.column, row_offset, error)
+                        })?;
+                        let value_len = converted.len();
+                        if !chunk_defs.is_empty()
+                            && chunk_bytes.saturating_add(value_len) > BYTE_ARRAY_CHUNK_BYTES
+                        {
+                            typed
+                                .write_batch(&values, Some(&chunk_defs), None)
+                                .map_err(error)?;
+                            values.clear();
+                            chunk_defs.clear();
+                            chunk_bytes = 0;
+                        }
+                        chunk_defs.push(1);
+                        chunk_bytes = chunk_bytes.saturating_add(value_len);
+                        values.push(converted);
+                    }
+                }
+                if chunk_defs.len() >= BYTE_ARRAY_CHUNK_ROWS
+                    || chunk_bytes >= BYTE_ARRAY_CHUNK_BYTES
+                {
+                    typed
+                        .write_batch(&values, Some(&chunk_defs), None)
+                        .map_err(error)?;
+                    values.clear();
+                    chunk_defs.clear();
+                    chunk_bytes = 0;
+                }
+            }
+            if !chunk_defs.is_empty() {
+                typed
+                    .write_batch(&values, Some(&chunk_defs), None)
+                    .map_err(error)?;
+            }
         }};
     }
     match field.kind {
@@ -689,17 +742,15 @@ fn write_column(
                 ))
             })
         ),
-        FieldKind::Binary(kind) => batch!(
-            ByteArrayType,
-            values!(|text| match value::normalize(kind, Some(text))? {
+        FieldKind::Binary(kind) => {
+            write_byte_array_chunks!(|text| match value::normalize(kind, Some(text))? {
                 Value::Bytes(bytes) => Ok(ByteArray::from(bytes)),
                 _ => Err(invalid("Invalid binary")),
             })
-        ),
-        FieldKind::Text => batch!(
-            ByteArrayType,
-            values!(|text: &str| Ok::<_, io::Error>(ByteArray::from(text)))
-        ),
+        }
+        FieldKind::Text => {
+            write_byte_array_chunks!(|text: &str| Ok::<_, io::Error>(ByteArray::from(text)))
+        }
     }
     Ok(())
 }

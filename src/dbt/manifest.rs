@@ -185,18 +185,41 @@ struct Tags<'a>(Vec<Str<'a>>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for Tags<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum OneOrMany<'a> {
-            One(#[serde(borrow)] Str<'a>),
-            Many(#[serde(borrow)] Vec<Str<'a>>),
-            Nothing(()),
+        struct TagsVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for TagsVisitor<'a> {
+            type Value = Tags<'a>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tag string, list of tag strings, or null")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Tags(Vec::new()))
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(Tags(vec![Str(Cow::Borrowed(value))]))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Tags(vec![Str(Cow::Owned(value.to_owned()))]))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Tags(vec![Str(Cow::Owned(value))]))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut tags = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(tag) = seq.next_element::<Str<'de>>()? {
+                    tags.push(tag);
+                }
+                Ok(Tags(tags))
+            }
         }
-        Ok(Tags(match OneOrMany::deserialize(deserializer)? {
-            OneOrMany::One(tag) => vec![tag],
-            OneOrMany::Many(tags) => tags,
-            OneOrMany::Nothing(()) => Vec::new(),
-        }))
+
+        deserializer.deserialize_any(TagsVisitor(std::marker::PhantomData))
     }
 }
 
@@ -334,20 +357,20 @@ where
 }
 
 /// An entry before the index knows the positions of the other entries.
-struct Pending {
+struct Pending<'a> {
     entry: Entry,
-    parents: Vec<Box<str>>,
+    parents: Vec<Cow<'a, str>>,
 }
 
-struct PendingTest {
+struct PendingTest<'a> {
     test: Test,
-    attached: Option<Box<str>>,
-    depends_on: Vec<Box<str>>,
-    model_text: Option<Box<str>>,
+    attached: Option<Cow<'a, str>>,
+    depends_on: Vec<Cow<'a, str>>,
+    model_text: Option<Cow<'a, str>>,
 }
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
     symbols: Symbols,
     project: Option<Box<str>>,
     dbt_version: Box<str>,
@@ -355,14 +378,112 @@ struct Builder {
     adapter: Box<str>,
     saw_metadata: bool,
     has_compiled_code: bool,
-    entries: Vec<Pending>,
-    tests: Vec<PendingTest>,
-    semantic_models: Vec<(SemanticModel, Vec<Box<str>>)>,
+    entries: Vec<Pending<'a>>,
+    tests: Vec<PendingTest<'a>>,
+    semantic_models: Vec<(SemanticModel, Vec<Cow<'a, str>>)>,
     metrics: Vec<Metric>,
-    exposures: Vec<(Exposure, Vec<Box<str>>)>,
+    exposures: Vec<(Exposure, Vec<Cow<'a, str>>)>,
 }
 
-impl Builder {
+fn parse_json_str<'a>(raw: &'a RawValue) -> Option<Cow<'a, str>> {
+    let text = raw.get();
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    if !inner.as_bytes().contains(&b'\\') {
+        Some(Cow::Borrowed(inner))
+    } else {
+        serde_json::from_str::<String>(text).ok().map(Cow::Owned)
+    }
+}
+
+fn needs_json_value_normalization(text: &str) -> bool {
+    let first = text.as_bytes().first().copied();
+    matches!(first, Some(b'{' | b'['))
+        || (first == Some(b'"') && text.as_bytes().contains(&b'\\'))
+        || (matches!(first, Some(b'-' | b'0'..=b'9'))
+            && (text == "-0"
+                || text
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'e' | b'E' | b'.'))))
+}
+
+fn parse_accepted_values(raw: &RawValue) -> Vec<Box<str>> {
+    struct ValuesVisitor;
+    impl<'de> Visitor<'de> for ValuesVisitor {
+        type Value = Vec<Box<str>>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence of accepted values")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                let text = raw.get();
+                if text.starts_with('"') {
+                    let s =
+                        parse_json_str(raw).ok_or_else(|| de::Error::custom("invalid string"))?;
+                    values.push(s.as_ref().into());
+                } else if needs_json_value_normalization(text) {
+                    let value: serde_json::Value =
+                        serde_json::from_str(text).map_err(de::Error::custom)?;
+                    values.push(value.to_string().into());
+                } else {
+                    values.push(text.into());
+                }
+            }
+            Ok(values)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.deserialize_seq(ValuesVisitor).unwrap_or_default()
+}
+
+fn push_json_key(out: &mut String, key: &str) {
+    if !key
+        .as_bytes()
+        .iter()
+        .any(|&b| b < 0x20 || b == b'"' || b == b'\\')
+    {
+        out.push('"');
+        out.push_str(key);
+        out.push('"');
+    } else if let Ok(encoded) = serde_json::to_string(key) {
+        out.push_str(&encoded);
+    }
+}
+
+fn format_other_kwargs(entries: &[(&str, &RawValue)]) -> Option<Box<str>> {
+    let mut out = String::new();
+    out.push('{');
+    let mut written = 0usize;
+    for (key, raw) in entries.iter() {
+        let text = raw.get();
+        let formatted = if needs_json_value_normalization(text) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                continue;
+            };
+            Cow::Owned(value.to_string())
+        } else {
+            Cow::Borrowed(text)
+        };
+        if written > 0 {
+            out.push(',');
+        }
+        push_json_key(&mut out, key);
+        out.push(':');
+        out.push_str(&formatted);
+        written += 1;
+        if out.len() >= MAX_JSON_FIELD_BYTES {
+            return None;
+        }
+    }
+    if written == 0 {
+        return None;
+    }
+    out.push('}');
+    (out.len() <= MAX_JSON_FIELD_BYTES).then(|| out.into())
+}
+
+impl<'a> Builder<'a> {
     fn metadata(&mut self, metadata: Metadata<'_>) -> Result<(), String> {
         let version = metadata
             .dbt_schema_version
@@ -407,7 +528,7 @@ impl Builder {
         Ok(())
     }
 
-    fn node(&mut self, node: RawNode<'_>, base: usize) {
+    fn node(&mut self, node: RawNode<'a>, base: usize) {
         let kind = match node.resource_type.0.as_ref() {
             "model" => Kind::Model,
             "seed" => Kind::Seed,
@@ -500,11 +621,11 @@ impl Builder {
         };
         self.entries.push(Pending {
             entry,
-            parents: node.depends_on.nodes.iter().map(Str::boxed).collect(),
+            parents: node.depends_on.nodes.into_iter().map(|s| s.0).collect(),
         });
     }
 
-    fn test(&mut self, node: RawNode<'_>) {
+    fn test(&mut self, node: RawNode<'a>) {
         let Some(metadata) = node.test_metadata else {
             // A singular test has no metadata about its meaning.
             return;
@@ -523,43 +644,76 @@ impl Builder {
             arguments: None,
         };
         let mut model_text = None;
-        let mut others = serde_json::Map::new();
+        let mut others: Vec<(&str, &RawValue)> = Vec::new();
+        let mut other_index: Option<HashMap<&str, usize>> = None;
+        let mut other_min_bytes: usize = 1; // "{" + "}" minus one comma
+        let mut others_oversized = false;
         for (key, value) in &metadata.kwargs {
             match key.0.as_ref() {
-                "model" => model_text = serde_json::from_str::<Box<str>>(value.get()).ok(),
+                "model" => model_text = parse_json_str(value),
                 "column_name" => {}
-                "values" => {
-                    test.values = serde_json::from_str::<Vec<serde_json::Value>>(value.get())
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|value| match value {
-                            serde_json::Value::String(text) => text.into(),
-                            other => other.to_string().into(),
-                        })
-                        .collect();
-                }
-                "to" => test.to_text = serde_json::from_str(value.get()).ok(),
-                "field" => test.field = serde_json::from_str(value.get()).ok(),
+                "values" => test.values = parse_accepted_values(value),
+                "to" => test.to_text = parse_json_str(value).map(|s| s.as_ref().into()),
+                "field" => test.field = parse_json_str(value).map(|s| s.as_ref().into()),
                 key => {
-                    if let Ok(value) = serde_json::from_str(value.get()) {
-                        others.insert(key.to_owned(), value);
+                    if others_oversized {
+                        continue;
+                    }
+                    let text = value.get();
+                    // Skip values that fail JSON decoding (e.g. lone surrogates),
+                    // matching serde_json::Value parsing without overwriting a prior valid entry.
+                    if needs_json_value_normalization(text)
+                        && serde_json::from_str::<serde_json::Value>(text).is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(index_map) = &mut other_index {
+                        if let Some(&idx) = index_map.get(key) {
+                            others[idx].1 = *value;
+                        } else {
+                            let idx = others.len();
+                            others.push((key, *value));
+                            index_map.insert(key, idx);
+                            other_min_bytes += key.len() + 5;
+                            if other_min_bytes > MAX_JSON_FIELD_BYTES {
+                                others_oversized = true;
+                                others.clear();
+                                other_index = None;
+                            }
+                        }
+                    } else if let Some((_, existing)) = others.iter_mut().find(|(k, _)| *k == key) {
+                        *existing = *value;
+                    } else {
+                        others.push((key, *value));
+                        other_min_bytes += key.len() + 5;
+                        if other_min_bytes > MAX_JSON_FIELD_BYTES {
+                            others_oversized = true;
+                            others.clear();
+                        } else if others.len() == 16 {
+                            other_index = Some(
+                                others
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (k, _))| (*k, i))
+                                    .collect(),
+                            );
+                        }
                     }
                 }
             }
         }
-        if !others.is_empty() {
-            let text = serde_json::Value::Object(others).to_string();
-            test.arguments = (text.len() <= MAX_JSON_FIELD_BYTES).then(|| text.into());
+        if !others_oversized && !others.is_empty() {
+            test.arguments = format_other_kwargs(&others);
         }
         self.tests.push(PendingTest {
             test,
-            attached: boxed(&node.attached_node),
-            depends_on: node.depends_on.nodes.iter().map(Str::boxed).collect(),
+            attached: node.attached_node.map(|s| s.0).filter(|s| !s.is_empty()),
+            depends_on: node.depends_on.nodes.into_iter().map(|s| s.0).collect(),
             model_text,
         });
     }
 
-    fn semantic_model(&mut self, model: RawSemanticModel<'_>) {
+    fn semantic_model(&mut self, model: RawSemanticModel<'a>) {
         let symbols = &mut self.symbols;
         let mut part = |part: &RawPart<'_>| SemanticPart {
             name: part.name.boxed(),
@@ -587,7 +741,7 @@ impl Builder {
             dimensions: model.dimensions.iter().map(&mut part).collect(),
             measures: model.measures.iter().map(&mut part).collect(),
         };
-        let parents = model.depends_on.nodes.iter().map(Str::boxed).collect();
+        let parents = model.depends_on.nodes.into_iter().map(|s| s.0).collect();
         self.semantic_models.push((semantic, parents));
     }
 
@@ -614,7 +768,7 @@ impl Builder {
         });
     }
 
-    fn exposure(&mut self, exposure: RawExposure<'_>) {
+    fn exposure(&mut self, exposure: RawExposure<'a>) {
         let owner = exposure
             .owner
             .as_ref()
@@ -635,7 +789,7 @@ impl Builder {
             url: boxed(&exposure.url),
             parents: Vec::new(),
         };
-        let parents = exposure.depends_on.nodes.iter().map(Str::boxed).collect();
+        let parents = exposure.depends_on.nodes.into_iter().map(|s| s.0).collect();
         self.exposures.push((value, parents));
     }
 
@@ -655,10 +809,10 @@ impl Builder {
             .enumerate()
             .map(|(index, pending)| (&*pending.entry.unique_id, index as u32))
             .collect();
-        let resolve = |ids: &[Box<str>]| -> Vec<u32> {
+        let resolve = |ids: &[Cow<'a, str>]| -> Vec<u32> {
             let mut found: Vec<u32> = ids
                 .iter()
-                .filter_map(|id| positions.get(&**id).copied())
+                .filter_map(|id| positions.get(id.as_ref()).copied())
                 .collect();
             found.sort_unstable();
             found.dedup();
@@ -887,12 +1041,12 @@ fn reference(text: &str) -> Option<Reference<'_>> {
     None
 }
 
-struct ManifestSeed<'b> {
-    builder: &'b mut Builder,
+struct ManifestSeed<'b, 'a> {
+    builder: &'b mut Builder<'a>,
     base: usize,
 }
 
-impl<'de> DeserializeSeed<'de> for ManifestSeed<'_> {
+impl<'de> DeserializeSeed<'de> for ManifestSeed<'_, 'de> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -900,7 +1054,7 @@ impl<'de> DeserializeSeed<'de> for ManifestSeed<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for ManifestSeed<'_> {
+impl<'de> Visitor<'de> for ManifestSeed<'_, 'de> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -919,7 +1073,7 @@ impl<'de> Visitor<'de> for ManifestSeed<'_> {
                     builder: &mut *builder,
                     base: self.base,
                     resource: std::marker::PhantomData,
-                    visit: |builder: &mut Builder, node: RawNode<'de>, base| {
+                    visit: |builder: &mut Builder<'de>, node: RawNode<'de>, base| {
                         builder.node(node, base)
                     },
                 })?,
@@ -927,7 +1081,7 @@ impl<'de> Visitor<'de> for ManifestSeed<'_> {
                     builder: &mut *builder,
                     base: self.base,
                     resource: std::marker::PhantomData,
-                    visit: |builder: &mut Builder, model: RawSemanticModel<'de>, _| {
+                    visit: |builder: &mut Builder<'de>, model: RawSemanticModel<'de>, _| {
                         builder.semantic_model(model)
                     },
                 })?,
@@ -935,7 +1089,7 @@ impl<'de> Visitor<'de> for ManifestSeed<'_> {
                     builder: &mut *builder,
                     base: self.base,
                     resource: std::marker::PhantomData,
-                    visit: |builder: &mut Builder, metric: RawMetric<'de>, _| {
+                    visit: |builder: &mut Builder<'de>, metric: RawMetric<'de>, _| {
                         builder.metric(metric)
                     },
                 })?,
@@ -943,7 +1097,7 @@ impl<'de> Visitor<'de> for ManifestSeed<'_> {
                     builder: &mut *builder,
                     base: self.base,
                     resource: std::marker::PhantomData,
-                    visit: |builder: &mut Builder, exposure: RawExposure<'de>, _| {
+                    visit: |builder: &mut Builder<'de>, exposure: RawExposure<'de>, _| {
                         builder.exposure(exposure)
                     },
                 })?,
@@ -960,17 +1114,17 @@ impl<'de> Visitor<'de> for ManifestSeed<'_> {
 
 /// Visits the values of an object of resources one at a time, so that only
 /// one resource is in memory at a time.
-struct Each<'b, F, T> {
-    builder: &'b mut Builder,
+struct Each<'b, 'a, F, T> {
+    builder: &'b mut Builder<'a>,
     base: usize,
     visit: F,
     resource: std::marker::PhantomData<fn() -> T>,
 }
 
-impl<'de, T, F> DeserializeSeed<'de> for Each<'_, F, T>
+impl<'de, T, F> DeserializeSeed<'de> for Each<'_, 'de, F, T>
 where
     T: Deserialize<'de>,
-    F: FnMut(&mut Builder, T, usize),
+    F: FnMut(&mut Builder<'de>, T, usize),
 {
     type Value = ();
 
@@ -979,10 +1133,10 @@ where
     }
 }
 
-impl<'de, T, F> Visitor<'de> for Each<'_, F, T>
+impl<'de, T, F> Visitor<'de> for Each<'_, 'de, F, T>
 where
     T: Deserialize<'de>,
-    F: FnMut(&mut Builder, T, usize),
+    F: FnMut(&mut Builder<'de>, T, usize),
 {
     type Value = ();
 
@@ -1068,5 +1222,90 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(reference(text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn test_kwargs_invalid_unicode_escape_and_oversized_kwargs() {
+        let manifest = r#"{
+            "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+            "nodes": {
+                "model.p.m": {
+                    "unique_id": "model.p.m",
+                    "resource_type": "model",
+                    "name": "m",
+                    "schema": "s",
+                    "database": "d"
+                },
+                "test.p.t1": {
+                    "unique_id": "test.p.t1",
+                    "resource_type": "test",
+                    "name": "t1",
+                    "attached_node": "model.p.m",
+                    "column_name": "c",
+                    "test_metadata": {
+                        "name": "custom",
+                        "kwargs": {"good": true, "bad": "\uD800", "values": ["ok", "\uD800"]}
+                    }
+                }
+            }
+        }"#;
+        let index = super::parse(manifest.as_bytes()).expect("parse manifest");
+        assert_eq!(index.tests.len(), 1);
+        assert_eq!(index.tests[0].arguments.as_deref(), Some("{\"good\":true}"));
+        assert!(index.tests[0].values.is_empty());
+
+        let mut large_kwargs = String::from("{");
+        for i in 0..2000 {
+            if i > 0 {
+                large_kwargs.push(',');
+            }
+            large_kwargs.push_str(&format!("\"k{i}\":{i}"));
+        }
+        large_kwargs.push('}');
+        let oversized = format!(
+            r#"{{
+                "metadata": {{"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"}},
+                "nodes": {{
+                    "model.p.m": {{"unique_id": "model.p.m", "resource_type": "model", "name": "m", "schema": "s", "database": "d"}},
+                    "test.p.t2": {{
+                        "unique_id": "test.p.t2",
+                        "resource_type": "test",
+                        "name": "t2",
+                        "attached_node": "model.p.m",
+                        "test_metadata": {{"name": "custom", "kwargs": {large_kwargs}}}
+                    }}
+                }}
+            }}"#
+        );
+        let index = super::parse(oversized.as_bytes()).expect("parse oversized");
+        assert_eq!(index.tests.len(), 1);
+        assert!(index.tests[0].arguments.is_none());
+
+        let ordered = r#"{
+            "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+            "nodes": {
+                "model.p.m": {"unique_id": "model.p.m", "resource_type": "model", "name": "m", "schema": "s", "database": "d"},
+                "test.p.t3": {
+                    "unique_id": "test.p.t3",
+                    "resource_type": "test",
+                    "name": "t3",
+                    "attached_node": "model.p.m",
+                    "test_metadata": {"name": "custom", "kwargs": {"z": 1, "a": 2, "values": [-0, 1E2]}}
+                }
+            }
+        }"#;
+        let index = super::parse(ordered.as_bytes()).expect("parse ordered");
+        assert_eq!(index.tests.len(), 1);
+        assert_eq!(
+            index.tests[0].arguments.as_deref(),
+            Some("{\"z\":1,\"a\":2}")
+        );
+        let expected_vals: Vec<Box<str>> =
+            serde_json::from_str::<Vec<serde_json::Value>>("[-0, 1E2]")
+                .unwrap()
+                .into_iter()
+                .map(|v| v.to_string().into())
+                .collect();
+        assert_eq!(index.tests[0].values, expected_vals);
     }
 }
