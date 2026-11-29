@@ -58,6 +58,9 @@ const WRITE_KEYWORDS: &[&str] = &[
     "SET_CONFIG",
 ];
 
+/// Functions that change settings. A quoted name also calls them.
+const WRITE_FUNCTIONS: &[&str] = &["set_config"];
+
 const TURN_OFF: &str = "Turn off Read-only in Connection Settings to run it.";
 
 /// Returns an error when a statement of `sql` can change data on a
@@ -112,6 +115,27 @@ fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyh
     }
     if METADATA_FIRST.contains(&keyword.as_str()) {
         return Ok(());
+    }
+    // Escapes can spell any name, for example `U&"set\005fconfig"`.
+    anyhow::ensure!(
+        !tokens.iter().any(|&(text, kind)| {
+            kind == Kind::Identifier && text.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("u&"))
+        }),
+        "The connection is read-only. Qrow cannot confirm what a name with Unicode escapes means. {TURN_OFF}"
+    );
+    // A quoted name calls the same function, for example
+    // `pg_catalog."set_config"(…)`. Quoted keywords are only names.
+    if tokens.iter().any(|&(text, kind)| {
+        kind == Kind::Identifier && text.len() >= 2 && {
+            let name = &text[1..text.len() - 1];
+            WRITE_FUNCTIONS
+                .iter()
+                .any(|function| name.eq_ignore_ascii_case(function))
+        }
+    }) {
+        anyhow::bail!(
+            "The connection is read-only, and SET_CONFIG can change data or settings. {TURN_OFF}"
+        );
     }
     // A string cannot name a setting: `set_config` is a write keyword.
     let changes_setting = tokens.iter().any(|&(text, kind)| {
@@ -171,6 +195,7 @@ mod tests {
                 "",
                 "-- only a comment",
                 "SELECT created, updated_at FROM t",
+                "SELECT \"update\", \"Delete\" FROM t",
             ] {
                 assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
             }
@@ -251,6 +276,10 @@ mod tests {
             "SELECT set_config('search_path', 'x', false)",
             "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)",
             "SET \"default_transaction_read_only\" = off",
+            "SELECT pg_catalog.\"set_config\"('default_transaction_read_only', 'off', false)",
+            "SELECT \"SET_CONFIG\"('x', 'y', false)",
+            "SELECT U&\"set\\005fconfig\"('default_transaction_read_only', 'off', false)",
+            "SET U&\"default\\005ftransaction_read_only\" = off",
         ] {
             assert!(!allowed(sql, postgres), "{sql}");
         }

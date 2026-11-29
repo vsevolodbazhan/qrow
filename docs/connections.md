@@ -120,7 +120,9 @@ blocks an allowed statement that contains one of these keywords: `INSERT`,
 `set_config`. For example, Qrow blocks `EXPLAIN ANALYZE DELETE` and a `DELETE`
 in a `WITH` clause. `SHOW`, `DESCRIBE`, `DESC`, and `USE` statements can
 contain these keywords, for example `SHOW CREATE TABLE`. Keywords in strings,
-quoted names, and comments do not count.
+quoted names, and comments do not count, but a quoted `set_config` does. Qrow
+blocks names with Unicode escapes, for example `U&"name"`, because it cannot
+confirm what they mean.
 
 For Postgres, Qrow also sets `default_transaction_read_only` to `on` in each
 session of the connection, after the session parameters. Postgres then rejects
