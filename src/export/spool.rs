@@ -63,6 +63,8 @@ impl PositionedFile for File {
 const MAGIC: &[u8; 8] = b"QROWSP\0\x01";
 const MAX_COLUMNS: usize = 4096;
 const MAX_BATCH_ROWS: usize = 1000;
+/// A batch is written when its encoded rows reach this size, so wide rows do not hold large buffers.
+const TARGET_BATCH_BYTES: usize = 256 * 1024;
 pub(crate) const PRODUCER_MEMORY: usize = 128 * budget::MIB;
 const READER_MEMORY: usize = 160 * budget::MIB;
 
@@ -424,6 +426,11 @@ impl Producer {
                     }
                 }
                 batch_rows += 1;
+                if encoded_rows.len() >= TARGET_BATCH_BYTES {
+                    self.flush_encoded_batch(&encoded_rows, batch_rows, cancel)?;
+                    encoded_rows.clear();
+                    batch_rows = 0;
+                }
             }
             if batch_rows > 0 {
                 self.flush_encoded_batch(&encoded_rows, batch_rows, cancel)?;
@@ -911,6 +918,29 @@ mod tests {
             row
         );
         assert!(reader.next(&AtomicBool::new(false)).unwrap().is_none());
+    }
+
+    #[test]
+    fn wide_rows_split_into_batches_by_size_and_narrow_rows_by_count() {
+        let cancel = AtomicBool::new(false);
+        let batch_sizes = |value: &str, count: usize| {
+            let rows: Vec<Row> = (0..count).map(|_| vec![Some(value.to_owned())]).collect();
+            let (spool, mut producer) = new_spool(&schema(), &Context::default()).unwrap();
+            producer.append(&rows, &cancel).unwrap();
+            producer.finish(&cancel).unwrap();
+            let mut reader = spool.reader().unwrap();
+            let mut sizes = Vec::new();
+            while let Some(batch) = reader.next(&cancel).unwrap() {
+                let rows = batch.rows();
+                assert!((0..rows.len()).all(|index| rows[index][0].as_deref() == Some(value)));
+                sizes.push(rows.len());
+            }
+            sizes
+        };
+        // 64 KiB rows: the fourth row reaches the byte target.
+        let wide = "x".repeat(64 * 1024);
+        assert_eq!(batch_sizes(&wide, 10), [4, 4, 2]);
+        assert_eq!(batch_sizes("x", 2_500), [1_000, 1_000, 500]);
     }
 
     #[test]
