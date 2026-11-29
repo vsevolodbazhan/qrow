@@ -169,12 +169,15 @@ each hook and each CI job. Hooks export snapshots into temporary directories
 and share a build cache under `target/hook-checks`. They do not stash,
 restage, or modify working files. They do not package the application.
 
-The release profile uses one code generation unit to keep the macOS package
-within its size budget. The `perf` profile uses 16 units and no link-time
-optimization to reduce build time. Debug and test builds optimize the
-dependencies, like GPUI, but not Qrow. The UI tests run about 5 times faster
-and the E2E tests 3 times faster. The first build after a dependency change
-takes longer. Later builds compile only Qrow, as before.
+The release profile optimizes Qrow at level 2, keeps most dependencies at size
+level `s` to stay within the macOS package budget, and optimizes hot compute
+and serialization crates at level 3. Both the release and `perf` profiles use
+16 code generation units; `perf` and `bench` disable link-time optimization to
+compile faster. Debug and test builds keep line tables for Qrow and optimize
+dependencies at level 2 without incremental compilation, so `sccache` can cache
+vendored crates. The UI tests run about 5 times faster and the E2E tests 3
+times faster. The first build after a dependency change takes longer. Later
+builds compile only Qrow, as before.
 
 Optimized dependencies also make the app react faster in tests. A test must
 not depend on slow work: wait for the condition that it checks. For example,

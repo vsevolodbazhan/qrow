@@ -70,13 +70,20 @@ pub fn write(
 pub(crate) struct Stream<'a, W> {
     out: &'a mut W,
     names: Vec<String>,
-    key_prefixes: Vec<Vec<u8>>,
+    cached_keys: Option<CachedKeys>,
     kinds: Vec<Kind>,
     options: &'a Options,
     lines: bool,
     count: usize,
     _memory: std::sync::Arc<super::budget::Allowance>,
 }
+
+struct CachedKeys {
+    prefixes: Vec<Vec<u8>>,
+    _allocation: super::budget::Allocation,
+}
+
+const MAX_CACHED_KEYS_BYTES: usize = 4 * super::budget::MIB;
 
 impl<'a, W: Write> Stream<'a, W> {
     pub(crate) fn new<'b>(
@@ -89,22 +96,7 @@ impl<'a, W: Write> Stream<'a, W> {
         let columns: Vec<_> = columns.collect();
         let names = value::column_names(columns.iter().map(|column| column.name.as_str()));
         let pretty = options.pretty && !lines;
-        let key_prefixes = names
-            .iter()
-            .enumerate()
-            .map(|(column, name)| {
-                let mut prefix = Vec::with_capacity(name.len() + 10);
-                if column > 0 {
-                    prefix.push(b',');
-                }
-                if pretty {
-                    prefix.extend_from_slice(b"\n    ");
-                }
-                serde_json::to_writer(&mut prefix, name)?;
-                prefix.extend_from_slice(if pretty { b": " } else { b":" });
-                Ok(prefix)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let cached_keys = build_key_prefixes(&names, pretty, &memory)?;
         let kinds = columns
             .iter()
             .map(|column| Kind::of(&column.data_type))
@@ -115,7 +107,7 @@ impl<'a, W: Write> Stream<'a, W> {
         Ok(Self {
             out,
             names,
-            key_prefixes,
+            cached_keys,
             kinds,
             options,
             lines,
@@ -149,7 +141,18 @@ impl<'a, W: Write> Stream<'a, W> {
             }
             out.write_all(b"{")?;
             for (column, text) in table.values(row).enumerate() {
-                out.write_all(&self.key_prefixes[column])?;
+                if let Some(keys) = &self.cached_keys {
+                    out.write_all(&keys.prefixes[column])?;
+                } else {
+                    if column > 0 {
+                        out.write_all(b",")?;
+                    }
+                    if pretty {
+                        out.write_all(b"\n    ")?;
+                    }
+                    serde_json::to_writer(&mut *out, &self.names[column])?;
+                    out.write_all(if pretty { b": " } else { b":" })?;
+                }
                 let kind = match line_kind {
                     // The column names of a transposed table are text.
                     Some(_) if column == 0 => Kind::Text,
@@ -158,6 +161,12 @@ impl<'a, W: Write> Stream<'a, W> {
                 };
                 let result = write_value(out, kind, text, options, pretty, cancel);
                 result.map_err(|error| {
+                    if error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<super::Cancelled>())
+                    {
+                        return error;
+                    }
                     // Name the result cell, also for a transposed line.
                     let (name, number) = match table.line_column(row) {
                         Some(source) => (source.name.as_str(), table.row_indices.start + column),
@@ -194,6 +203,46 @@ impl<'a, W: Write> Stream<'a, W> {
         self.out.flush()?;
         check_cancelled(cancel)?;
         Ok(self.count)
+    }
+}
+
+fn build_key_prefixes(
+    names: &[String],
+    pretty: bool,
+    memory: &std::sync::Arc<super::budget::Allowance>,
+) -> io::Result<Option<CachedKeys>> {
+    let mut prefixes = Vec::with_capacity(names.len());
+    let mut total_bytes = names.len().saturating_mul(std::mem::size_of::<Vec<u8>>());
+    if total_bytes > MAX_CACHED_KEYS_BYTES {
+        return Ok(None);
+    }
+    for (column, name) in names.iter().enumerate() {
+        // Worst-case JSON string escape is 6x (control characters -> \uXXXX).
+        let worst_case = name.len().saturating_mul(6).saturating_add(16);
+        if total_bytes.saturating_add(worst_case) > MAX_CACHED_KEYS_BYTES {
+            return Ok(None);
+        }
+        let mut prefix = Vec::with_capacity(name.len() + 10);
+        if column > 0 {
+            prefix.push(b',');
+        }
+        if pretty {
+            prefix.extend_from_slice(b"\n    ");
+        }
+        serde_json::to_writer(&mut prefix, name)?;
+        prefix.extend_from_slice(if pretty { b": " } else { b":" });
+        total_bytes = total_bytes.saturating_add(prefix.capacity());
+        if total_bytes > MAX_CACHED_KEYS_BYTES {
+            return Ok(None);
+        }
+        prefixes.push(prefix);
+    }
+    match memory.acquire(total_bytes) {
+        Ok(allocation) => Ok(Some(CachedKeys {
+            prefixes,
+            _allocation: allocation,
+        })),
+        Err(_) => Ok(None),
     }
 }
 
@@ -575,5 +624,48 @@ mod tests {
         write_base64_string(&mut out, &payload, &AtomicBool::new(false)).unwrap();
         let decoded: String = serde_json::from_slice(&out).unwrap();
         assert_eq!(decoded, STANDARD.encode(&payload));
+
+        // Cancelling mid-cell during Base64 streaming must preserve Cancelled.
+        struct CancelAfterFirstChunk<'a> {
+            cancel: &'a AtomicBool,
+            writes: usize,
+        }
+        impl Write for CancelAfterFirstChunk<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes >= 2 {
+                    self.cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let columns = vec![Column {
+            name: "blob".into(),
+            data_type: "varbinary".into(),
+        }];
+        let rows: Rows = vec![vec![Some(STANDARD.encode(&payload))]].into();
+        let mut sink = CancelAfterFirstChunk {
+            cancel: &cancel,
+            writes: 0,
+        };
+        let error = write(
+            &mut sink,
+            &table(&columns, &rows),
+            &Options::default(),
+            false,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|source| source.is::<super::super::Cancelled>()),
+            "expected Cancelled error, got: {error}"
+        );
     }
 }

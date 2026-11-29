@@ -44,8 +44,9 @@ fn main() {
 
 /// The short commit of `HEAD`, or `None` outside a Git checkout.
 fn commit_from_git() -> Option<String> {
-    // Watch only HEAD, its active symbolic ref, and packed-refs so fetches or
-    // commits on unrelated branches/worktrees do not invalidate the crate.
+    // Watch only HEAD, its active symbolic ref (or the deepest existing parent
+    // directory when the ref is currently packed), and packed-refs so fetches
+    // or commits on unrelated branches/worktrees do not invalidate the crate.
     if let Some(head_path) = git(&["rev-parse", "--git-path", "HEAD"])
         && Path::new(&head_path).exists()
     {
@@ -56,9 +57,17 @@ fn commit_from_git() -> Option<String> {
             let reference = reference.trim();
             if !reference.is_empty()
                 && let Some(ref_path) = git(&["rev-parse", "--git-path", reference])
-                && Path::new(&ref_path).exists()
             {
-                println!("cargo:rerun-if-changed={ref_path}");
+                let mut watch = Path::new(&ref_path);
+                while !watch.exists() {
+                    let Some(parent) = watch.parent() else {
+                        break;
+                    };
+                    watch = parent;
+                }
+                if watch.exists() {
+                    println!("cargo:rerun-if-changed={}", watch.display());
+                }
             }
         }
     }

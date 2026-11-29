@@ -42,7 +42,8 @@ rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 # JSON objects keep the order of the file, such as the columns of a dbt model.
 # GPUI turns this on for the app; the core library must not depend on it.
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# arbitrary_precision keeps unknown numeric fields in workspace files exact across saves.
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "arbitrary_precision"] }
 sqlformat = "0.5"
 # Reports the workspace fields that this build does not know, so a save keeps them.
 serde_ignored = "0.1"

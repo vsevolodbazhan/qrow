@@ -20,7 +20,7 @@ TARGET_FLAGS = {"--test", "--bin", "--example", "--bench"}
 def split(command):
     if list(command[:3]) != ["cargo", "nextest", "run"]:
         raise ValueError("Expected cargo nextest run")
-    build, selection, runtime = [], [], []
+    build, selection, target_filters, runtime = [], [], [], []
     args = iter(command[3:])
     for arg in args:
         if arg in VALUE_FLAGS:
@@ -30,10 +30,10 @@ def split(command):
         elif arg in TARGET_FLAGS:
             name = next(args)
             selection.extend((arg, name))
-            runtime.extend(("-E", f"binary(={name})"))
+            target_filters.append(f"binary(={name})")
         elif arg == "--lib":
             selection.append(arg)
-            runtime.extend(("-E", "kind(lib)"))
+            target_filters.append("kind(lib)")
         elif arg in ("--locked", "--offline", "--frozen"):
             continue
         elif arg in ("--tests", "--all-targets", "--bins", "--examples", "--benches", "--target-dir", "--manifest-path", "--config", "-Z", "--build-jobs"):
@@ -47,6 +47,8 @@ def split(command):
         values[arg] = next(args) if arg in VALUE_FLAGS else None
     build = [item for flag in sorted(values) for item in ((flag, values[flag]) if values[flag] is not None else (flag,))]
     filters, retained = [], []
+    if target_filters:
+        filters.append(" | ".join(target_filters))
     args = iter(runtime)
     for arg in args:
         if arg in ("-E", "--filterset"):
