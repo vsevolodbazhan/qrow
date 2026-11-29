@@ -86,6 +86,7 @@ struct Flight {
     cancel: Arc<AtomicBool>,
     waiters: AtomicUsize,
     result: Mutex<Option<std::result::Result<Token, String>>>,
+    done: std::sync::Condvar,
 }
 #[derive(Default)]
 struct State {
@@ -105,6 +106,8 @@ impl Entry {
         state.token = None;
         if let Some(flight) = state.flight.take() {
             flight.cancel.store(true, Ordering::SeqCst);
+            let _guard = flight.result.lock_unpoisoned();
+            flight.done.notify_all();
         }
     }
 }
@@ -353,6 +356,7 @@ impl Source {
                     cancel: Arc::new(AtomicBool::new(false)),
                     waiters: AtomicUsize::new(0),
                     result: Mutex::default(),
+                    done: std::sync::Condvar::new(),
                 })
             });
             flight.waiters.fetch_add(1, Ordering::SeqCst);
@@ -400,23 +404,31 @@ impl Source {
                         state.flight = None;
                     }
                     *running.result.lock_unpoisoned() = Some(result);
+                    running.done.notify_all();
                 }
                 shared.changed();
             });
         }
         let deadline = Instant::now() + timeout;
+        let mut guard = flight.result.lock_unpoisoned();
         loop {
             if self.control.is_cancelled() || !self.entry.valid.load(Ordering::SeqCst) {
                 return Err(Cancelled.into());
             }
-            if let Some(result) = flight.result.lock_unpoisoned().as_ref() {
+            if let Some(result) = guard.as_ref() {
                 return result
                     .as_ref()
                     .map(|token| Zeroizing::new(token.as_str().to_owned()))
                     .map_err(|message| anyhow!(message.clone()));
             }
-            anyhow::ensure!(Instant::now() < deadline, "Trino browser sign-in timed out");
-            thread::sleep(Duration::from_millis(25));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            anyhow::ensure!(!remaining.is_zero(), "Trino browser sign-in timed out");
+            let wait_for = remaining.min(Duration::from_millis(50));
+            guard = flight
+                .done
+                .wait_timeout(guard, wait_for)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
         }
     }
 }
@@ -431,6 +443,8 @@ impl Drop for Waiter {
         let mut state = self.entry.state.lock_unpoisoned();
         if self.flight.waiters.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.flight.cancel.store(true, Ordering::SeqCst);
+            let _guard = self.flight.result.lock_unpoisoned();
+            self.flight.done.notify_all();
             // A browser launcher can remain blocked after its window closes.
             // Waiting ends with the last caller, not with the launcher. Keep
             // a replacement flight intact if this waiter belongs to an old one.

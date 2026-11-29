@@ -322,6 +322,9 @@ fn ratio_for_editor_height(editor_height: Pixels, viewport_height: Pixels, scale
 
 struct Tab {
     saved: SavedTab,
+    /// Cached `(text_revision, sql)` so `snapshot()` does not flatten untouched
+    /// tabs' `Rope` buffers on every autosave.
+    cached_sql: std::cell::RefCell<(u64, String)>,
     revision: u64,
     pending_assistant_edit: Option<String>,
     input: Entity<EditorState>,
@@ -748,8 +751,18 @@ fn installed_fonts(cx: &App) -> Vec<String> {
     fonts
 }
 
+fn is_bundled_or_system_font(font: &str) -> bool {
+    matches!(
+        font,
+        SYSTEM_FONT_FAMILY
+            | crate::model::INTERFACE_FONT_FAMILY
+            | crate::model::MONOSPACE_FONT_FAMILY
+            | "Menlo"
+    )
+}
+
 fn font_available(font: &str, installed: &[String]) -> bool {
-    font == SYSTEM_FONT_FAMILY || installed.iter().any(|available| available == font)
+    is_bundled_or_system_font(font) || installed.iter().any(|available| available == font)
 }
 
 /// The SQL editor indents with spaces, so a formatted query and a typed indent
@@ -843,6 +856,8 @@ pub struct Qrow {
     /// of its own.
     results_view: Entity<workspace_view::QrowPart>,
     fonts: Vec<String>,
+    /// Whether `fonts` has been populated from the OS font list.
+    fonts_loaded: bool,
     settings_open: bool,
     /// The Settings window, while it is open. There is at most one.
     settings_window: Option<AnyWindowHandle>,
@@ -1042,9 +1057,21 @@ impl Qrow {
                     None,
                 )
             };
-        let fonts = installed_fonts(cx);
         workspace.normalize();
         workspace.settings.sanitize();
+        let needs_system_fonts = ![
+            workspace.settings.editor_font_family.as_str(),
+            workspace.settings.logs_font_family.as_str(),
+            workspace.settings.assistant_font_family.as_str(),
+            workspace.settings.ui_font_family.as_str(),
+        ]
+        .into_iter()
+        .all(is_bundled_or_system_font);
+        let fonts = if needs_system_fonts {
+            installed_fonts(cx)
+        } else {
+            Vec::new()
+        };
         let mut unavailable_theme = false;
         if !themes::is_available(&workspace.settings.theme, cx) {
             workspace.settings.theme = Settings::default().theme;
@@ -1240,6 +1267,7 @@ impl Qrow {
             sql_editor_view,
             results_view,
             fonts,
+            fonts_loaded: needs_system_fonts,
             settings_open: false,
             settings_window: None,
             about_open: false,
@@ -1349,12 +1377,25 @@ impl Qrow {
             .input
             .update(cx, |s, cx| s.focus(window, cx));
         cx.spawn_in(window, async move |weak, cx| {
-            let mut pending = false;
+            let mut next_delay: Option<Duration> = None;
             loop {
-                if pending {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
+                if let Some(delay) = next_delay {
+                    use std::future::Future as _;
+                    let mut timer = std::pin::pin!(cx.background_executor().timer(delay));
+                    let mut recv = std::pin::pin!(notifications.recv());
+                    let keep_going = std::future::poll_fn(|cx| {
+                        if let std::task::Poll::Ready(res) = recv.as_mut().poll(cx) {
+                            return std::task::Poll::Ready(res.is_ok());
+                        }
+                        if timer.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(true);
+                        }
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                    if !keep_going {
+                        break;
+                    }
                 } else if notifications.recv().await.is_err() {
                     break;
                 }
@@ -1364,7 +1405,7 @@ impl Qrow {
                     .update(|window, cx| weak.update(cx, |this, cx| this.tick(window, cx)))
                     .and_then(std::convert::identity)
                 {
-                    Ok(keep_polling) => pending = keep_polling,
+                    Ok(delay) => next_delay = delay,
                     Err(_) => break,
                 }
             }
@@ -1427,14 +1468,21 @@ impl Qrow {
                 .is_some_and(|popup| popup.tab() == tab_id)
             {
                 this.update_completion(sql_completion::Trigger::Edit, cx);
-            } else {
+            } else if this
+                .tabs
+                .get(this.active)
+                .is_some_and(|tab| tab.saved.id == tab_id)
+            {
                 this.preload_completion(tab_id);
             }
         });
         let run_highlight = run_highlight::track(&input, cx);
         let table = self.result_table(saved.profile, window, cx);
+        let initial_sql_rev = input.read(cx).text_revision();
+        let initial_sql = saved.sql.clone();
         Tab {
             saved,
+            cached_sql: std::cell::RefCell::new((initial_sql_rev, initial_sql)),
             revision: 0,
             pending_assistant_edit: None,
             input,
@@ -1561,18 +1609,26 @@ impl Qrow {
         }
     }
 
-    fn flush_window_bounds(&mut self, force: bool) -> bool {
-        let Some((since, bounds)) = self.window_bounds_dirty else {
-            return false;
-        };
-        if !force && since.elapsed() < Duration::from_millis(500) {
-            return true;
+    fn flush_window_bounds(&mut self, force: bool, cx: &App) -> Option<Duration> {
+        let (since, bounds) = self.window_bounds_dirty?;
+        let elapsed = since.elapsed();
+        let debounce = Duration::from_millis(500);
+        if !force && elapsed < debounce {
+            return Some(debounce - elapsed);
         }
         self.window_bounds_dirty = None;
-        if let Some(path) = &self.window_state_path {
-            let _ = storage::save_window_bounds(path, bounds);
+        if let Some(path) = self.window_state_path.clone() {
+            if force {
+                let _ = storage::save_window_bounds(&path, bounds);
+            } else {
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = storage::save_window_bounds(&path, bounds);
+                    })
+                    .detach();
+            }
         }
-        false
+        None
     }
 
     fn snapshot(&self, cx: &App) -> Workspace {
@@ -1591,7 +1647,14 @@ impl Qrow {
                 .iter()
                 .map(|t| {
                     let mut saved = t.saved.clone();
-                    saved.sql = t.input.read(cx).value().to_string();
+                    let editor = t.input.read(cx);
+                    let rev = editor.text_revision();
+                    let mut cached = t.cached_sql.borrow_mut();
+                    if cached.0 != rev {
+                        cached.0 = rev;
+                        cached.1 = editor.value().to_string();
+                    }
+                    saved.sql = cached.1.clone();
                     saved
                 })
                 .collect(),
@@ -1607,7 +1670,7 @@ impl Qrow {
             return;
         }
         self.finished = true;
-        self.flush_window_bounds(true);
+        self.flush_window_bounds(true, cx);
         cx.global::<crate::export::Jobs>().cancel();
         self.sign_in_ui.cancel_all();
         self.assistant_state.save_transcripts = None;
@@ -1935,10 +1998,10 @@ impl Qrow {
         }
     }
     /// Applies what the workers, the assistant, the workspace saver, and a
-    /// connection form save sent since the last tick. Returns whether a timed
-    /// step still waits: an autosave, a quit, a connection form save, or a
-    /// catalog tool call.
-    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// connection form save sent since the last tick. Returns the delay until
+    /// the next timed step (autosave, window bounds, quit, connection form
+    /// save, or catalog tool call), or `None` when idle.
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
         let mut changed = self.drain_workers(cx);
         if self.drain_catalogs(cx) {
             changed = true;
@@ -1958,16 +2021,29 @@ impl Qrow {
         changed |= self.autosave(cx);
         changed |= self.finish_profile_save(window, cx);
         changed |= self.finish_quit(window, cx);
-        let window_bounds_pending = self.flush_window_bounds(false);
+        let window_bounds_delay = self.flush_window_bounds(false, cx);
         self.sync_catalog_warmth();
         if changed {
             cx.notify();
         }
-        self.dirty.is_some()
-            || catalog_calls
+        let mut next: Option<Duration> = None;
+        let mut schedule = |delay: Duration| {
+            let clamped = delay.max(Duration::from_millis(1));
+            next = Some(next.map_or(clamped, |existing| existing.min(clamped)));
+        };
+        if let Some(since) = self.dirty {
+            schedule(Duration::from_millis(400).saturating_sub(since.elapsed()));
+        }
+        if let Some(delay) = window_bounds_delay {
+            schedule(delay);
+        }
+        if catalog_calls
             || self.pending_quit.is_some()
             || self.form.as_ref().is_some_and(|f| f.saving.is_some())
-            || window_bounds_pending
+        {
+            schedule(Duration::from_millis(50));
+        }
+        next
     }
     /// Applies the Logs entries and the events that the tab workers sent.
     /// Each entry also goes to the Activity of the connection of the tab.
@@ -3269,26 +3345,41 @@ impl Qrow {
         }
         self.changed(cx);
     }
+    pub(super) fn ensure_fonts(&mut self, cx: &App) -> &[String] {
+        if !self.fonts_loaded {
+            self.fonts = installed_fonts(cx);
+            self.fonts_loaded = true;
+        }
+        &self.fonts
+    }
     fn set_editor_font(&mut self, font: String, cx: &mut Context<Self>) {
-        if font_available(&font, &self.fonts) && self.settings.editor_font_family != font {
+        if (is_bundled_or_system_font(&font) || font_available(&font, self.ensure_fonts(cx)))
+            && self.settings.editor_font_family != font
+        {
             self.settings.editor_font_family = font;
             self.changed(cx);
         }
     }
     fn set_logs_font(&mut self, font: String, cx: &mut Context<Self>) {
-        if font_available(&font, &self.fonts) && self.settings.logs_font_family != font {
+        if (is_bundled_or_system_font(&font) || font_available(&font, self.ensure_fonts(cx)))
+            && self.settings.logs_font_family != font
+        {
             self.settings.logs_font_family = font;
             self.changed(cx);
         }
     }
     fn set_assistant_font(&mut self, font: String, cx: &mut Context<Self>) {
-        if font_available(&font, &self.fonts) && self.settings.assistant_font_family != font {
+        if (is_bundled_or_system_font(&font) || font_available(&font, self.ensure_fonts(cx)))
+            && self.settings.assistant_font_family != font
+        {
             self.settings.assistant_font_family = font;
             self.changed(cx);
         }
     }
     fn set_ui_font(&mut self, font: String, window: &mut Window, cx: &mut Context<Self>) {
-        if font_available(&font, &self.fonts) && self.settings.ui_font_family != font {
+        if (is_bundled_or_system_font(&font) || font_available(&font, self.ensure_fonts(cx)))
+            && self.settings.ui_font_family != font
+        {
             self.settings.ui_font_family = font;
             apply_ui_theme(&self.settings, window, cx);
             self.resize_result_columns(cx);

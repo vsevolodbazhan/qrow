@@ -201,7 +201,8 @@ pub fn load(directory: &Path, thread_id: &str) -> std::io::Result<Option<StoredT
 }
 
 enum Job {
-    Save(String, PathBuf, Vec<u8>),
+    SaveBytes(String, PathBuf, Vec<u8>),
+    SaveTranscript(String, PathBuf, StoredTranscript),
     Delete(String, PathBuf),
     Flush(mpsc::Sender<()>),
 }
@@ -241,7 +242,15 @@ impl TranscriptStore {
 
     pub fn save(&self, thread_id: &str, bytes: Vec<u8>) {
         if let Some(path) = transcript_path(&self.directory, thread_id) {
-            self.send(Job::Save(thread_id.to_owned(), path, bytes));
+            self.send(Job::SaveBytes(thread_id.to_owned(), path, bytes));
+        }
+    }
+
+    /// Encodes and writes `transcript` on the background writer thread, keeping
+    /// JSONL serialization off the UI thread.
+    pub fn save_transcript(&self, thread_id: &str, transcript: StoredTranscript) {
+        if let Some(path) = transcript_path(&self.directory, thread_id) {
+            self.send(Job::SaveTranscript(thread_id.to_owned(), path, transcript));
         }
     }
 
@@ -288,25 +297,39 @@ fn write_jobs(directory: &Path, receiver: &mpsc::Receiver<Job>, failed: &Failed)
         let mut batch = vec![job];
         batch.extend(receiver.try_iter());
         let mut flushes = Vec::new();
-        let mut last: Vec<(String, PathBuf, Option<Vec<u8>>)> = Vec::new();
+        enum Payload {
+            Bytes(Vec<u8>),
+            Transcript(StoredTranscript),
+            Delete,
+        }
+        let mut last: Vec<(String, PathBuf, Payload)> = Vec::new();
         for job in batch {
-            let (thread, path, bytes) = match job {
-                Job::Save(thread, path, bytes) => (thread, path, Some(bytes)),
-                Job::Delete(thread, path) => (thread, path, None),
+            let (thread, path, payload) = match job {
+                Job::SaveBytes(thread, path, bytes) => (thread, path, Payload::Bytes(bytes)),
+                Job::SaveTranscript(thread, path, transcript) => {
+                    (thread, path, Payload::Transcript(transcript))
+                }
+                Job::Delete(thread, path) => (thread, path, Payload::Delete),
                 Job::Flush(done) => {
                     flushes.push(done);
                     continue;
                 }
             };
             last.retain(|(_, earlier, _)| *earlier != path);
-            last.push((thread, path, bytes));
+            last.push((thread, path, payload));
         }
-        for (thread, path, bytes) in last {
-            let result = match bytes {
-                Some(bytes) => std::fs::create_dir_all(directory)
+        for (thread, path, payload) in last {
+            let result = match payload {
+                Payload::Bytes(bytes) => std::fs::create_dir_all(directory)
                     .map_err(anyhow::Error::from)
                     .and_then(|()| crate::storage::write_atomically(&path, &bytes)),
-                None => match std::fs::remove_file(&path) {
+                Payload::Transcript(transcript) => {
+                    let bytes = encode(&transcript);
+                    std::fs::create_dir_all(directory)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|()| crate::storage::write_atomically(&path, &bytes))
+                }
+                Payload::Delete => match std::fs::remove_file(&path) {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
                     _ => Ok(()),
                 },

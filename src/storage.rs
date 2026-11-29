@@ -425,6 +425,10 @@ impl WorkspaceFile {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
+        if self.unknown.is_empty() && self.preserved_version.is_none() {
+            let bytes = serialize_workspace_direct(workspace, self.omit_settings)?;
+            return write_atomically(destination, &bytes);
+        }
         let mut value = serde_json::to_value(workspace)?;
         self.unknown.restore(&mut value);
         if self.omit_settings
@@ -435,6 +439,60 @@ impl WorkspaceFile {
         migrations::stamp_envelope(&mut value, &WORKSPACE_SPEC, self.preserved_version);
         write_atomically(destination, &serde_json::to_vec_pretty(&value)?)
     }
+}
+
+/// Directly serializes `workspace` with envelope metadata and optional
+/// `settings` omission, avoiding an intermediate `serde_json::Value` DOM.
+fn serialize_workspace_direct(workspace: &Workspace, omit_settings: bool) -> Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Direct<'a> {
+        version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        settings: Option<&'a crate::model::Settings>,
+        profiles: &'a [crate::model::Profile],
+        tabs: &'a [crate::model::SavedTab],
+        active_tab: usize,
+        active_tabs: &'a std::collections::BTreeMap<Uuid, Uuid>,
+        assistant: &'a crate::model::AssistantWorkspace,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        shared_catalogs: &'a Vec<crate::model::SharedCatalog>,
+        sign_ins: &'a [crate::model::SignIn],
+        #[serde(skip_serializing_if = "crate::model::SearchScope::is_all")]
+        search_scope: &'a crate::model::SearchScope,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        layout: &'a Option<crate::model::WorkspaceLayout>,
+        min_reader_version: u32,
+        written_by: &'static str,
+    }
+    let Workspace {
+        version: _,
+        settings,
+        profiles,
+        tabs,
+        active_tab,
+        active_tabs,
+        assistant,
+        shared_catalogs,
+        sign_ins,
+        search_scope,
+        layout,
+    } = workspace;
+    let direct = Direct {
+        version: WORKSPACE_SPEC.current,
+        settings: (!omit_settings).then_some(settings),
+        profiles,
+        tabs,
+        active_tab: *active_tab,
+        active_tabs,
+        assistant,
+        shared_catalogs,
+        sign_ins,
+        search_scope,
+        layout,
+        min_reader_version: WORKSPACE_SPEC.min_reader,
+        written_by: crate::build_info::RELEASE_VERSION,
+    };
+    Ok(serde_json::to_vec_pretty(&direct)?)
 }
 
 /// Outcome of an atomic file replacement, distinguishing pre-rename failures
@@ -1115,6 +1173,22 @@ impl Credentials for Keychain {
 #[cfg(target_os = "linux")]
 mod linux_secrets {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    static KEYRING: Mutex<Option<Arc<oo7::Keyring>>> = Mutex::new(None);
+
+    async fn get_keyring() -> Result<Arc<oo7::Keyring>, oo7::Error> {
+        if let Some(existing) = KEYRING.lock_unpoisoned().clone() {
+            return Ok(existing);
+        }
+        let created = Arc::new(oo7::Keyring::new().await?);
+        let mut slot = KEYRING.lock_unpoisoned();
+        Ok(slot.get_or_insert(created).clone())
+    }
+
+    fn clear_keyring() {
+        *KEYRING.lock_unpoisoned() = None;
+    }
 
     fn attributes(service: &str, id: Uuid) -> [(String, String); 2] {
         [
@@ -1125,39 +1199,72 @@ mod linux_secrets {
 
     fn load(service: &str, id: Uuid) -> Result<Option<Zeroizing<String>>> {
         futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            let items = keyring.search_items(&attributes(service, id)).await?;
-            match items.first() {
-                Some(item) => {
-                    item.unlock().await?;
-                    let secret = item.secret().await?;
-                    Ok::<_, anyhow::Error>(Some(Zeroizing::new(String::from_utf8(
-                        secret.as_bytes().to_vec(),
-                    )?)))
+            for attempt in 0..2 {
+                let keyring = get_keyring().await?;
+                let result = async {
+                    keyring.unlock().await?;
+                    let items = keyring.search_items(&attributes(service, id)).await?;
+                    match items.first() {
+                        Some(item) => {
+                            item.unlock().await?;
+                            let secret = item.secret().await?;
+                            Ok::<_, anyhow::Error>(Some(Zeroizing::new(String::from_utf8(
+                                secret.as_bytes().to_vec(),
+                            )?)))
+                        }
+                        None => Ok(None),
+                    }
                 }
-                None => Ok(None),
+                .await;
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(_) if attempt == 0 => clear_keyring(),
+                    Err(error) => return Err(error),
+                }
             }
+            unreachable!()
         })
         .context("Could not read from the system secret store")
     }
 
     fn save(service: &str, id: Uuid, value: &str) -> Result<()> {
         futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            keyring
-                .create_item("Qrow", &attributes(service, id), value, true)
-                .await
+            for attempt in 0..2 {
+                let keyring = get_keyring().await?;
+                let result = async {
+                    keyring.unlock().await?;
+                    keyring
+                        .create_item("Qrow", &attributes(service, id), value, true)
+                        .await
+                }
+                .await;
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(_) if attempt == 0 => clear_keyring(),
+                    Err(error) => return Err(error),
+                }
+            }
+            unreachable!()
         })
         .context("Could not save in the system secret store")
     }
 
     fn delete(service: &str, id: Uuid) -> Result<()> {
         futures_lite::future::block_on(async {
-            let keyring = oo7::Keyring::new().await?;
-            keyring.unlock().await?;
-            keyring.delete(&attributes(service, id)).await
+            for attempt in 0..2 {
+                let keyring = get_keyring().await?;
+                let result = async {
+                    keyring.unlock().await?;
+                    keyring.delete(&attributes(service, id)).await
+                }
+                .await;
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(_) if attempt == 0 => clear_keyring(),
+                    Err(error) => return Err(error),
+                }
+            }
+            unreachable!()
         })
         .context("Could not delete from the system secret store")
     }
@@ -1796,4 +1903,23 @@ fn catalog_cache_round_trips_binary_reads_legacy_json_and_rejects_corruption() {
     // Legacy JSON caches still load transparently.
     fs::write(&path, serde_json::to_vec(&catalog).unwrap()).unwrap();
     assert_eq!(load_catalog(&path), Some(catalog));
+}
+
+#[cfg(test)]
+#[test]
+fn serialize_workspace_direct_matches_stamped_value() {
+    let workspace = Workspace {
+        version: 1,
+        ..Workspace::default()
+    };
+    for omit_settings in [false, true] {
+        let direct = serialize_workspace_direct(&workspace, omit_settings).unwrap();
+        let mut value = serde_json::to_value(&workspace).unwrap();
+        if omit_settings {
+            value.as_object_mut().unwrap().shift_remove("settings");
+        }
+        migrations::stamp_envelope(&mut value, &WORKSPACE_SPEC, None);
+        let stamped = serde_json::to_vec_pretty(&value).unwrap();
+        assert_eq!(direct, stamped, "omit_settings={omit_settings}");
+    }
 }

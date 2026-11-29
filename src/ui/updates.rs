@@ -30,6 +30,7 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Default)]
 pub(super) struct Updates {
     setup: Option<Arc<Setup>>,
+    trust: crate::tls::Trust,
     updater: Option<Arc<Updater>>,
     pub(super) status: Status,
     /// Wall-clock time, so that time asleep counts toward the next check.
@@ -72,23 +73,10 @@ pub(super) enum Status {
 
 impl Updates {
     pub(super) fn new(setup: Option<Arc<Setup>>, trust: &crate::tls::Trust) -> Self {
-        let updater = setup.as_ref().and_then(|setup| {
-            Updater::new(setup.source.clone(), trust)
-                .map_err(|error| eprintln!("Update checks are off: {error:#}"))
-                .ok()
-                .map(Arc::new)
-        });
-        let setup = updater.is_some().then_some(setup).flatten();
-        let failed_install = setup.as_ref().and_then(|setup| setup.clean_downloads());
-        let status = match &failed_install {
-            Some(failed) => Status::Failed(format!("Qrow {} did not install.", failed.version)),
-            None => Status::Idle,
-        };
         Self {
             setup,
-            updater,
-            status,
-            failed_install,
+            trust: trust.clone(),
+            updater: None,
             ..Self::default()
         }
     }
@@ -247,14 +235,22 @@ impl Qrow {
     /// Starts the daily check. The timer runs for the life of the window and
     /// reads the setting at each tick, so the switch applies at once.
     pub(super) fn start_update_checks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.updates.enabled() {
+        let Some(setup) = self.updates.setup.clone() else {
             return;
-        }
+        };
+        let cleanup = cx
+            .background_executor()
+            .spawn(async move { setup.clean_downloads() });
         cx.spawn_in(window, async move |weak, cx| {
-            // The window is open now and can show the toast.
-            let _ = weak.update_in(cx, |this, window, cx| {
-                this.report_failed_install(window, cx)
-            });
+            if let Some(failed) = cleanup.await {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.updates.status =
+                        Status::Failed(format!("Qrow {} did not install.", failed.version));
+                    this.updates.failed_install = Some(failed);
+                    this.report_failed_install(window, cx);
+                    cx.notify();
+                });
+            }
             cx.background_executor().timer(FIRST_CHECK_DELAY).await;
             loop {
                 let checked = weak.update_in(cx, |this, window, cx| {
@@ -291,9 +287,7 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (Some(setup), Some(updater)) =
-            (self.updates.setup.clone(), self.updates.updater.clone())
-        else {
+        let Some(setup) = self.updates.setup.clone() else {
             return;
         };
         // A found update stays until the restart; a later check would only
@@ -312,13 +306,33 @@ impl Qrow {
         let current = setup.current.clone();
         let channel = self.update_channel();
         self.updates.checked_channel = Some(channel);
-        let check = cx
-            .background_executor()
-            .spawn(async move { updater.check(&current, channel) });
+        let existing_updater = self.updates.updater.clone();
+        let trust = self.updates.trust.clone();
+        let check = cx.background_executor().spawn(async move {
+            let updater = match existing_updater {
+                Some(updater) => updater,
+                None => match Updater::new(setup.source.clone(), &trust) {
+                    Ok(updater) => Arc::new(updater),
+                    Err(error) => {
+                        eprintln!("Update checks are off: {error:#}");
+                        return (None, Err(error));
+                    }
+                },
+            };
+            let result = updater.check(&current, channel);
+            (Some(updater), result)
+        });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = check.await;
+            let (updater, result) = check.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.finish_update_check(result, manual, window, cx)
+                if let Some(updater) = updater {
+                    this.updates.updater = Some(updater);
+                    this.finish_update_check(result, manual, window, cx);
+                } else {
+                    this.updates.setup = None;
+                    this.updates.status = Status::Idle;
+                    cx.notify();
+                }
             });
         })
         .detach();

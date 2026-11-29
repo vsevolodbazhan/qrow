@@ -109,9 +109,31 @@ fn kind(kind: RelationKind) -> &'static str {
     }
 }
 
+struct BoundedCounter {
+    count: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.count = self.count.saturating_add(buf.len());
+        if self.count > self.limit {
+            return Err(std::io::Error::other("limit exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn fits(value: &Value) -> bool {
-    serde_json::to_vec(value)
-        .is_ok_and(|bytes| bytes.len() + ENVELOPE_BYTES <= MAX_TOOL_OUTPUT_BYTES)
+    let mut counter = BoundedCounter {
+        count: 0,
+        limit: MAX_TOOL_OUTPUT_BYTES.saturating_sub(ENVELOPE_BYTES),
+    };
+    serde_json::to_writer(&mut counter, value).is_ok()
 }
 
 /// Build a page of `items` with `page`, halving the page until it fits in a

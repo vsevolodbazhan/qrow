@@ -238,13 +238,13 @@ impl Inbox {
 
     /// Keeps a message for `next`.
     pub(crate) fn hold(&mut self, message: Message) {
-        if matches!(message, Message::Codex(_)) {
+        if matches!(message, Message::Codex(_) | Message::Output(..)) {
             self.held_output += 1;
         }
         self.held.push_back(message);
     }
 
-    /// The number of held Codex messages.
+    /// The number of held harness output messages.
     pub(crate) fn held_output(&self) -> usize {
         self.held_output
     }
@@ -257,7 +257,7 @@ impl Inbox {
         }
         let message = match self.held.pop_front() {
             Some(message) => {
-                if matches!(message, Message::Codex(_)) {
+                if matches!(message, Message::Codex(_) | Message::Output(..)) {
                     self.held_output -= 1;
                 }
                 message

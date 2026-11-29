@@ -182,6 +182,10 @@ impl SettingsFile {
             version: SETTINGS_SPEC.current,
             settings: settings.clone(),
         };
+        if self.unknown.is_empty() && self.preserved_version.is_none() {
+            let bytes = migrations::serialize_pretty_enveloped(&doc, &SETTINGS_SPEC)?;
+            return write_atomically(&self.path, &bytes);
+        }
         let mut value = serde_json::to_value(doc)?;
         self.unknown.restore(&mut value);
         migrations::stamp_envelope(&mut value, &SETTINGS_SPEC, self.preserved_version);
@@ -878,6 +882,13 @@ impl DataStore {
         &self,
         candidate: &WorkspaceRegistry,
     ) -> Result<super::AtomicWriteOutcome> {
+        if self.registry_unknown.is_empty()
+            && self.registry_preserved_version.is_none()
+            && candidate.version == REGISTRY_SPEC.current
+        {
+            let bytes = migrations::serialize_pretty_enveloped(candidate, &REGISTRY_SPEC)?;
+            return super::write_atomically_tracked(&registry_path(&self.data_dir), &bytes);
+        }
         let mut value = serde_json::to_value(candidate)?;
         self.registry_unknown.restore(&mut value);
         migrations::stamp_envelope(&mut value, &REGISTRY_SPEC, self.registry_preserved_version);

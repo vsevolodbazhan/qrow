@@ -335,7 +335,7 @@ impl Qrow {
                 entries: entries.iter().map(TranscriptEntry::stored).collect(),
                 older_cursor: cursors.get(thread).cloned(),
             };
-            store.save(thread, transcripts::encode(&stored));
+            store.save_transcript(thread, stored);
             *saved = current;
         }
     }
