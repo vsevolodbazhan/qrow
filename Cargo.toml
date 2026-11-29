@@ -1,6 +1,5 @@
 [workspace]
 members = [
-    ".",
     "crates/qrow-build-info",
     "crates/qrow-thrift",
     "crates/qrow-test-support",
