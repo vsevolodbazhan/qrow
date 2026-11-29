@@ -214,10 +214,20 @@ fn read_only_sessions_reject_writes_on_the_server() -> Result<()> {
         .unwrap();
     assert!(error.to_string().contains("default_transaction_read_only"));
     p.parameters.clear();
+    p.parameters
+        .insert("standard_conforming_strings".into(), "off".into());
+    assert!(
+        DatabaseConnector::default()
+            .connect(&p, Secret::password("qrow-test-password"))
+            .is_err()
+    );
+    p.parameters.clear();
     p.parameters.insert("TimeZone".into(), "UTC".into());
     let mut session =
         DatabaseConnector::default().connect(&p, Secret::password("qrow-test-password"))?;
     complete(&mut *session, "SHOW default_transaction_read_only")?;
+    assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("on"));
+    complete(&mut *session, "SHOW standard_conforming_strings")?;
     assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("on"));
     // The session runs SQL that the Qrow check would block, so the server
     // must reject it.

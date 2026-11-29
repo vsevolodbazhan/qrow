@@ -342,7 +342,7 @@ impl PostgresConnector {
         );
         if let Some(name) = profile.read_only_parameter() {
             anyhow::bail!(
-                "Session parameter \"{name}\" cannot change the read-only setting of a read-only connection"
+                "Session parameter \"{name}\" cannot change a setting that keeps the connection read-only"
             );
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -458,19 +458,22 @@ impl PostgresConnector {
                     control.check()?;
                 }
                 // After the parameters, so that no parameter can turn it off.
+                // Standard strings keep the strings of the server the same
+                // as the strings that the read-only check reads.
                 let row = tokio::time::timeout(
                     timeout,
                     client.query_one(
-                        "SELECT pg_catalog.set_config('default_transaction_read_only', 'on', false)",
+                        "SELECT pg_catalog.set_config('default_transaction_read_only', 'on', false), \
+                         pg_catalog.set_config('standard_conforming_strings', 'on', false)",
                         &[],
                     ),
                 )
                 .await
                 .context("Postgres did not answer the read-only request in time")?
                 .context("Could not make the Postgres session read-only")?;
-                let value: String = row.try_get(0)?;
+                let (read_only, standard): (String, String) = (row.try_get(0)?, row.try_get(1)?);
                 anyhow::ensure!(
-                    value == "on",
+                    read_only == "on" && standard == "on",
                     "Postgres did not make the session read-only"
                 );
             }

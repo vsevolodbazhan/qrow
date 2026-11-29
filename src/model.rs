@@ -1228,15 +1228,21 @@ impl Profile {
         Ok(())
     }
 
-    /// The session parameter that would turn off the Postgres read-only
-    /// setting of a read-only connection.
+    /// The session parameter that would change a Postgres setting that a
+    /// read-only connection keeps. See
+    /// [`PROTECTED_SETTINGS`](crate::sql::read_only::PROTECTED_SETTINGS).
     pub fn read_only_parameter(&self) -> Option<&str> {
         if !self.read_only || self.database_type != DatabaseType::Postgres {
             return None;
         }
         self.parameters
             .keys()
-            .find(|name| name.to_ascii_lowercase().contains("transaction_read_only"))
+            .find(|name| {
+                let name = name.to_ascii_lowercase();
+                crate::sql::read_only::PROTECTED_SETTINGS
+                    .iter()
+                    .any(|setting| name.contains(setting))
+            })
             .map(String::as_str)
     }
 
@@ -1315,7 +1321,7 @@ impl Profile {
         self.lifecycle.validate()?;
         anyhow::ensure!(
             self.read_only_parameter().is_none(),
-            "Session parameters cannot change the read-only setting of a read-only connection."
+            "Session parameters of a read-only connection cannot set default_transaction_read_only or standard_conforming_strings."
         );
         if self.read_only && self.lifecycle.keep_alive_seconds > 0 {
             self.check_read_only(&self.lifecycle.keep_alive_sql)?;

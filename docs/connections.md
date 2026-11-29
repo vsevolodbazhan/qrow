@@ -126,11 +126,20 @@ quoted names, and comments do not count, but a quoted `set_config` does. Qrow
 blocks names with Unicode escapes, for example `U&"name"`, because it cannot
 confirm what they mean.
 
-For Postgres, Qrow also sets `default_transaction_read_only` to `on` in each
-session of the connection, after the session parameters. Postgres then rejects
-writes, also from functions. SQL cannot turn this setting off: Qrow blocks
-`READ WRITE`, `RESET ALL`, and statements that name `transaction_read_only`.
-A session parameter cannot name `transaction_read_only` either. When you turn
+Qrow also blocks SQL when the server can find the end of a string or comment
+at a different place than Qrow does:
+
+- On Kyuubi, SQL with `${...}` substitution.
+- A string right after a name or number without a space, for example
+  `X'0f'` or `name'x'`. Postgres `E'...'` strings are allowed.
+- On Trino, a comment inside a `/* */` comment.
+
+For Postgres, Qrow also sets `default_transaction_read_only` and
+`standard_conforming_strings` to `on` in each session of the connection, after
+the session parameters. Postgres then rejects writes, also from functions.
+SQL cannot change these settings: Qrow blocks `READ WRITE`, `RESET ALL`, and
+statements that name `transaction_read_only` or `standard_conforming_strings`.
+A session parameter cannot name them either. When you turn
 **Read-only** on or off, the open Postgres sessions reconnect before the next
 query.
 

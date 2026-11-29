@@ -70,6 +70,11 @@ const EXPLAIN_OPTIONS: &[&str] = &[
     "LOGICAL",
 ];
 
+/// Postgres settings that keep the session read-only, or that keep the
+/// strings of the server the same as the strings that this check reads.
+pub(crate) const PROTECTED_SETTINGS: &[&str] =
+    &["transaction_read_only", "standard_conforming_strings"];
+
 /// Functions that change settings. A quoted name also calls them.
 const WRITE_FUNCTIONS: &[&str] = &["set_config"];
 
@@ -78,9 +83,22 @@ const TURN_OFF: &str = "Turn off Read-only in Connection Settings to run it.";
 /// Returns an error when a statement of `sql` can change data on a
 /// read-only connection.
 pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
+    // Spark replaces `${name}` before it reads the SQL, also in strings
+    // and comments, so the text that this check reads is not the SQL that
+    // runs.
+    anyhow::ensure!(
+        database_type != DatabaseType::Kyuubi || !sql.contains("${"),
+        "The connection is read-only. Qrow cannot check SQL with ${{...}} substitution. {TURN_OFF}"
+    );
     let mut statement: Vec<(&str, Kind)> = vec![];
+    let mut previous: Option<(std::ops::Range<usize>, Kind)> = None;
     for (range, kind) in tokens_for(sql, database_type) {
-        let text = &sql[range];
+        let text = &sql[range.clone()];
+        anyhow::ensure!(
+            !ambiguous(sql, previous.as_ref(), (&range, kind), database_type),
+            "The connection is read-only. Qrow cannot confirm where a string or comment of this statement ends. {TURN_OFF}"
+        );
+        previous = Some((range, kind));
         match kind {
             Kind::Separator => {
                 check_statement(&statement, database_type)?;
@@ -92,6 +110,39 @@ pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
         }
     }
     check_statement(&statement, database_type)
+}
+
+/// Returns whether the server can split a token at another place than the
+/// lexer of Qrow. A prefix can change the escape rules of a string, for
+/// example Spark `r'\'` and `X'..'`, and a name can contain `$` in Postgres,
+/// so a string right after a name is ambiguous. Postgres `E'..'` is the one
+/// prefix that the lexer knows. Trino does not nest comments.
+fn ambiguous(
+    sql: &str,
+    previous: Option<&(std::ops::Range<usize>, Kind)>,
+    (range, kind): (&std::ops::Range<usize>, Kind),
+    database_type: DatabaseType,
+) -> bool {
+    let text = &sql[range.clone()];
+    if kind == Kind::Comment {
+        return database_type == DatabaseType::Trino
+            && text.starts_with("/*")
+            && text[2..].contains("/*");
+    }
+    let Some((previous_range, previous_kind)) = previous else {
+        return false;
+    };
+    let prefix = &sql[previous_range.clone()];
+    kind == Kind::String
+        && previous_range.end == range.start
+        && matches!(previous_kind, Kind::Plain | Kind::Number)
+        && prefix
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        && !(database_type == DatabaseType::Postgres
+            && prefix.eq_ignore_ascii_case("e")
+            && text.starts_with('\''))
 }
 
 fn is_word(text: &str, kind: Kind) -> bool {
@@ -193,8 +244,12 @@ fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyh
     }
     // A string cannot name a setting: `set_config` is a write keyword.
     let changes_setting = tokens.iter().any(|&(text, kind)| {
-        matches!(kind, Kind::Plain | Kind::Identifier)
-            && text.to_ascii_lowercase().contains("transaction_read_only")
+        matches!(kind, Kind::Plain | Kind::Identifier) && {
+            let text = text.to_ascii_lowercase();
+            PROTECTED_SETTINGS
+                .iter()
+                .any(|setting| text.contains(setting))
+        }
     }) || words
         .windows(2)
         .any(|pair| pair[0] == "READ" && pair[1] == "WRITE")
@@ -350,6 +405,44 @@ mod tests {
             "SELECT current_setting('default_transaction_read_only')",
             postgres
         ));
+    }
+
+    #[test]
+    fn sql_that_the_server_can_split_differently_is_blocked() {
+        let postgres = DatabaseType::Postgres;
+        for (sql, database_type) in [
+            ("SELECT * FROM t WHERE a = '${x}'", DatabaseType::Kyuubi),
+            ("WITH x AS (SELECT 1) ${command}", DatabaseType::Kyuubi),
+            (
+                "SELECT name'\\', set_config($$default_transaction_read_only$$, $$off$$, false), name'x'",
+                postgres,
+            ),
+            (
+                "SELECT 1 AS a$x$, set_config($q$x$q$, $q$y$q$, false) AS b$x$",
+                postgres,
+            ),
+            ("SELECT r'\\', 1 FROM t --'", DatabaseType::Kyuubi),
+            ("SELECT X'0f'", DatabaseType::Trino),
+            (
+                "EXPLAIN ANALYZE /* /* */ INSERT INTO t VALUES (1) /* */",
+                DatabaseType::Trino,
+            ),
+            ("SET standard_conforming_strings = off", postgres),
+        ] {
+            assert!(!allowed(sql, database_type), "{database_type:?}: {sql}");
+        }
+        for (sql, database_type) in [
+            ("SELECT E'it\\'s', 'a''b'", postgres),
+            ("SELECT * FROM t WHERE a = 'b' AND c = $1", postgres),
+            ("SELECT $$x$$, $tag$y$tag$", postgres),
+            ("SELECT 1 /* outer /* inner */ still */", postgres),
+            ("SELECT 1 /* a */ /* b */", DatabaseType::Trino),
+            ("SELECT 'x' || 'y', 1", DatabaseType::Kyuubi),
+            ("SELECT '$5'", DatabaseType::Kyuubi),
+            ("SHOW standard_conforming_strings", postgres),
+        ] {
+            assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
+        }
     }
 
     #[test]

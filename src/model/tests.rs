@@ -1394,7 +1394,7 @@ fn read_only_profiles_check_sql_keep_alive_and_postgres_parameters() {
     );
     assert_eq!(
         profile.validate().unwrap_err().to_string(),
-        "Session parameters cannot change the read-only setting of a read-only connection."
+        "Session parameters of a read-only connection cannot set default_transaction_read_only or standard_conforming_strings."
     );
     profile.read_only = false;
     assert_eq!(profile.read_only_parameter(), None);
