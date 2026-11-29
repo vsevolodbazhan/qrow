@@ -14,6 +14,7 @@ pub(super) fn complete(
     settings: &CatalogSettings,
     now: u64,
     database_type: DatabaseType,
+    keyword_case: KeywordCase,
 ) -> Completion {
     let mut completion = Completion::default();
     let Some(catalog) = catalog.filter(|catalog| catalog.fetched_at.is_some()) else {
@@ -26,18 +27,94 @@ pub(super) fn complete(
         settings,
         now,
         database_type,
+        keyword_case,
         candidates: Vec::new(),
         completion,
     };
     match &request.place {
         Place::Relation => {
+            for (order, &cte_id) in request.visible_ctes.iter().enumerate() {
+                if let Some(cte) = request.ctes.get(cte_id) {
+                    builder.push(
+                        0,
+                        order,
+                        Item {
+                            kind: ItemKind::Cte,
+                            name: cte.name.clone(),
+                            qualifier: None,
+                            insert: sql_name(&cte.name, database_type),
+                            matches: Vec::new(),
+                            source: None,
+                            detail: "cte".into(),
+                            relation: None,
+                            comment: None,
+                            empty: false,
+                        },
+                    );
+                }
+            }
             for name in catalog.schemas.keys() {
                 builder.schema_item(name);
             }
             builder.relations(default_schema);
         }
         Place::Qualified { parts, relation } => builder.qualified(parts, *relation, default_schema),
-        Place::Column => builder.statement_columns(default_schema),
+        Place::Column => {
+            let expr_start =
+                matches!(request.context, ClauseContext::Expression { .. }) && request.column_start;
+            if expr_start {
+                builder.statement_columns(default_schema);
+            }
+            if !request.prefix.is_empty() {
+                if dialect::suggests_functions(request.context, request.column_start) {
+                    let prefix_lower = request.prefix.to_ascii_lowercase();
+                    for (order, &func) in dialect::functions(database_type)
+                        .iter()
+                        .filter(|f| f.starts_with(&prefix_lower))
+                        .enumerate()
+                    {
+                        let formatted = dialect::format_case(func, keyword_case);
+                        builder.push_prefix_only(
+                            3,
+                            order,
+                            Item {
+                                kind: ItemKind::Function,
+                                name: formatted.clone(),
+                                qualifier: None,
+                                insert: formatted,
+                                matches: Vec::new(),
+                                source: None,
+                                detail: "function".into(),
+                                relation: None,
+                                comment: None,
+                                empty: false,
+                            },
+                        );
+                    }
+                }
+                let (common, extra, detail) =
+                    dialect::keywords(request.context, request.column_start, database_type);
+                for (order, &word) in common.iter().chain(extra.iter()).enumerate() {
+                    let formatted = dialect::format_case(word, keyword_case);
+                    builder.push_prefix_only(
+                        4,
+                        order,
+                        Item {
+                            kind: ItemKind::Keyword,
+                            name: formatted.clone(),
+                            qualifier: None,
+                            insert: formatted,
+                            matches: Vec::new(),
+                            source: None,
+                            detail: detail.into(),
+                            relation: None,
+                            comment: None,
+                            empty: false,
+                        },
+                    );
+                }
+            }
+        }
     }
     builder.finish()
 }
@@ -47,6 +124,7 @@ struct Builder<'a> {
     settings: &'a CatalogSettings,
     now: u64,
     database_type: DatabaseType,
+    keyword_case: KeywordCase,
     /// Each match with its rank: the match tier, then the group, then the
     /// order in the group.
     candidates: Vec<((u8, u8, usize), Item)>,
@@ -104,6 +182,15 @@ impl<'a> Builder<'a> {
             .push(((tier, group, order), Item { matches, ..item }));
     }
 
+    fn push_prefix_only(&mut self, group: u8, order: usize, item: Item) {
+        let Some((0, matches)) = fuzzy(&item.name, &self.request.prefix) else {
+            return;
+        };
+        let _ = self.keyword_case;
+        self.candidates
+            .push(((0, group, order), Item { matches, ..item }));
+    }
+
     fn schema_item(&mut self, name: &str) {
         let order = self.candidates.len();
         let node = self.schema(name).map(|(_, node)| node);
@@ -115,7 +202,7 @@ impl<'a> Builder<'a> {
             self.mark_stale(name, node.fetched_at);
         }
         self.push(
-            0,
+            1,
             order,
             Item {
                 kind: ItemKind::Schema,
@@ -149,7 +236,7 @@ impl<'a> Builder<'a> {
                 RelationKind::View => (ItemKind::View, "view"),
             };
             self.push(
-                1,
+                2,
                 order,
                 Item {
                     kind,

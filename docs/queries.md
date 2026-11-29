@@ -297,35 +297,49 @@ type: Spark SQL, Postgres, or Trino. Quoted text keeps its exact content.
 ## Complete names
 
 Press **Tab** after a name, a dot, or `FROM` and a space to show the
-schemas, tables, views, and columns that can go at the cursor. Press
+common table expressions, schemas, tables, views, columns, SQL keywords, and
+built-in functions that can go at the cursor. Press
 **Tab** after `SELECT`, `WHERE`, `AND`, `ON`, `BY`, a comma, or a comparison
-and a space to show the columns of the tables in the statement. In other
-places, and when no name fits, **Tab** indents. **Tab** also indents when
+and a space to show the columns of the tables, common table expressions, and
+subqueries in the statement. In other
+places, and when no item fits, **Tab** indents. **Tab** also indents when
 only spaces are before the cursor on its line, and when a name starts at the
 cursor. To stop suggestions, turn
 off **Autocomplete** in the Editor section of
 [Settings](workspace.md#appearance-and-layout).
 
-The list uses the [metadata copy](connections.md#browse-schemas) of the
+The list uses the SQL statement around the cursor and the
+[metadata copy](connections.md#browse-schemas) of the
 connection. It does not run SQL while you type. While **Autocomplete** is
 on, the editor loads the copy from this computer when it gets focus. While
 **Autocomplete** is off, the editor does not load the copy. The list shows:
 
-- After `FROM`, `JOIN`, `INTO`, `UPDATE`, or `TABLE`: the schemas, then the
-  tables and views of the default schema. For Kyuubi, the default schema is
-  the initial database. For Trino, it is the initial schema. For Postgres, it
-  is `public`.
+- After `FROM`, `JOIN`, `INTO`, `UPDATE`, or `TABLE`: the visible common table
+  expressions, then the schemas, then the tables and views of the default
+  schema. For Kyuubi, the default schema is the initial database. For Trino,
+  it is the initial schema. For Postgres, it is `public`.
 - After `schema.`: the tables and views of that schema.
-- After `alias.` or `table.`: the columns of that table or view.
-- In other places of a statement: the columns of the tables and views that
-  the statement names after `FROM` and `JOIN`. When a subquery names the
-  same table or view with the same alias, its columns show once.
+- After `alias.`, `table.`, or a common table expression or subquery alias and
+  a dot: the columns of that table, view, common table expression, or subquery.
+- In expression positions: the columns of the tables, views, common table
+  expressions, and subqueries in the current query scope. Correlated
+  subqueries also include outer aliases. When you type characters, built-in
+  functions for the connection type and SQL keywords for the current clause
+  also appear after matching columns.
+- In other clause positions after you type characters: SQL keywords for that
+  clause, or SQL data types inside `CAST(... AS ...)` and after Postgres `::`.
+
+SQL keywords and built-in functions use the **SQL Keyword Case** setting in
+[Editor settings](workspace.md#appearance-and-layout). Common table
+expressions, subqueries, SQL keywords, and built-in functions work without
+cached metadata, including when metadata refresh is disabled.
 
 Type to filter the list. Names that start with the typed text come first,
 then names that contain it, then names that contain its letters in order.
+SQL keywords and built-in functions match only from their start.
 Letter case does not matter. While you type, the list stays under the start
 of the name and does not become narrower, so the box beside it stays in
-place. Use **↑** and **↓** to select a name, and
+place. Use **↑** and **↓** to select an item, and
 **Enter** or **Tab** to insert it. **Escape** closes the list. The list also
 closes when you type past the name or click outside the list.
 
@@ -374,10 +388,9 @@ red for a failed read.
 
 Limitations:
 
-- The list does not know common table expressions, subqueries, or columns
-  of table functions.
-- The list does not suggest SQL keywords or functions.
-- The list shows at most 200 names. Type more of the name to find others.
+- The list does not know columns of table functions or infer types of computed
+  expressions in common table expressions and subqueries.
+- The list shows at most 200 items. Type more characters to find others.
 
 ## Syntax
 

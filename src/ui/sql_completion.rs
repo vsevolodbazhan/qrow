@@ -322,6 +322,7 @@ impl Qrow {
             &settings,
             crate::catalog::now(),
             profile.database_type,
+            self.settings.sql_style().keyword_case,
         );
         if trigger == Trigger::Edit
             && completion.items.is_empty()
@@ -565,12 +566,13 @@ impl Qrow {
         // connection that Qrow never read. A connection with Refresh off
         // shows how to turn it on.
         let useful = self.active_completion().is_some_and(|popup| {
-            !popup.browses
-                || !popup.completion.items.is_empty()
+            !popup.completion.items.is_empty()
                 || popup.completion.empty_schema.is_some()
-                || !popup.loaded
-                || !popup.read
-                || (popup.read && !popup.completion.missing.is_empty())
+                || (!popup.browses && !popup.completion.missing.is_empty())
+                || (popup.browses
+                    && (!popup.loaded
+                        || (!popup.read && !popup.completion.missing.is_empty())
+                        || (popup.read && !popup.completion.missing.is_empty())))
         });
         if useful {
             cx.stop_propagation();
@@ -880,11 +882,11 @@ impl Qrow {
     }
 
     fn completion_body(&self, popup: &CompletionPopup) -> Body {
-        if !popup.browses {
-            return Body::Off;
-        }
         if !popup.completion.items.is_empty() {
             return Body::Items;
+        }
+        if !popup.browses {
+            return Body::Off;
         }
         if let Some(schema) = &popup.completion.empty_schema {
             return Body::EmptySchema(schema.clone());
@@ -1536,7 +1538,10 @@ fn completion_row(
         ItemKind::Schema => IconName::Database,
         ItemKind::Table => IconName::Table,
         ItemKind::View => IconName::Eye,
+        ItemKind::Cte => IconName::Layers,
         ItemKind::Column => IconName::Minus,
+        ItemKind::Function => IconName::SquareFunction,
+        ItemKind::Keyword => IconName::Code,
     };
     let shown = shown_name(item);
     let qualifier_len = item

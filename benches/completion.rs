@@ -1,8 +1,9 @@
 //! A repeatable release benchmark of the SQL suggestions: the read of the
 //! SQL around the cursor, and the match against cached metadata.
 use qrow::catalog::{Catalog, CatalogColumn, RelationEntry, RelationKind};
-use qrow::completion::{self, Place, Request};
+use qrow::completion::{self, ClauseContext, Place, Request};
 use qrow::model::{CatalogSettings, DatabaseType, Profile};
+use qrow::sql::KeywordCase;
 use std::{collections::BTreeMap, hint::black_box, time::Instant};
 
 fn median_ms(mut work: impl FnMut()) -> f64 {
@@ -81,6 +82,7 @@ fn complete(catalog: &Catalog, request: &Request) -> usize {
         &CatalogSettings::default(),
         2,
         DatabaseType::Kyuubi,
+        KeywordCase::Uppercase,
     )
     .items
     .len()
@@ -173,6 +175,13 @@ fn main() {
                 column_start: false,
                 indents: false,
                 sources: Vec::new(),
+                subqueries: Vec::new(),
+                scope_order: Vec::new(),
+                outer_sources: Vec::new(),
+                outer_subqueries: Vec::new(),
+                ctes: Vec::new(),
+                visible_ctes: Vec::new(),
+                context: ClauseContext::Relation,
             };
             let median = median_ms(|| {
                 black_box(complete(&catalog, black_box(&request)));
