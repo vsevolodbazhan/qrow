@@ -559,6 +559,15 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(code, runner.EXIT_PASSED)
         self.assertEqual(report["probes"][0]["base"], 1.0)
 
+    def test_the_summary_is_read_after_tool_output(self):
+        summary = {"exit_code": 0, "suites": [{"name": "perf", "metrics": []}]}
+        text = json.dumps(summary, indent=2)
+        self.assertEqual(compare.summary_in(text + "\n"), summary)
+        self.assertEqual(compare.summary_in(" Container a Started\n{not json\n" + text + "\n"), summary)
+        self.assertIsNone(compare.summary_in(""))
+        self.assertIsNone(compare.summary_in(text + "\ntrailing noise\n"))
+        self.assertIsNone(compare.summary_in('{"other": 1}\n'))
+
     def test_a_revision_without_qtest_cannot_be_compared(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(compare, "base_tree", return_value=(Path(directory), "a" * 40)):

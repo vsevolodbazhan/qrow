@@ -92,6 +92,16 @@ class FixtureTests(unittest.TestCase):
         self.assertIn("kyuubi", args)
         self.assertEqual(run.call_args.kwargs["env"]["QROW_E2E_PROJECT"], "qrow-e2e-unit")
 
+    def test_compose_output_stays_off_stdout(self):
+        docker = fixture.DockerFixture("qrow-e2e-unit", 1, 2, "/tmp")
+        with patch.object(fixture.subprocess, "run") as run:
+            docker.compose("up", "-d")
+        self.assertEqual(run.call_args.kwargs["stdout"], fixture.STDERR_FD)
+        with patch.object(fixture.subprocess, "run") as run:
+            docker.compose("ps", capture=True)
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+        self.assertNotIn("stdout", run.call_args.kwargs)
+
     def test_local_processes_cannot_stop_engines(self):
         native = fixture.NativeFixture("qrow-e2e-unit", 1, "/tmp", [], [], {})
         with patch.object(fixture.subprocess, "run") as run:

@@ -43,6 +43,10 @@ KEYSTORE_PASSWORD = "qrow-fixture-tls"
 PROJECT = re.compile(r"qrow-e2e-[a-z0-9-]+")
 
 
+# The process stderr, even when a caller replaced `sys.stderr`.
+STDERR_FD = 2
+
+
 def announce(message):
     print(f"[fixture] {message}", file=sys.stderr, flush=True)
 
@@ -217,7 +221,9 @@ class DockerFixture:
                    QROW_E2E_OIDC_PORT=str(self.oidc_port or PLACEHOLDER_PORT))
         return subprocess.run(["docker", "compose", "-f", str(COMPOSE), "-p", self.project, *args],
                               cwd=ROOT, env=env, check=check, timeout=timeout, text=True,
-                              capture_output=capture)
+                              capture_output=capture,
+                              # Keep stdout for the caller, such as `./qtest run --json`.
+                              **({} if capture else {"stdout": STDERR_FD}))
 
     def beeline(self, user, password):
         return self.compose("exec", "-T", "kyuubi", "/opt/kyuubi/bin/beeline",
