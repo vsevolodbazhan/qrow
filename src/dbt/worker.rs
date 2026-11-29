@@ -499,15 +499,12 @@ impl Runner {
         self.resync_watches(false, &HashSet::new());
     }
 
-    /// Records watched directories affected by a structural event (removal or
-    /// rename) so only those watches are re-registered without touching other
-    /// projects' watches.
+    /// Records watched directories affected by a structural event on the
+    /// watched directory itself or an ancestor (not child file renames inside
+    /// it, so atomic `manifest.json` writes never restart FSEvents on macOS).
     fn collect_affected_watches(&self, paths: &[PathBuf], out: &mut HashSet<PathBuf>) {
         for watched in self.watched.keys() {
-            if paths
-                .iter()
-                .any(|path| watched.starts_with(path) || path.starts_with(watched))
-            {
+            if paths.iter().any(|path| watched.starts_with(path)) {
                 out.insert(watched.clone());
             }
         }
@@ -522,7 +519,8 @@ impl Runner {
             slot.link = link_path(key);
         }
         // The folder of the file, and of a symbolic link to it.
-        let wanted: HashSet<PathBuf> = self
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut wanted: HashSet<PathBuf> = self
             .manifests
             .values()
             .filter(|slot| slot.automatic)
@@ -530,6 +528,19 @@ impl Runner {
             .filter_map(|path| path.ancestors().skip(1).find(|folder| folder.is_dir()))
             .map(Path::to_owned)
             .collect();
+        // On Windows, ReadDirectoryChangesW watches a directory by handle and
+        // does not report renames of that directory itself; watching its parent
+        // lets the worker detect when `target` is swapped out and replaced.
+        #[cfg(windows)]
+        {
+            let parents: Vec<PathBuf> = wanted
+                .iter()
+                .filter_map(|folder| folder.parent())
+                .filter(|parent| parent.is_dir())
+                .map(Path::to_owned)
+                .collect();
+            wanted.extend(parents);
+        }
         if force_all {
             for (folder, _) in self.watched.drain() {
                 let _ = watcher.unwatch(&folder);
