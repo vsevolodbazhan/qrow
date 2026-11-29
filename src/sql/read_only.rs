@@ -125,9 +125,12 @@ fn ambiguous(
 ) -> bool {
     let text = &sql[range.clone()];
     if kind == Kind::Comment {
-        return database_type == DatabaseType::Trino
-            && text.starts_with("/*")
-            && text[2..].contains("/*");
+        // The servers also end a line comment at a carriage return. A
+        // comment before CR LF ends with the CR, which hides nothing.
+        return text.starts_with("--") && text.trim_end_matches('\r').contains('\r')
+            || database_type == DatabaseType::Trino
+                && text.starts_with("/*")
+                && text[2..].contains("/*");
     }
     let Some((previous_range, previous_kind)) = previous else {
         return false;
@@ -428,6 +431,11 @@ mod tests {
                 DatabaseType::Trino,
             ),
             ("SET standard_conforming_strings = off", postgres),
+            (
+                "EXPLAIN ANALYZE -- note\rINSERT INTO t VALUES (1)",
+                DatabaseType::Trino,
+            ),
+            ("SELECT 1 -- x\r, set_config('a', 'b', false)", postgres),
         ] {
             assert!(!allowed(sql, database_type), "{database_type:?}: {sql}");
         }
@@ -440,6 +448,7 @@ mod tests {
             ("SELECT 'x' || 'y', 1", DatabaseType::Kyuubi),
             ("SELECT '$5'", DatabaseType::Kyuubi),
             ("SHOW standard_conforming_strings", postgres),
+            ("SELECT 1 -- note\r\nFROM t", postgres),
         ] {
             assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
         }

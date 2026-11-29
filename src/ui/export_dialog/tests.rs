@@ -674,3 +674,38 @@ fn later_copy_requests_and_external_clipboard_changes_reject_old_results(cx: &mu
         assert!(!image.is_current(cx));
     });
 }
+
+#[gpui_kit::test]
+fn an_export_retry_uses_the_current_read_only_setting(cx: &mut TestAppContext) {
+    use super::*;
+    cx.update(crate::ui::init);
+    let mut owner = None;
+    let window = cx.open_window(size(px(1280.), px(820.)), |window, cx| {
+        let qrow = cx.new(|cx| Qrow::new(Environment::demo(), Instant::now(), window, cx));
+        owner = Some(qrow.downgrade());
+        crate::ui::root(qrow, window, cx)
+    });
+    let owner = owner.unwrap();
+    cx.update_window(window.into(), |_, _, cx| {
+        owner
+            .update(cx, |owner, _| {
+                let tab = owner.tabs[0].saved.id;
+                let id = owner.tabs[0].saved.profile.unwrap();
+                let profile = owner.profiles.iter_mut().find(|p| p.id == id).unwrap();
+                // Read-only does not change a Trino session.
+                profile.database_type = crate::model::DatabaseType::Trino;
+                let intent = run::Intent {
+                    profile: profile.clone(),
+                    sql: "INSERT INTO t SELECT * FROM s".into(),
+                    expected: None,
+                };
+                owner.check_export_intent(tab, &intent).unwrap();
+                let profile = owner.profiles.iter_mut().find(|p| p.id == id).unwrap();
+                profile.read_only = true;
+                let error = owner.check_export_intent(tab, &intent).unwrap_err();
+                assert!(error.to_string().contains("read-only"), "{error}");
+            })
+            .unwrap();
+    })
+    .unwrap();
+}

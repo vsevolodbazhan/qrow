@@ -210,7 +210,7 @@ impl Qrow {
         Ok((execution, download))
     }
 
-    fn check_export_intent(&self, tab_id: Uuid, intent: &Intent) -> io::Result<()> {
+    pub(super) fn check_export_intent(&self, tab_id: Uuid, intent: &Intent) -> io::Result<()> {
         let tab = self
             .tabs
             .iter()
@@ -226,6 +226,11 @@ impl Qrow {
                 "The connection changed. Close this form and review the export again.",
             ));
         }
+        // The current profile: Read-only can change after the export starts,
+        // without a change of the session of Kyuubi or Trino.
+        profile
+            .check_read_only(&intent.sql)
+            .map_err(io::Error::other)?;
         let generation = tab
             .worker
             .as_ref()
