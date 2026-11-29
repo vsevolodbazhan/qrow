@@ -1545,3 +1545,46 @@ fn parenthesized_joins_expose_all_joined_sources() {
         ]
     );
 }
+
+#[test]
+fn postgres_quoted_subquery_aliases_preserve_case() {
+    let sql = "SELECT \"a\".| FROM (SELECT 1 AS upper_col) \"A\", (SELECT 2 AS lower_col) \"a\"";
+    let completion = suggest_in(None, sql, DatabaseType::Postgres, KeywordCase::Uppercase);
+    assert_eq!(names(&completion), ["lower_col"]);
+
+    let upper_sql =
+        "SELECT \"A\".| FROM (SELECT 1 AS upper_col) \"A\", (SELECT 2 AS lower_col) \"a\"";
+    let completion = suggest_in(
+        None,
+        upper_sql,
+        DatabaseType::Postgres,
+        KeywordCase::Uppercase,
+    );
+    assert_eq!(names(&completion), ["upper_col"]);
+}
+
+#[test]
+fn partial_cte_column_list_and_unnamed_expressions_stay_aligned() {
+    let catalog = catalog(NOW - 60);
+    // Partial explicit column list renames leading columns and keeps trailing ones.
+    let partial = "WITH c(x) AS (SELECT booking_id, amount FROM avia.bookings) SELECT c.| FROM c";
+    let completion = suggest_in(
+        Some(&catalog),
+        partial,
+        DatabaseType::Postgres,
+        KeywordCase::Uppercase,
+    );
+    assert_eq!(names(&completion), ["x", "amount"]);
+    assert_eq!(completion.items[0].detail, "bigint");
+    assert_eq!(completion.items[1].detail, "decimal(12,2)");
+
+    // Unnamed expression at slot 0 does not shift slot 1's metadata.
+    let shifted =
+        "WITH c(constant, fare) AS (SELECT 1, amount FROM avia.bookings) SELECT c.| FROM c";
+    let completion = suggest(Some(&catalog), shifted);
+    assert_eq!(names(&completion), ["constant", "fare"]);
+    assert_eq!(completion.items[0].detail, "column");
+    assert_eq!(completion.items[0].comment, None);
+    assert_eq!(completion.items[1].detail, "decimal(12,2)");
+    assert_eq!(completion.items[1].comment.as_deref(), Some("Total fare."));
+}

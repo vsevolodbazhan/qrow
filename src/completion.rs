@@ -1171,7 +1171,7 @@ impl<'a> Builder<'a> {
         visiting_ctes: &mut Vec<usize>,
         record_needs: bool,
     ) -> (Vec<ResolvedColumn>, bool) {
-        let mut raw: Vec<ResolvedColumn> = Vec::new();
+        let mut raw: Vec<Option<ResolvedColumn>> = Vec::new();
         let mut hit_cycle = false;
         // Cache each source's columns once for `origin` lookups across all
         // projected columns of this virtual relation.
@@ -1189,7 +1189,7 @@ impl<'a> Builder<'a> {
                             record_needs,
                         );
                         hit_cycle |= cycle;
-                        raw.extend(cols);
+                        raw.extend(cols.into_iter().map(Some));
                     }
                 }
                 Projection::QualifiedAll { schema, qualifier } => {
@@ -1206,7 +1206,7 @@ impl<'a> Builder<'a> {
                             record_needs,
                         );
                         hit_cycle |= cycle;
-                        raw.extend(cols);
+                        raw.extend(cols.into_iter().map(Some));
                         break;
                     }
                 }
@@ -1228,36 +1228,42 @@ impl<'a> Builder<'a> {
                         Some(found) => (found.data_type, found.relation, found.comment),
                         None => (String::new(), None, None),
                     };
-                    raw.push(ResolvedColumn {
+                    raw.push(Some(ResolvedColumn {
                         name: name.clone(),
                         data_type,
                         relation,
                         comment,
-                    });
+                    }));
                 }
+                Projection::Unnamed => raw.push(None),
             }
         }
-        let combined = if let Some(explicit) = &vrel.explicit_columns {
-            explicit
-                .iter()
-                .enumerate()
-                .map(|(i, name)| match raw.get(i) {
-                    Some(found) => ResolvedColumn {
+        let combined: Vec<ResolvedColumn> = if let Some(explicit) = &vrel.explicit_columns {
+            let mut out = Vec::with_capacity(explicit.len().max(raw.len()));
+            for (i, name) in explicit.iter().enumerate() {
+                match raw.get(i).and_then(Option::as_ref) {
+                    Some(found) => out.push(ResolvedColumn {
                         name: name.clone(),
                         data_type: found.data_type.clone(),
                         relation: found.relation.clone(),
                         comment: found.comment.clone(),
-                    },
-                    None => ResolvedColumn {
+                    }),
+                    None => out.push(ResolvedColumn {
                         name: name.clone(),
                         data_type: String::new(),
                         relation: None,
                         comment: None,
-                    },
-                })
-                .collect()
+                    }),
+                }
+            }
+            // Retain any projected columns beyond a shorter explicit CTE
+            // column list (permitted by PostgreSQL).
+            if raw.len() > explicit.len() {
+                out.extend(raw.into_iter().skip(explicit.len()).flatten());
+            }
+            out
         } else {
-            raw
+            raw.into_iter().flatten().collect()
         };
         let mut deduped: Vec<ResolvedColumn> = Vec::with_capacity(combined.len());
         for col in combined {
@@ -1279,17 +1285,17 @@ impl<'a> Builder<'a> {
     ) -> bool {
         match source {
             SourceRef::Subquery { alias, .. } => {
-                schema.is_none() && alias.eq_ignore_ascii_case(qualifier)
+                schema.is_none() && same_ident(alias, qualifier, self.database_type)
             }
             SourceRef::Named(src) => {
                 let schema_ok = match (schema, src.schema.as_deref()) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (Some(a), Some(b)) => same_ident(a, b, self.database_type),
                     (Some(_), None) => false,
                     (None, _) => true,
                 };
                 schema_ok
-                    && (src.qualifier().eq_ignore_ascii_case(qualifier)
-                        || src.name.eq_ignore_ascii_case(qualifier))
+                    && (same_ident(src.qualifier(), qualifier, self.database_type)
+                        || same_ident(&src.name, qualifier, self.database_type))
             }
         }
     }
@@ -1469,7 +1475,7 @@ impl<'a> Builder<'a> {
     ) -> bool {
         if let Some(sub) = subqueries
             .iter()
-            .find(|sub| sub.name.eq_ignore_ascii_case(last))
+            .find(|sub| same_ident(&sub.name, last, self.database_type))
         {
             let mut visiting = Vec::new();
             let (cols, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
@@ -1478,7 +1484,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(source) = sources
             .iter()
-            .find(|source| source.qualifier().eq_ignore_ascii_case(last))
+            .find(|source| same_ident(source.qualifier(), last, self.database_type))
         {
             return self.emit_qualified_named(source, visible_ctes, default_schema);
         }
@@ -1496,7 +1502,7 @@ impl<'a> Builder<'a> {
     ) -> bool {
         if let Some(sub) = outer_subqueries
             .iter()
-            .find(|sub| sub.name.eq_ignore_ascii_case(last))
+            .find(|sub| same_ident(&sub.name, last, self.database_type))
         {
             let mut visiting = Vec::new();
             let (cols, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
@@ -1505,7 +1511,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(outer) = outer_sources
             .iter()
-            .find(|outer| outer.source.qualifier().eq_ignore_ascii_case(last))
+            .find(|outer| same_ident(outer.source.qualifier(), last, self.database_type))
         {
             return self.emit_qualified_named(&outer.source, &outer.visible_ctes, default_schema);
         }

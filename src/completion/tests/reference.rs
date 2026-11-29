@@ -261,7 +261,7 @@ impl<'a> Builder<'a> {
                 .request
                 .sources
                 .iter()
-                .find(|source| source.qualifier().eq_ignore_ascii_case(last))
+                .find(|source| same_ident(source.qualifier(), last, self.database_type))
                 .cloned();
             if let Some(source) = source {
                 let schema = source.schema.as_deref().unwrap_or(default_schema);

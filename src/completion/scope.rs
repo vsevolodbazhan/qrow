@@ -38,6 +38,9 @@ pub enum Projection {
         name: String,
         origin: Option<ColumnOrigin>,
     },
+    /// An unnamed expression (such as `1` or `a + b`) kept as a positional
+    /// slot for explicit CTE column lists (`WITH c (x, y) AS (SELECT 1, col)`).
+    Unnamed,
 }
 
 /// A source referenced inside a `FROM` or `JOIN` clause.
@@ -1430,7 +1433,7 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        None
+        Some(Projection::Unnamed)
     }
 
     /// If `slice` is a pure dotted identifier (`col`, `q.col`, `s.t.col`),
