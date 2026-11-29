@@ -34,6 +34,9 @@ pub(super) struct Reveal {
     waited: f32,
     /// No more text comes.
     complete: bool,
+    /// Cached `(line_start, in_code_block)` at or before `shown`, so `span_end`
+    /// scans only newly revealed lines instead of starting from byte 0.
+    fence_state: (usize, bool),
 }
 
 impl Reveal {
@@ -59,6 +62,7 @@ impl Reveal {
     pub fn show_all(&mut self, text: &str) {
         self.shown = text.len();
         self.credit = 0.;
+        self.fence_state = (0, false);
     }
 
     /// Moves the shown part of `text` forward for `elapsed` time. Returns
@@ -88,7 +92,7 @@ impl Reveal {
             .char_indices()
             .nth(self.credit as usize)
             .map_or(text.len(), |(index, _)| self.shown + index);
-        let cut = cut(text, self.shown, wanted, settled);
+        let cut = cut_with_fence(text, self.shown, wanted, settled, &mut self.fence_state);
         if cut <= self.shown {
             return false;
         }
@@ -97,6 +101,10 @@ impl Reveal {
         self.credit =
             (self.credit - text[self.shown..cut].chars().count() as f32).max(-(MAX_WORD as f32));
         self.shown = cut;
+        // Advance the cached fence state only up to the start of the line
+        // containing `self.shown` (never past `self.shown`).
+        let shown_line = text[..self.shown].rfind('\n').map_or(0, |index| index + 1);
+        advance_fence_state(text, shown_line, &mut self.fence_state);
         true
     }
 }
@@ -104,11 +112,26 @@ impl Reveal {
 /// The end of the shown part near `wanted`. It does not split a word, an
 /// inline Markdown span, or a table row. When `settled`, the end of `text`
 /// can also end the shown part.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn cut(text: &str, shown: usize, wanted: usize, settled: bool) -> usize {
+    let mut fence_state = (0, false);
+    cut_with_fence(text, shown, wanted, settled, &mut fence_state)
+}
+
+fn cut_with_fence(
+    text: &str,
+    shown: usize,
+    wanted: usize,
+    settled: bool,
+    fence_state: &mut (usize, bool),
+) -> usize {
     let mut cut = word_end(text, shown, wanted, settled);
+    // Keep a local scratch copy so candidate lookahead never advances the
+    // persistent fence state past the final committed `shown` offset.
+    let mut local_fence = *fence_state;
     // A span that ends later can end in a word that opens another span.
     for _ in 0..8 {
-        let next = span_end(text, shown, cut, settled);
+        let next = span_end(text, shown, cut, settled, &mut local_fence);
         let next = row_end(text, shown, next, settled);
         let next = marker_end(text, shown, next, settled);
         // The end of a span or a row stays shown when its word can grow.
@@ -226,20 +249,36 @@ fn fence(text: &str, start: usize) -> bool {
     line.starts_with("```") || line.starts_with("~~~")
 }
 
-/// Moves `cut` out of an inline span that is open at `cut`: to the end of
-/// the span when the span ends on its line, or to its start when its line
-/// is not complete. The text in a code block shows without this check.
-fn span_end(text: &str, shown: usize, cut: usize, settled: bool) -> usize {
-    let line = text[..cut].rfind('\n').map_or(0, |index| index + 1);
-    let mut in_block = false;
-    let mut start = 0;
-    while start < line {
+/// Advances `(line_start, in_block)` incrementally to `target_line`.
+/// Resets from 0 if `target_line < line_start`.
+fn advance_fence_state(text: &str, target_line: usize, state: &mut (usize, bool)) {
+    let (mut start, mut in_block) = if state.0 <= target_line {
+        *state
+    } else {
+        (0, false)
+    };
+    while start < target_line {
         in_block ^= fence(text, start);
         start += text[start..]
             .find('\n')
-            .map_or(text.len(), |index| index + 1);
+            .map_or(text.len() - start, |index| index + 1);
     }
-    if in_block || fence(text, line) {
+    *state = (start, in_block);
+}
+
+/// Moves `cut` out of an inline span that is open at `cut`: to the end of
+/// the span when the span ends on its line, or to its start when its line
+/// is not complete. The text in a code block shows without this check.
+fn span_end(
+    text: &str,
+    shown: usize,
+    cut: usize,
+    settled: bool,
+    fence_state: &mut (usize, bool),
+) -> usize {
+    let line = text[..cut].rfind('\n').map_or(0, |index| index + 1);
+    advance_fence_state(text, line, fence_state);
+    if fence_state.1 || fence(text, line) {
         return cut;
     }
     let bytes = text.as_bytes();

@@ -256,17 +256,13 @@ impl Qrow {
         let inactive_room = (room - rem * 8.5 * others).max(px(0.));
         // Measure natural titles, not fitted bounds from the last frame. The
         // latter feed the fitted width back into its own next minimum.
+        let style = window.text_style();
         let reserved_width = visible
             .iter()
             .enumerate()
             .map(|(position, index)| {
                 let tab = &self.tabs[*index];
-                let title: SharedString = tab.saved.title.clone().into();
-                let style = window.text_style();
-                let title_width = window
-                    .text_system()
-                    .shape_line(title.clone(), rem, &[style.to_run(title.len())], None)
-                    .width;
+                let title_width = cached_tab_title_width(&tab.saved.title, rem, &style, window);
                 // Match Kit's large tab padding and borders, its gap_1, and
                 // our small close button (size_6) plus suffix pr_2. The first
                 // tab has no leading border.
@@ -1117,6 +1113,7 @@ impl Qrow {
                     this.assistant_state.resizing = Some((
                         event.position,
                         this.ui_px(this.settings.assistant.panel_width),
+                        false,
                     ));
                     cx.stop_propagation();
                 }),
@@ -1335,9 +1332,12 @@ impl Qrow {
             .on_action(cx.listener(Self::backup_workspace_action))
             .on_action(cx.listener(Self::reveal_workspace_folder_action))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
-                if let Some((start, initial)) = this.assistant_state.resizing {
+                if let Some((start, initial, moved)) = this.assistant_state.resizing {
                     if e.pressed_button != Some(MouseButton::Left) {
                         this.assistant_state.resizing = None;
+                        if moved {
+                            this.changed(cx);
+                        }
                         return;
                     }
                     let available = window.viewport_size().width
@@ -1353,8 +1353,9 @@ impl Qrow {
                             .min(available)
                             .max(this.ui_px(crate::model::MIN_ASSISTANT_PANEL_WIDTH)),
                     );
+                    this.assistant_state.resizing = Some((start, initial, true));
                     this.settings.assistant.panel_width = f32::from(width) / this.settings.ui_scale;
-                    this.changed(cx);
+                    cx.notify();
                     return;
                 }
                 let Some((horizontal, start, initial, ref mut moved)) = this.resize else {
@@ -1393,7 +1394,11 @@ impl Qrow {
                         }
                         this.changed(cx);
                     }
-                    this.assistant_state.resizing = None;
+                    if let Some((_, _, moved)) = this.assistant_state.resizing.take()
+                        && moved
+                    {
+                        this.changed(cx);
+                    }
                 }),
             )
             .child(
@@ -1669,6 +1674,39 @@ impl Render for Qrow {
     }
 }
 
+/// Cache shaped natural query-tab title widths across frames so resizing or
+/// typing doesn't re-shape every tab title on each render.
+fn cached_tab_title_width(title: &str, rem: Pixels, style: &TextStyle, window: &Window) -> Pixels {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    type CacheKey = (String, SharedString, u32);
+    const MAX_ENTRIES: usize = 256;
+    thread_local! {
+        static CACHE: RefCell<HashMap<CacheKey, Pixels>> = RefCell::new(HashMap::new());
+    }
+    let key = (
+        title.to_owned(),
+        style.font_family.clone(),
+        f32::from(rem).to_bits(),
+    );
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(&width) = map.get(&key) {
+            return width;
+        }
+        let shared = SharedString::from(title.to_owned());
+        let width = window
+            .text_system()
+            .shape_line(shared, rem, &[style.to_run(title.len())], None)
+            .width;
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, width);
+        width
+    })
+}
+
 /// A part of the workspace in a view of its own. Qrow itself renders in each
 /// frame of the window, but a part renders again only when Qrow notifies or
 /// when the state of one of its elements changes. Thus a keystroke in the
@@ -1686,12 +1724,17 @@ impl QrowPart {
     pub(super) fn new(
         qrow: &Entity<Qrow>,
         render: fn(&Qrow, &mut Window, &mut Context<Qrow>) -> AnyElement,
+        should_notify: fn(&Qrow) -> bool,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
             qrow: qrow.downgrade(),
             render,
-            _observe: cx.observe(qrow, |_, _, cx| cx.notify()),
+            _observe: cx.observe(qrow, move |_, qrow, cx| {
+                if should_notify(qrow.read(cx)) {
+                    cx.notify();
+                }
+            }),
         }
     }
 }

@@ -1120,9 +1120,21 @@ impl Qrow {
         let (sidebar_view, sql_editor_view, results_view) = {
             let qrow = cx.entity();
             (
-                cx.new(|cx| workspace_view::QrowPart::new(&qrow, Self::sidebar_content, cx)),
-                cx.new(|cx| workspace_view::QrowPart::new(&qrow, Self::sql_editor, cx)),
-                cx.new(|cx| workspace_view::QrowPart::new(&qrow, Self::results_content, cx)),
+                cx.new(|cx| {
+                    workspace_view::QrowPart::new(&qrow, Self::sidebar_content, |q| q.sidebar, cx)
+                }),
+                cx.new(|cx| workspace_view::QrowPart::new(&qrow, Self::sql_editor, |_| true, cx)),
+                cx.new(|cx| {
+                    workspace_view::QrowPart::new(
+                        &qrow,
+                        Self::results_content,
+                        |q| {
+                            !q.settings.results_minimized
+                                && q.tabs[q.active].panel.selected != Panel::Output
+                        },
+                        cx,
+                    )
+                }),
             )
         };
         let composer = assistant_pane.read(cx).composer().clone();

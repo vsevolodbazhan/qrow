@@ -623,8 +623,10 @@ impl DbtDetailsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter columns"));
-        let subscription = cx.subscribe(&filter, |this, _, _: &InputEvent, cx| {
-            this.filter_changed(cx)
+        let subscription = cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.filter_changed(cx);
+            }
         });
         let mut view = Self {
             profile,
@@ -998,12 +1000,15 @@ impl DbtDetailsView {
         state
     }
 
-    /// Parse the column descriptions before the user opens the columns, for
-    /// example while the pointer is on their header.
+    /// Parse the first page of column descriptions before the user opens the
+    /// columns, for example while the pointer is on their header. Remaining
+    /// columns parse lazily when scrolled into view.
     fn prefetch_columns(&self, cx: &mut Context<Self>) {
+        const PREFETCH_LIMIT: usize = 20;
         let Some(data) = &self.data else {
             return;
         };
+        let mut prefetched = 0;
         for (position, column) in data.columns.iter().enumerate() {
             if !column.description.is_empty() {
                 self.markdown_state(
@@ -1012,6 +1017,10 @@ impl DbtDetailsView {
                     Row::Column(position),
                     cx,
                 );
+                prefetched += 1;
+                if prefetched >= PREFETCH_LIMIT {
+                    break;
+                }
             }
         }
     }

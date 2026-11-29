@@ -333,6 +333,9 @@ impl Snapshot {
     pub fn column_count(&self) -> usize {
         self.columns.len()
     }
+    pub fn rows(&self) -> &Rows {
+        &self.rows
+    }
 
     pub fn table(
         &self,

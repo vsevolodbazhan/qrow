@@ -74,9 +74,57 @@ impl Selection {
 
 /// A copy command with the data that it copies. A menu command copies the
 /// cells that were selected when the menu opened.
+fn format_plain_text(
+    rows: &crate::export::Rows,
+    selection: Selection,
+    transposed: bool,
+) -> std::io::Result<String> {
+    use std::io::Write as _;
+    let cell = |row: usize, column: usize| {
+        rows.get(row)
+            .and_then(|values| values.get(column))
+            .and_then(|value| value.as_deref())
+    };
+    let mut out = crate::export::LimitedWriter::new(crate::export::CLIPBOARD_BYTES);
+    if selection.is_cell() {
+        let (row, column) = selection.focus;
+        out.write_all(cell(row, column).unwrap_or("NULL").as_bytes())?;
+    } else {
+        // The lines and the values of a line follow the layout.
+        let (lines, values) = if transposed {
+            (selection.columns(), selection.rows())
+        } else {
+            (selection.rows(), selection.columns())
+        };
+        for line in lines.clone() {
+            if line != *lines.start() {
+                out.write_all(b"\n")?;
+            }
+            for value in values.clone() {
+                if value != *values.start() {
+                    out.write_all(b"\t")?;
+                }
+                let (row, column) = if transposed {
+                    (value, line)
+                } else {
+                    (line, value)
+                };
+                let value = tsv_field(cell(row, column).unwrap_or("NULL"));
+                out.write_all(value.as_bytes())?;
+            }
+        }
+    }
+    Ok(out.into_text()?.into_string())
+}
+
 #[derive(Clone)]
 enum ClipboardCopy {
     Text(String),
+    PlainText {
+        source: Arc<crate::export::Snapshot>,
+        selection: Selection,
+        transposed: bool,
+    },
     Export {
         source: Arc<crate::export::Snapshot>,
         range: (Range<usize>, RangeInclusive<usize>),
@@ -90,6 +138,18 @@ impl ClipboardCopy {
     fn run(&self, window: &mut Window, cx: &mut App) {
         match self {
             Self::Text(text) => super::export_dialog::copy_text(text.clone(), cx),
+            Self::PlainText {
+                source,
+                selection,
+                transposed,
+            } => match format_plain_text(source.rows(), *selection, *transposed) {
+                Ok(text) => super::export_dialog::copy_text(text, cx),
+                Err(error) => super::toast::report_failure(
+                    super::export_dialog::copy_failure("Could not copy cells", &error.to_string()),
+                    window,
+                    cx,
+                ),
+            },
             Self::Export {
                 source,
                 range,
@@ -464,37 +524,7 @@ impl Results {
     /// quoted, as spreadsheets expect. The text has the clipboard limit of
     /// the other formats.
     pub fn plain_text(&self, selection: Selection) -> std::io::Result<String> {
-        use std::io::Write as _;
-        let mut out = crate::export::LimitedWriter::new(crate::export::CLIPBOARD_BYTES);
-        if selection.is_cell() {
-            let (row, column) = selection.focus;
-            out.write_all(self.value(row, column).unwrap_or("NULL").as_bytes())?;
-        } else {
-            // The lines and the values of a line follow the layout.
-            let (lines, values) = if self.transposed {
-                (selection.columns(), selection.rows())
-            } else {
-                (selection.rows(), selection.columns())
-            };
-            for line in lines.clone() {
-                if line != *lines.start() {
-                    out.write_all(b"\n")?;
-                }
-                for value in values.clone() {
-                    if value != *values.start() {
-                        out.write_all(b"\t")?;
-                    }
-                    let (row, column) = if self.transposed {
-                        (value, line)
-                    } else {
-                        (line, value)
-                    };
-                    let value = tsv_field(self.value(row, column).unwrap_or("NULL"));
-                    out.write_all(value.as_bytes())?;
-                }
-            }
-        }
-        Ok(out.into_text()?.into_string())
+        format_plain_text(&self.rows, selection, self.transposed)
     }
 
     /// The options of **Copy as** in `format`, or `None` for plain text.
@@ -549,15 +579,37 @@ impl Results {
 
     /// Copy `selection` in the copy format.
     fn clipboard_copy(&self, selection: Selection) -> ClipboardCopy {
+        self.clipboard_copy_with_source(selection, None)
+    }
+
+    fn clipboard_copy_with_source(
+        &self,
+        selection: Selection,
+        shared_source: Option<&Result<Arc<crate::export::Snapshot>, &std::io::Error>>,
+    ) -> ClipboardCopy {
         let Some(options) = self.copy_options() else {
+            if let Some(Ok(source)) = shared_source {
+                return ClipboardCopy::PlainText {
+                    source: source.clone(),
+                    selection,
+                    transposed: self.transposed,
+                };
+            }
             return match self.plain_text(selection) {
                 Ok(text) => ClipboardCopy::Text(text),
                 Err(error) => ClipboardCopy::Failed(error.to_string()),
             };
         };
-        match crate::export::Snapshot::new(&self.columns, &self.rows) {
+        let source = match shared_source {
+            Some(Ok(source)) => Ok(source.clone()),
+            Some(Err(error)) => Err(error.to_string()),
+            None => crate::export::Snapshot::new(&self.columns, &self.rows)
+                .map(Arc::new)
+                .map_err(|error| error.to_string()),
+        };
+        match source {
             Ok(source) => ClipboardCopy::Export {
-                source: Arc::new(source),
+                source,
                 range: (
                     *selection.rows().start()..selection.rows().end() + 1,
                     selection.columns(),
@@ -566,7 +618,7 @@ impl Results {
                 profile: self.export_profile,
                 transposed: self.transposed,
             },
-            Err(error) => ClipboardCopy::Failed(error.to_string()),
+            Err(error) => ClipboardCopy::Failed(error),
         }
     }
 
@@ -1065,10 +1117,16 @@ impl TableDelegate for Results {
             Some(selection) if !selection.is_cell() && in_line => "Copy selection",
             _ => "",
         };
+        let source =
+            crate::export::Snapshot::new(&self.columns, &self.rows).map(std::sync::Arc::new);
+        let shared_source = match &source {
+            Ok(source) => Ok(source.clone()),
+            Err(error) => Err(error),
+        };
         let selection = self
             .selection
             .filter(|_| !label.is_empty())
-            .map(|selection| self.clipboard_copy(selection));
+            .map(|selection| self.clipboard_copy_with_source(selection, Some(&shared_source)));
         let last = self.columns.len().saturating_sub(1);
         let row_copy = result_row.map(|row| {
             let label = if self.transposed {
@@ -1076,26 +1134,22 @@ impl TableDelegate for Results {
             } else {
                 SharedString::from("Copy row")
             };
-            let copy = self.clipboard_copy(Selection {
-                anchor: (row, 0),
-                focus: (row, last),
-            });
+            let copy = self.clipboard_copy_with_source(
+                Selection {
+                    anchor: (row, 0),
+                    focus: (row, last),
+                },
+                Some(&shared_source),
+            );
             (label, copy)
         });
-        let source =
-            crate::export::Snapshot::new(&self.columns, &self.rows).map(std::sync::Arc::new);
         let range = self.selection.map(|selection| {
             (
                 *selection.rows().start()..selection.rows().end() + 1,
                 selection.columns(),
             )
         });
-        let plain_text = self
-            .selection
-            .map(|selection| match self.plain_text(selection) {
-                Ok(text) => ClipboardCopy::Text(text),
-                Err(error) => ClipboardCopy::Failed(error.to_string()),
-            });
+        let plain_selection = self.selection;
         let formats = [
             CopyFormat::Csv,
             CopyFormat::Tsv,
@@ -1107,11 +1161,18 @@ impl TableDelegate for Results {
         let transposed = self.transposed;
         let menu = if let Ok(source) = source {
             let submenu = PopupMenu::build(window, cx, move |menu, _, _| {
-                let menu = menu.when_some(plain_text, |menu, copy| {
-                    menu.item(
-                        PopupMenuItem::new(CopyFormat::PlainText.label())
-                            .on_click(move |_, window, cx| copy.run(window, cx)),
-                    )
+                let menu = menu.when_some(plain_selection, |menu, selection| {
+                    let source = source.clone();
+                    menu.item(PopupMenuItem::new(CopyFormat::PlainText.label()).on_click(
+                        move |_, window, cx| {
+                            ClipboardCopy::PlainText {
+                                source: source.clone(),
+                                selection,
+                                transposed,
+                            }
+                            .run(window, cx)
+                        },
+                    ))
                 });
                 formats
                     .iter()

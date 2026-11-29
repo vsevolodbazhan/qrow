@@ -96,6 +96,27 @@ impl Status {
             || self.queued.iter().any(|request| request.scope == *scope)
     }
 
+    /// Return whether a schema scope for `schema` is in progress or waits,
+    /// without allocating a `Scope::Schema`.
+    pub fn includes_schema(&self, schema: &str) -> bool {
+        let matches = |s: &Scope| matches!(s, Scope::Schema(name) if name == schema);
+        self.active.as_ref().is_some_and(matches)
+            || self.queued.iter().any(|request| matches(&request.scope))
+    }
+
+    /// Return whether a relation scope for `(schema, relation)` is in progress
+    /// or waits, without allocating a `Scope::Relation`.
+    pub fn includes_relation(&self, schema: &str, relation: &str) -> bool {
+        let matches = |s: &Scope| {
+            matches!(
+                s,
+                Scope::Relation(s_name, r_name) if s_name == schema && r_name == relation
+            )
+        };
+        self.active.as_ref().is_some_and(matches)
+            || self.queued.iter().any(|request| matches(&request.scope))
+    }
+
     pub fn is_idle(&self) -> bool {
         self.active.is_none() && self.queued.is_empty()
     }

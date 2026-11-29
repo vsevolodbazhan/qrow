@@ -27,7 +27,44 @@ pub(super) fn code_block(message: &str) -> Option<&str> {
 
 /// Whether the code block of `message` is longer than a collapsed block.
 pub(super) fn has_long_code_block(message: &str) -> bool {
-    code_block(message).is_some_and(|body| body.lines().count() > PREVIEW_LINES)
+    code_block(message).is_some_and(|body| body.lines().nth(PREVIEW_LINES).is_some())
+}
+
+/// Cache measured connection-name widths across log rows so scrolling or
+/// repainting doesn't re-shape the same source name on every row.
+fn cached_source_width(
+    source: &SharedString,
+    style: &TextStyle,
+    size: Pixels,
+    window: &Window,
+) -> Pixels {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    type CacheKey = (SharedString, SharedString, u32);
+    const MAX_ENTRIES: usize = 256;
+    thread_local! {
+        static CACHE: RefCell<HashMap<CacheKey, Pixels>> = RefCell::new(HashMap::new());
+    }
+    let key = (
+        source.clone(),
+        style.font_family.clone(),
+        f32::from(size).to_bits(),
+    );
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(&width) = map.get(&key) {
+            return width;
+        }
+        let width = window
+            .text_system()
+            .shape_line(source.clone(), size, &[style.to_run(source.len())], None)
+            .width;
+        if map.len() >= MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, width);
+        width
+    })
 }
 
 /// The selection of one part of a row, kept while the row is drawn. A change
@@ -244,18 +281,12 @@ impl RenderOnce for LogRow {
                         )
                         .child(div().truncate().child(source.clone()).on_prepaint(
                             move |bounds, window, _| {
-                                // Measured in the style the name is drawn in.
+                                // Measured in the style the name is drawn in,
+                                // cached per (source, font_family, font_size) to
+                                // avoid shaping the same connection name on every row.
                                 let style = window.text_style();
                                 let size = style.font_size.to_pixels(window.rem_size());
-                                let width = window
-                                    .text_system()
-                                    .shape_line(
-                                        source.clone(),
-                                        size,
-                                        &[style.to_run(source.len())],
-                                        None,
-                                    )
-                                    .width;
+                                let width = cached_source_width(&source, &style, size, window);
                                 cut.set(bounds.size.width + px(0.5) < width);
                             },
                         )),
