@@ -42,7 +42,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 # JSON objects keep the order of the file, such as the columns of a dbt model.
 # GPUI turns this on for the app; the core library must not depend on it.
-serde_json = { version = "1", features = ["preserve_order", "raw_value", "arbitrary_precision"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sqlformat = "0.5"
 # Reports the workspace fields that this build does not know, so a save keeps them.
 serde_ignored = "0.1"
@@ -87,22 +87,17 @@ minisign = "0.7"
 csv = "1"
 proptest = "=1.11.0"
 
-# Headless UI integration tests of the real Qrow window. Keep the version and
-# source equal to the normal dependency.
-[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
-gpui-kit = { version = "=0.6.6", features = ["tree-sitter", "test-support"] }
-
 [[test]]
 name = "ui"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 [[test]]
 name = "e2e"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 [[test]]
 name = "perf"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 # AppKit's native font backend must be created on the process main thread.
 [[example]]
@@ -131,27 +126,59 @@ gpui-component = { path = "vendor/gpui-component" }
 # Remove this patch when a GPUI release includes the fix.
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 
-# Performance probes build like the release, without link-time optimization,
-# so that they compile faster.
-# Optimize dependencies, like GPUI, in debug and test builds. The UI tests run
-# about 5 times faster and the E2E tests 3 times faster. Qrow itself stays
-# unoptimized, so a change to it compiles as fast as before.
+# Keep line tables for clear backtraces while reducing debug binary size and
+# link times. Optimize dependencies, like GPUI, in debug and test builds and
+# disable incremental compilation on dependencies so sccache caches vendor/*.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+incremental = false
 
+# Performance probes build like the release, without link-time optimization,
+# so that they compile faster.
 [profile.perf]
 inherits = "release"
 lto = false
 incremental = false
 codegen-units = 16
 
+[profile.bench]
+inherits = "perf"
+
 [profile.release]
-# Keep the optional GPUI assistant inside the macOS package size budget.
-opt-level = "s"
+# Optimize Qrow itself for speed while keeping dependencies compact ("s") inside
+# the macOS package size budget, and promote hot compute crates to opt-level 3.
+opt-level = 2
 lto = "thin"
 strip = true
-codegen-units = 1
+codegen-units = 16
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.parquet]
+opt-level = 3
+
+[profile.release.package.lz4_flex]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.snap]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.postcard]
+opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"

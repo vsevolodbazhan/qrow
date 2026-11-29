@@ -169,11 +169,11 @@ def nextest(expression, *arguments):
 PYTHON = "{python}"  # Replaced with the interpreter that runs qtest.
 
 CLIPPY_CORE = Step(("cargo", "clippy", "--locked", "--no-default-features", "--all-targets", "--", "-D", "warnings"))
-# On Linux, the GPUI test support of the UI tests is behind the ui-test feature.
-UI_TEST_FEATURE = ("--features", "ui-test") if LINUX_HOST else ()
+# GPUI's test support for the UI and E2E test targets lives behind the ui-test feature.
+UI_TEST_FEATURE = ("--features", "ui-test")
 CLIPPY_APP = Step(("cargo", "clippy", "--locked", *UI_TEST_FEATURE, "--all-targets", "--", "-D", "warnings"))
-# The e2e and perf-e2e suites use the same test binary. A run builds it once.
 E2E_BUILD = Step(("cargo", "test", "--locked", *UI_TEST_FEATURE, "--no-run", "--test", "e2e"))
+E2E_PERF_BUILD = Step(("cargo", "test", "--locked", "--profile", "perf", *UI_TEST_FEATURE, "--no-run", "--test", "e2e"))
 TRANSFER_PERF_BUILD = Step(("cargo", "test", "--locked", "--profile", "perf", "--no-default-features", "--test", "integration", "--no-run"))
 
 MACOS_ONLY = ("macos",)
@@ -184,9 +184,10 @@ APP = ("cargo", "linux-app-libs")
 def suites_for_platform(system):
     """Resolve suite commands from the requested OS, independently of this host."""
     linux = system == "linux"
-    ui_feature = ("--features", "ui-test") if linux else ()
+    ui_feature = UI_TEST_FEATURE
     clippy_app = Step(("cargo", "clippy", "--locked", *ui_feature, "--all-targets", "--", "-D", "warnings"))
     e2e_build = Step(("cargo", "test", "--locked", *ui_feature, "--no-run", "--test", "e2e"))
+    e2e_perf_build = Step(("cargo", "test", "--locked", "--profile", "perf", *ui_feature, "--no-run", "--test", "e2e"))
     return {
         suite.name: suite
         for suite in [
@@ -216,10 +217,10 @@ def suites_for_platform(system):
                   (nextest("kind(lib) & test(/^(ui|assets|themes)::/)", *ui_feature, "--lib"),
                    Step(("cargo", "test", "--locked", *ui_feature, "--doc")))),
             Suite("clippy-native", "Clippy for the production application on this target.", APP,
-                  (Step(("cargo", "clippy", "--locked", *(("--bin", "qrow", "--lib") if system in ("linux", "windows") else ("--all-targets",)), "--", "-D", "warnings")),), platforms=("macos", "linux", "windows")),
+                  (Step(("cargo", "clippy", "--locked", *(("--bin", "qrow", "--lib") if system in ("linux", "windows") else (*ui_feature, "--all-targets")), "--", "-D", "warnings")),), platforms=("macos", "linux", "windows")),
             Suite("unit", "Rust unit and integration tests that need no UI and no servers.",
                   (*APP, "cargo-nextest"),
-                  (nextest("not binary(ui)", *ui_feature), Step(("cargo", "test", "--locked", *ui_feature, "--doc")))),
+                  (nextest("not binary(ui)", *ui_feature, "--lib", "--test", "integration"), Step(("cargo", "test", "--locked", *ui_feature, "--doc")))),
             Suite("ui", "Headless tests of the real Qrow window, without servers.",
                   (*APP, "cargo-nextest"),
                   (nextest("binary(ui)", *ui_feature, "--test", "ui"),)),
@@ -259,10 +260,10 @@ def suites_for_platform(system):
             Suite("native-font", "macOS font and tooltip layout on the native main thread.", APP,
                   (Step(("cargo", "run", "--locked", "--example", "tooltip-layout")),), platforms=MACOS_ONLY, explicit_only=True),
             Suite("native-ui", "macOS branches of headless application assertions.", (*APP, "cargo-nextest"),
-                  (nextest("binary(ui) & (test(=metadata::shortcuts_and_connection_fields_use_tooltip_parts) | test(=queries::activity_tooltips_keep_the_shortcut_above_unread_status) | test(=assistant_sql::appended_sql_keeps_earlier_queries_and_titles_the_conversation))", "--test", "ui"),),
+                  (nextest("binary(ui) & (test(=metadata::shortcuts_and_connection_fields_use_tooltip_parts) | test(=queries::activity_tooltips_keep_the_shortcut_above_unread_status) | test(=assistant_sql::appended_sql_keeps_earlier_queries_and_titles_the_conversation))", *ui_feature, "--test", "ui"),),
                   platforms=MACOS_ONLY, explicit_only=True),
             Suite("native-assistant", "macOS branch of the assistant server interaction.", (*APP, "cargo-nextest", "fixture-runtime"),
-                  (nextest("binary(e2e) & test(=assistant::assistant_turns_leave_a_connected_query_tab_idle_until_sql_runs)", "--test", "e2e", "--run-ignored", "only"),),
+                  (nextest("binary(e2e) & test(=assistant::assistant_turns_leave_a_connected_query_tab_idle_until_sql_runs)", *ui_feature, "--test", "e2e", "--run-ignored", "only"),),
                   platforms=MACOS_ONLY, explicit_only=True, fixture="any"),
             Suite("postgres-core", "Postgres connector tests without GPUI.", ("cargo", "cargo-nextest", "docker"),
                   (Step((PYTHON, "scripts/e2e/postgres.py", "--layer", "core")),), explicit_only=True,
@@ -300,13 +301,13 @@ def suites_for_platform(system):
                   prepare=(e2e_build,)),
             Suite("perf-ui", "Frame, scroll, editor, assistant, and Activity timings of the real window in a release-like build.",
                   ("cargo", "cargo-nextest"),
-                  (nextest("binary(perf)", "--cargo-profile", "perf", "--test", "perf", "--run-ignored", "only", "--no-capture"),),
+                  (nextest("binary(perf)", "--cargo-profile", "perf", *ui_feature, "--test", "perf", "--run-ignored", "only", "--no-capture"),),
                   platforms=MACOS_ONLY, explicit_only=True),
             Suite("perf-e2e", "Window query latency against the real servers.",
                   ("cargo", "cargo-nextest", "fixture-runtime"),
-                  (nextest("binary(e2e) & test(/^perf::/)", "--test", "e2e", "--run-ignored", "only", "--no-capture"),),
+                  (nextest("binary(e2e) & test(/^perf::/)", "--cargo-profile", "perf", *ui_feature, "--test", "e2e", "--run-ignored", "only", "--no-capture"),),
                   platforms=MACOS_ONLY, explicit_only=True, fixture="any",
-                  prepare=(e2e_build,)),
+                  prepare=(e2e_perf_build,)),
             Suite("perf-kyuubi", "Kyuubi export transfer measurements against the real servers.",
                   ("cargo", "cargo-nextest", "fixture-runtime"),
                   (nextest("binary(integration) & test(/^transfer_perf::kyuubi$/)", "--cargo-profile", "perf",

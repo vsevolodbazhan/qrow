@@ -28,10 +28,12 @@ class ContractTests(unittest.TestCase):
         return contract.plan(self.root, target, selectors or ['fmt'])
 
     def test_targets_resolve_independently_of_host(self):
-        linux = self.plan(['unit'])
-        mac = self.plan(['unit'], 'macos-arm64')
+        linux = self.plan(['unit', 'clippy-native'])
+        mac = self.plan(['unit', 'clippy-native'], 'macos-arm64')
         self.assertIn('ui-test', linux['suites'][0]['definition']['steps'][0]['command'])
-        self.assertNotIn('ui-test', mac['suites'][0]['definition']['steps'][0]['command'])
+        self.assertIn('ui-test', mac['suites'][0]['definition']['steps'][0]['command'])
+        self.assertIn('--bin', linux['suites'][1]['definition']['steps'][0]['command'])
+        self.assertIn('--all-targets', mac['suites'][1]['definition']['steps'][0]['command'])
         for target in targets.TARGETS.values():
             if target.supported:
                 self.assertEqual(self.plan(target=target.name)['target'], target.name)

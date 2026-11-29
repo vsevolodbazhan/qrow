@@ -44,13 +44,28 @@ fn main() {
 
 /// The short commit of `HEAD`, or `None` outside a Git checkout.
 fn commit_from_git() -> Option<String> {
-    // Cargo must run this script again when HEAD or any reference moves.
-    for name in ["HEAD", "refs", "packed-refs"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", name])
-            && Path::new(&path).exists()
+    // Watch only HEAD, its active symbolic ref, and packed-refs so fetches or
+    // commits on unrelated branches/worktrees do not invalidate the crate.
+    if let Some(head_path) = git(&["rev-parse", "--git-path", "HEAD"])
+        && Path::new(&head_path).exists()
+    {
+        println!("cargo:rerun-if-changed={head_path}");
+        if let Ok(head) = std::fs::read_to_string(&head_path)
+            && let Some(reference) = head.trim().strip_prefix("ref:")
         {
-            println!("cargo:rerun-if-changed={path}");
+            let reference = reference.trim();
+            if !reference.is_empty()
+                && let Some(ref_path) = git(&["rev-parse", "--git-path", reference])
+                && Path::new(&ref_path).exists()
+            {
+                println!("cargo:rerun-if-changed={ref_path}");
+            }
         }
+    }
+    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"])
+        && Path::new(&packed).exists()
+    {
+        println!("cargo:rerun-if-changed={packed}");
     }
     git(&["rev-parse", "--short=12", "HEAD"])
 }
