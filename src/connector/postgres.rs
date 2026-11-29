@@ -500,6 +500,30 @@ fn export_type(name: &str, modifier: i32) -> String {
     }
 }
 
+async fn send_direct_batch(
+    sender: &tokio::sync::mpsc::Sender<Vec<Row>>,
+    ready: Vec<Row>,
+    requested: &Cancel,
+    cancellation_tick: &mut tokio::time::Interval,
+) -> Result<()> {
+    let send = sender.send(ready);
+    pin_mut!(send);
+    loop {
+        tokio::select! {
+            sent = &mut send => {
+                sent.map_err(|_| anyhow::anyhow!("Postgres export consumer closed"))?;
+                return Ok(());
+            }
+            _ = cancellation_tick.tick() => {
+                if requested.requested.load(Ordering::SeqCst) {
+                    requested.send().await?;
+                    requested.check()?;
+                }
+            }
+        }
+    }
+}
+
 impl PostgresSession {
     fn close_owned_operation(&self, mut operation: Operation) -> Result<()> {
         if !operation.task.is_finished() {
@@ -656,12 +680,38 @@ impl PostgresSession {
                 let mut width = 0;
                 let mut cancellation_tick = tokio::time::interval(Duration::from_millis(100));
                 loop {
+                    let has_pending = match &output {
+                        Output::Prefix(prefix) => prefix.has_unpublished(),
+                        Output::Direct { batch, .. } => !batch.is_empty(),
+                    };
                     let message = tokio::select! {
-                        message = stream.next() => message,
+                        biased;
+                        message = stream.next() => Some(message),
+                        _ = std::future::ready(()), if has_pending => None,
                         _ = cancellation_tick.tick() => {
                             if requested.requested.load(Ordering::SeqCst) { requested.send().await?; }
                             continue;
                         }
+                    };
+                    let Some(message) = message else {
+                        match &mut output {
+                            Output::Prefix(prefix) => prefix.commit(&task_progress)?,
+                            Output::Direct {
+                                sender,
+                                batch,
+                                bytes,
+                            } if !batch.is_empty() => {
+                                let ready = std::mem::replace(
+                                    batch,
+                                    Vec::with_capacity(results::DIRECT_BATCH_ROWS),
+                                );
+                                *bytes = 0;
+                                send_direct_batch(sender, ready, &requested, &mut cancellation_tick)
+                                    .await?;
+                            }
+                            Output::Direct { .. } => {}
+                        }
+                        continue;
                     };
                     let Some(message) = message else { break; };
                     match message.map_err(query_error)? {
@@ -714,22 +764,13 @@ impl PostgresSession {
                                             Vec::with_capacity(results::DIRECT_BATCH_ROWS),
                                         );
                                         *bytes = 0;
-                                        let send = sender.send(ready);
-                                        pin_mut!(send);
-                                        loop {
-                                            tokio::select! {
-                                                sent = &mut send => {
-                                                    sent.map_err(|_| anyhow::anyhow!("Postgres export consumer closed"))?;
-                                                    break;
-                                                }
-                                                _ = cancellation_tick.tick() => {
-                                                    if requested.requested.load(Ordering::SeqCst) {
-                                                        requested.send().await?;
-                                                        requested.check()?;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        send_direct_batch(
+                                            sender,
+                                            ready,
+                                            &requested,
+                                            &mut cancellation_tick,
+                                        )
+                                        .await?;
                                     }
                                 }
                             }
@@ -741,22 +782,7 @@ impl PostgresSession {
                     Output::Prefix(prefix) => prefix.commit(&task_progress)?,
                     Output::Direct { sender, batch, .. } if !batch.is_empty() => {
                         let ready = std::mem::take(batch);
-                        let send = sender.send(ready);
-                        pin_mut!(send);
-                        loop {
-                            tokio::select! {
-                                sent = &mut send => {
-                                    sent.map_err(|_| anyhow::anyhow!("Postgres export consumer closed"))?;
-                                    break;
-                                }
-                                _ = cancellation_tick.tick() => {
-                                    if requested.requested.load(Ordering::SeqCst) {
-                                        requested.send().await?;
-                                        requested.check()?;
-                                    }
-                                }
-                            }
-                        }
+                        send_direct_batch(sender, ready, &requested, &mut cancellation_tick).await?;
                     }
                     Output::Direct { .. } => {}
                 }

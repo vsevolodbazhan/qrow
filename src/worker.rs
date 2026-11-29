@@ -842,17 +842,28 @@ impl Runner {
                 if self.cancelled.load(Ordering::SeqCst) {
                     self.session_mut()?.close_operation()?;
                     self.clear_target();
-                    self.log(
-                        Some(execution_id),
-                        Severity::Info,
-                        LogKind::Cancelled,
-                        "Query finished after cancellation was requested",
-                        self.execution_duration(),
-                    );
-                    self.emit(Event::Ready {
-                        more: false,
-                        limited: false,
-                    });
+                    if finished {
+                        self.log(
+                            Some(execution_id),
+                            Severity::Info,
+                            LogKind::Cancelled,
+                            "Query finished after cancellation was requested",
+                            self.execution_duration(),
+                        );
+                        self.emit(Event::Ready {
+                            more: false,
+                            limited: false,
+                        });
+                    } else {
+                        self.log(
+                            Some(execution_id),
+                            Severity::Info,
+                            LogKind::Cancelled,
+                            "Query cancelled by the server",
+                            self.execution_duration(),
+                        );
+                        self.emit(Event::Cancelled);
+                    }
                     return Ok(());
                 }
                 if !has_results {

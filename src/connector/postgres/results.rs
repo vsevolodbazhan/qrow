@@ -226,6 +226,9 @@ impl Prefix {
         }
         Ok(())
     }
+    pub(super) fn has_unpublished(&self) -> bool {
+        self.encoded > self.published
+    }
     pub(super) fn commit(&mut self, progress: &Progress) -> Result<()> {
         self.writer.flush()?;
         self.published = self.encoded;
