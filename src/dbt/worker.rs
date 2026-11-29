@@ -155,6 +155,8 @@ enum Command {
     Configure(Vec<Use>),
     Refresh(PathBuf),
     Changed(Vec<PathBuf>),
+    /// Watcher overflow or pathless rescan notification: re-check all automatic manifests.
+    Rescan,
     Shutdown,
 }
 
@@ -185,17 +187,19 @@ impl DbtWorker {
         let write_active = Arc::new(std::sync::Mutex::new(true));
         let changes = tx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if let Ok(event) = event
-                && !matches!(
+            if let Ok(event) = event {
+                if event.need_rescan() && event.paths.is_empty() {
+                    let _ = changes.send(Command::Rescan);
+                } else if !matches!(
                     event.kind,
                     notify::EventKind::Access(
                         notify::event::AccessKind::Read
                             | notify::event::AccessKind::Open(_)
                             | notify::event::AccessKind::Close(notify::event::AccessMode::Read)
                     )
-                )
-            {
-                let _ = changes.send(Command::Changed(event.paths));
+                ) {
+                    let _ = changes.send(Command::Changed(event.paths));
+                }
             }
         })
         .ok();
@@ -334,6 +338,27 @@ impl Runner {
                             Command::Changed(more) => {
                                 touched_any |= self.mark_changed(&more);
                             }
+                            Command::Rescan => {
+                                touched_any |= self.mark_all_changed();
+                            }
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    if touched_any {
+                        self.sync_watches();
+                    }
+                }
+                Some(Command::Rescan) => {
+                    let mut touched_any = self.mark_all_changed();
+                    while let Ok(next_cmd) = self.rx.try_recv() {
+                        match next_cmd {
+                            Command::Changed(more) => {
+                                touched_any |= self.mark_changed(&more);
+                            }
+                            Command::Rescan => {}
                             other => {
                                 pending = Some(other);
                                 break;
@@ -511,6 +536,20 @@ impl Runner {
                 let forced = self.due.get(key).is_some_and(|due| due.forced);
                 self.due.insert(key.clone(), Due { at, forced });
             }
+        }
+        touched_any
+    }
+
+    fn mark_all_changed(&mut self) -> bool {
+        let at = Instant::now() + self.settle;
+        let mut touched_any = false;
+        for (key, slot) in &self.manifests {
+            if !slot.automatic {
+                continue;
+            }
+            touched_any = true;
+            let forced = self.due.get(key).is_some_and(|due| due.forced);
+            self.due.insert(key.clone(), Due { at, forced });
         }
         touched_any
     }

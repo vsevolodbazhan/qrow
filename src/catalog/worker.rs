@@ -672,6 +672,9 @@ impl Runner {
                     queued: self.queue.iter().cloned().collect(),
                     ..Status::default()
                 };
+                // Persist before publishing completion so closing a workspace
+                // right after a refresh finishes cannot lose the cached result.
+                self.save();
                 self.publish(true);
                 // Activity can mark the outcome read as soon as it arrives.
                 // Send the failure snapshot first so that acknowledgement
@@ -682,11 +685,11 @@ impl Runner {
                     format!("{outcome} ({})", format_duration(duration)),
                     Some(duration),
                 );
-                self.save();
                 if close_session {
                     self.close_session();
                 }
             }
+            self.save();
             self.close_session();
         }
         self.close_session();

@@ -395,6 +395,18 @@ fn parse_json_str<'a>(raw: &'a RawValue) -> Option<Cow<'a, str>> {
     }
 }
 
+fn needs_json_value_normalization(text: &str) -> bool {
+    let first = text.as_bytes().first().copied();
+    matches!(first, Some(b'{' | b'['))
+        || (first == Some(b'"') && text.as_bytes().contains(&b'\\'))
+        || (matches!(first, Some(b'-' | b'0'..=b'9'))
+            && (text == "-0"
+                || text
+                    .as_bytes()
+                    .iter()
+                    .any(|&b| matches!(b, b'e' | b'E' | b'.'))))
+}
+
 fn parse_accepted_values(raw: &RawValue) -> Vec<Box<str>> {
     struct ValuesVisitor;
     impl<'de> Visitor<'de> for ValuesVisitor {
@@ -410,7 +422,7 @@ fn parse_accepted_values(raw: &RawValue) -> Vec<Box<str>> {
                     let s =
                         parse_json_str(raw).ok_or_else(|| de::Error::custom("invalid string"))?;
                     values.push(s.as_ref().into());
-                } else if matches!(text.as_bytes().first(), Some(b'{' | b'[')) {
+                } else if needs_json_value_normalization(text) {
                     let value: serde_json::Value =
                         serde_json::from_str(text).map_err(de::Error::custom)?;
                     values.push(value.to_string().into());
@@ -439,16 +451,13 @@ fn push_json_key(out: &mut String, key: &str) {
     }
 }
 
-fn format_other_kwargs(entries: &mut [(&str, &RawValue)]) -> Option<Box<str>> {
-    entries.sort_by_key(|(key, _)| *key);
+fn format_other_kwargs(entries: &[(&str, &RawValue)]) -> Option<Box<str>> {
     let mut out = String::new();
     out.push('{');
     let mut written = 0usize;
     for (key, raw) in entries.iter() {
         let text = raw.get();
-        let formatted = if matches!(text.as_bytes().first(), Some(b'{' | b'['))
-            || (text.starts_with('"') && text.as_bytes().contains(&b'\\'))
-        {
+        let formatted = if needs_json_value_normalization(text) {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
                 continue;
             };
@@ -653,8 +662,7 @@ impl<'a> Builder<'a> {
                     let text = value.get();
                     // Skip values that fail JSON decoding (e.g. lone surrogates),
                     // matching serde_json::Value parsing without overwriting a prior valid entry.
-                    if (matches!(text.as_bytes().first(), Some(b'{' | b'['))
-                        || (text.starts_with('"') && text.as_bytes().contains(&b'\\')))
+                    if needs_json_value_normalization(text)
                         && serde_json::from_str::<serde_json::Value>(text).is_err()
                     {
                         continue;
@@ -695,7 +703,7 @@ impl<'a> Builder<'a> {
             }
         }
         if !others_oversized && !others.is_empty() {
-            test.arguments = format_other_kwargs(&mut others);
+            test.arguments = format_other_kwargs(&others);
         }
         self.tests.push(PendingTest {
             test,
@@ -1272,5 +1280,32 @@ mod tests {
         let index = super::parse(oversized.as_bytes()).expect("parse oversized");
         assert_eq!(index.tests.len(), 1);
         assert!(index.tests[0].arguments.is_none());
+
+        let ordered = r#"{
+            "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+            "nodes": {
+                "model.p.m": {"unique_id": "model.p.m", "resource_type": "model", "name": "m", "schema": "s", "database": "d"},
+                "test.p.t3": {
+                    "unique_id": "test.p.t3",
+                    "resource_type": "test",
+                    "name": "t3",
+                    "attached_node": "model.p.m",
+                    "test_metadata": {"name": "custom", "kwargs": {"z": 1, "a": 2, "values": [-0, 1E2]}}
+                }
+            }
+        }"#;
+        let index = super::parse(ordered.as_bytes()).expect("parse ordered");
+        assert_eq!(index.tests.len(), 1);
+        assert_eq!(
+            index.tests[0].arguments.as_deref(),
+            Some("{\"z\":1,\"a\":2}")
+        );
+        let expected_vals: Vec<Box<str>> =
+            serde_json::from_str::<Vec<serde_json::Value>>("[-0, 1E2]")
+                .unwrap()
+                .into_iter()
+                .map(|v| v.to_string().into())
+                .collect();
+        assert_eq!(index.tests[0].values, expected_vals);
     }
 }

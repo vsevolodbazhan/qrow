@@ -10,7 +10,10 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     net::TcpStream,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,7 +21,8 @@ pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
 const SYSTEM_CONFIG_TTL: Duration = Duration::from_secs(60);
 
-static SYSTEM_CONFIG: Mutex<Option<(Instant, Arc<ClientConfig>)>> = Mutex::new(None);
+static SYSTEM_CONFIG: Mutex<Option<(Instant, u64, Arc<ClientConfig>)>> = Mutex::new(None);
+static SYSTEM_CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 static SYSTEM_REFRESH: Mutex<()> = Mutex::new(());
 
 /// The certificate authorities that verify servers.
@@ -74,37 +78,42 @@ impl Trust {
     }
 
     pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>> {
+        Ok(self.client_config_with_generation()?.0)
+    }
+
+    pub(crate) fn client_config_with_generation(&self) -> Result<(Arc<ClientConfig>, u64)> {
         if let Some(cache) = &self.config {
             if let Some(existing) = crate::sync::LockExt::lock_unpoisoned(cache.as_ref()).clone() {
-                return Ok(existing);
+                return Ok((existing, 0));
             }
             let (built, _) = self.build()?;
             let mut slot = crate::sync::LockExt::lock_unpoisoned(cache.as_ref());
-            Ok(slot.get_or_insert(built).clone())
+            Ok((slot.get_or_insert(built).clone(), 0))
         } else {
             {
                 let slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
-                if let Some((loaded_at, config)) = slot.as_ref()
+                if let Some((loaded_at, generation, config)) = slot.as_ref()
                     && (cfg!(windows) || loaded_at.elapsed() < SYSTEM_CONFIG_TTL)
                 {
-                    return Ok(config.clone());
+                    return Ok((config.clone(), *generation));
                 }
             }
             let _refresh = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_REFRESH);
             {
                 let slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
-                if let Some((loaded_at, config)) = slot.as_ref()
+                if let Some((loaded_at, generation, config)) = slot.as_ref()
                     && (cfg!(windows) || loaded_at.elapsed() < SYSTEM_CONFIG_TTL)
                 {
-                    return Ok(config.clone());
+                    return Ok((config.clone(), *generation));
                 }
             }
             let (built, cacheable) = self.build()?;
+            let generation = SYSTEM_CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed);
             if cacheable {
                 let mut slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
-                *slot = Some((Instant::now(), built.clone()));
+                *slot = Some((Instant::now(), generation, built.clone()));
             }
-            Ok(built)
+            Ok((built, generation))
         }
     }
 

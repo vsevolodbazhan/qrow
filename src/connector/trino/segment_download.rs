@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type PooledClient = (String, Arc<ClientConfig>, Client);
+type PooledClient = (String, u64, Arc<ClientConfig>, Client);
 
 #[derive(Clone)]
 pub(super) struct Control {
@@ -71,17 +71,31 @@ impl Control {
 
     fn pooled_client(&self, url: &url::Url) -> Result<Client> {
         let origin = url.origin().ascii_serialization();
-        let tls = self.trust.client_config()?;
+        let (mut tls, mut generation) = self.trust.client_config_with_generation()?;
         let mut slot = crate::sync::LockExt::lock_unpoisoned(&*self.client);
-        if let Some((cached_origin, cached_tls, client)) = slot.as_ref()
-            && cached_origin == &origin
-            && Arc::ptr_eq(cached_tls, &tls)
-        {
-            return Ok(client.clone());
+        if let Some((cached_origin, cached_gen, cached_tls, client)) = slot.as_ref() {
+            if cached_origin == &origin
+                && (*cached_gen > generation || Arc::ptr_eq(cached_tls, &tls))
+            {
+                return Ok(client.clone());
+            }
+            if *cached_gen > generation {
+                drop(slot);
+                let refreshed = self.trust.client_config_with_generation()?;
+                tls = refreshed.0;
+                generation = refreshed.1;
+                slot = crate::sync::LockExt::lock_unpoisoned(&*self.client);
+                if let Some((cached_origin, cached_gen, cached_tls, client)) = slot.as_ref()
+                    && cached_origin == &origin
+                    && (*cached_gen > generation || Arc::ptr_eq(cached_tls, &tls))
+                {
+                    return Ok(client.clone());
+                }
+            }
         }
         *slot = None;
         let created = self.client(&tls)?;
-        *slot = Some((origin, tls, created.clone()));
+        *slot = Some((origin, generation, tls, created.clone()));
         Ok(created)
     }
     pub fn check(&self) -> Result<()> {
