@@ -210,10 +210,27 @@ enum Payload {
 struct PendingQueue {
     /// Latest pending write/delete per file path so bursts overwrite in place
     /// before the writer wakes instead of stacking unbounded transcript clones.
-    ops: std::collections::HashMap<PathBuf, (String, Payload)>,
+    ops: std::collections::HashMap<PathBuf, (String, Payload, u64)>,
     order: std::collections::VecDeque<PathBuf>,
-    flushes: Vec<mpsc::Sender<()>>,
+    flushes: Vec<(u64, mpsc::Sender<()>)>,
+    seq: u64,
     closed: bool,
+}
+
+impl PendingQueue {
+    fn ready_flushes(&mut self) -> Vec<mpsc::Sender<()>> {
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for (target_seq, sender) in std::mem::take(&mut self.flushes) {
+            if self.ops.values().all(|(_, _, seq)| *seq > target_seq) {
+                ready.push(sender);
+            } else {
+                remaining.push((target_seq, sender));
+            }
+        }
+        self.flushes = remaining;
+        ready
+    }
 }
 
 type Queue = Arc<(Mutex<PendingQueue>, std::sync::Condvar)>;
@@ -291,7 +308,8 @@ impl TranscriptStore {
             if queue.closed {
                 return true;
             }
-            queue.flushes.push(done);
+            let target = queue.seq;
+            queue.flushes.push((target, done));
         }
         self.queue.1.notify_one();
         wait.recv_timeout(timeout).is_ok()
@@ -303,10 +321,16 @@ impl TranscriptStore {
             if queue.closed {
                 return;
             }
-            if !queue.ops.contains_key(&path) {
-                queue.order.push_back(path.clone());
-            }
-            queue.ops.insert(path, (thread_id, payload));
+            queue.seq += 1;
+            let next_seq = queue.seq;
+            let earliest_seq = match queue.ops.get(&path) {
+                Some((_, _, earlier)) => *earlier,
+                None => {
+                    queue.order.push_back(path.clone());
+                    next_seq
+                }
+            };
+            queue.ops.insert(path, (thread_id, payload, earliest_seq));
         }
         self.queue.1.notify_one();
     }
@@ -329,28 +353,29 @@ fn write_jobs(directory: &Path, queue: &Queue, failed: &Failed) {
     loop {
         let next = {
             let mut state = queue.0.lock_unpoisoned();
-            while state.order.is_empty() && state.flushes.is_empty() && !state.closed {
+            loop {
+                let ready = state.ready_flushes();
+                if !ready.is_empty() {
+                    drop(state);
+                    for done in ready {
+                        let _ = done.send(());
+                    }
+                    state = queue.0.lock_unpoisoned();
+                    continue;
+                }
+                if let Some(path) = state.order.pop_front() {
+                    break state
+                        .ops
+                        .remove(&path)
+                        .map(|(thread, payload, _)| (thread, path, payload));
+                }
+                if state.closed {
+                    return;
+                }
                 state = queue
                     .1
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-            if let Some(path) = state.order.pop_front() {
-                state
-                    .ops
-                    .remove(&path)
-                    .map(|(thread, payload)| (thread, path, payload))
-            } else if !state.flushes.is_empty() {
-                let flushes = std::mem::take(&mut state.flushes);
-                drop(state);
-                for done in flushes {
-                    let _ = done.send(());
-                }
-                continue;
-            } else if state.closed {
-                break;
-            } else {
-                continue;
             }
         };
         let Some((thread, path, payload)) = next else {
@@ -570,9 +595,34 @@ mod tests {
         let folder = directory.path().join("transcripts");
         let store = TranscriptStore::new(folder.clone()).unwrap();
         let entries = every_kind();
-        for n in 1..=entries.len() {
-            store.save_transcript("thread-burst", transcript(&entries[..n]));
+        // Hold the queue lock while enqueuing a burst to verify in-place coalescing.
+        {
+            let mut queue = store.queue.0.lock_unpoisoned();
+            let path = transcript_path(&folder, "thread-burst").unwrap();
+            for n in 1..=entries.len() {
+                queue.seq += 1;
+                let next_seq = queue.seq;
+                let earliest_seq = match queue.ops.get(&path) {
+                    Some((_, _, earlier)) => *earlier,
+                    None => {
+                        queue.order.push_back(path.clone());
+                        next_seq
+                    }
+                };
+                queue.ops.insert(
+                    path.clone(),
+                    (
+                        "thread-burst".to_owned(),
+                        Payload::Transcript(transcript(&entries[..n])),
+                        earliest_seq,
+                    ),
+                );
+            }
+            assert_eq!(queue.ops.len(), 1);
+            assert_eq!(queue.order.len(), 1);
+            assert_eq!(queue.ops[&path].2, 1);
         }
+        store.queue.1.notify_one();
         assert!(store.flush(Duration::from_secs(5)));
         assert_eq!(
             load(&folder, "thread-burst").unwrap(),

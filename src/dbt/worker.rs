@@ -188,16 +188,7 @@ impl DbtWorker {
         let changes = tx.clone();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(event) = event {
-                if event.need_rescan()
-                    || matches!(
-                        event.kind,
-                        notify::EventKind::Remove(
-                            notify::event::RemoveKind::Folder
-                                | notify::event::RemoveKind::Any
-                                | notify::event::RemoveKind::Other
-                        )
-                    )
-                {
+                if event.need_rescan() {
                     let _ = changes.send(Command::Rescan);
                 } else if !matches!(
                     event.kind,
@@ -358,10 +349,11 @@ impl Runner {
                             }
                         }
                     }
-                    if rescan {
+                    if rescan || touched_any {
+                        // Force re-registration when a watched directory or ancestor
+                        // changed (for example deleted or renamed in place on Linux)
+                        // so inotify never stays attached to an unlinked/moved inode.
                         self.resync_watches(true);
-                    } else if touched_any {
-                        self.sync_watches();
                     }
                 }
                 Some(Command::Rescan) => {

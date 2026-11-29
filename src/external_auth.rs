@@ -415,6 +415,9 @@ impl Source {
                 return Err(Cancelled.into());
             }
             let guard = flight.result.lock_unpoisoned();
+            if !self.entry.valid.load(Ordering::SeqCst) {
+                return Err(Cancelled.into());
+            }
             if let Some(result) = guard.as_ref() {
                 return result
                     .as_ref()

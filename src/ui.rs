@@ -929,7 +929,8 @@ pub struct Qrow {
     window_state_path: Option<std::path::PathBuf>,
     window_bounds_dirty: Option<(Instant, storage::SavedWindowBounds)>,
     window_bounds_save_lock: Arc<std::sync::Mutex<()>>,
-    window_bounds_save_gen: Arc<std::sync::atomic::AtomicU64>,
+    window_bounds_pending:
+        Arc<std::sync::Mutex<Option<(std::path::PathBuf, storage::SavedWindowBounds)>>>,
     focus: FocusHandle,
     _quit: Subscription,
     _appearance: Subscription,
@@ -1324,7 +1325,7 @@ impl Qrow {
             window_state_path,
             window_bounds_dirty: None,
             window_bounds_save_lock: Arc::new(std::sync::Mutex::new(())),
-            window_bounds_save_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            window_bounds_pending: Arc::new(std::sync::Mutex::new(None)),
             focus: cx.focus_handle(),
             _quit: quit,
             _appearance: appearance,
@@ -1614,38 +1615,39 @@ impl Qrow {
     }
 
     fn flush_window_bounds(&mut self, force: bool, cx: &App) -> Option<Duration> {
-        let Some((since, bounds)) = self.window_bounds_dirty else {
-            if force {
-                // Wait for any in-flight background bounds write before exit.
-                let _guard = crate::sync::LockExt::lock_unpoisoned(&*self.window_bounds_save_lock);
+        if let Some((since, bounds)) = self.window_bounds_dirty {
+            let elapsed = since.elapsed();
+            let debounce = Duration::from_millis(500);
+            if !force && elapsed < debounce {
+                return Some(debounce - elapsed);
             }
-            return None;
-        };
-        let elapsed = since.elapsed();
-        let debounce = Duration::from_millis(500);
-        if !force && elapsed < debounce {
-            return Some(debounce - elapsed);
+            self.window_bounds_dirty = None;
+            if let Some(path) = self.window_state_path.clone() {
+                *crate::sync::LockExt::lock_unpoisoned(&*self.window_bounds_pending) =
+                    Some((path, bounds));
+                if !force {
+                    let lock = Arc::clone(&self.window_bounds_save_lock);
+                    let pending = Arc::clone(&self.window_bounds_pending);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _guard = crate::sync::LockExt::lock_unpoisoned(&*lock);
+                            let next = crate::sync::LockExt::lock_unpoisoned(&*pending).take();
+                            if let Some((path, bounds)) = next {
+                                let _ = storage::save_window_bounds(&path, bounds);
+                            }
+                        })
+                        .detach();
+                    return None;
+                }
+            }
         }
-        self.window_bounds_dirty = None;
-        if let Some(path) = self.window_state_path.clone() {
-            let generation = self
-                .window_bounds_save_gen
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1;
-            let lock = Arc::clone(&self.window_bounds_save_lock);
-            let gen_ref = Arc::clone(&self.window_bounds_save_gen);
-            if force {
-                let _guard = crate::sync::LockExt::lock_unpoisoned(&*lock);
+        if force {
+            // Serialize with any in-flight background write and flush any queued
+            // bounds synchronously before process exit.
+            let _guard = crate::sync::LockExt::lock_unpoisoned(&*self.window_bounds_save_lock);
+            let next = crate::sync::LockExt::lock_unpoisoned(&*self.window_bounds_pending).take();
+            if let Some((path, bounds)) = next {
                 let _ = storage::save_window_bounds(&path, bounds);
-            } else {
-                cx.background_executor()
-                    .spawn(async move {
-                        let _guard = crate::sync::LockExt::lock_unpoisoned(&*lock);
-                        if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == generation {
-                            let _ = storage::save_window_bounds(&path, bounds);
-                        }
-                    })
-                    .detach();
             }
         }
         None
