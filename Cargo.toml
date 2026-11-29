@@ -5,6 +5,7 @@ members = [
     "crates/qrow-thrift",
     "crates/qrow-test-support",
 ]
+exclude = ["target"]
 default-members = ["."]
 resolver = "2"
 

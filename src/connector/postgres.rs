@@ -686,12 +686,12 @@ impl PostgresSession {
                     };
                     let message = tokio::select! {
                         biased;
-                        message = stream.next() => Some(message),
-                        _ = std::future::ready(()), if has_pending => None,
                         _ = cancellation_tick.tick() => {
                             if requested.requested.load(Ordering::SeqCst) { requested.send().await?; }
                             continue;
                         }
+                        message = stream.next() => Some(message),
+                        _ = std::future::ready(()), if has_pending => None,
                     };
                     let Some(message) = message else {
                         match &mut output {

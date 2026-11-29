@@ -840,6 +840,15 @@ impl Runner {
             }
             QueryState::Streaming { has_results } | QueryState::Finished { has_results } => {
                 if self.cancelled.load(Ordering::SeqCst) {
+                    let finished = if finished {
+                        true
+                    } else {
+                        cancellation.cancel()?;
+                        matches!(
+                            self.session_mut()?.finish_execution()?,
+                            Completion::Finished { .. }
+                        )
+                    };
                     self.session_mut()?.close_operation()?;
                     self.clear_target();
                     if finished {
