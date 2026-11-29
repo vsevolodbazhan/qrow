@@ -202,6 +202,45 @@ fn settings_metadata_and_ddl_use_postgres_names_and_comments() -> Result<()> {
 
 #[test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn read_only_sessions_reject_writes_on_the_server() -> Result<()> {
+    let mut p = profile();
+    p.read_only = true;
+    // A parameter that turns the setting off cannot override it.
+    p.parameters
+        .insert("default_transaction_read_only".into(), "off".into());
+    let error = DatabaseConnector::default()
+        .connect(&p, Secret::password("qrow-test-password"))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("default_transaction_read_only"));
+    p.parameters.clear();
+    p.parameters.insert("TimeZone".into(), "UTC".into());
+    let mut session =
+        DatabaseConnector::default().connect(&p, Secret::password("qrow-test-password"))?;
+    complete(&mut *session, "SHOW default_transaction_read_only")?;
+    assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("on"));
+    // The session runs SQL that the Qrow check would block, so the server
+    // must reject it.
+    let table = format!("pg_read_only_{}", uuid::Uuid::new_v4().simple());
+    let error = complete(&mut *session, &format!("CREATE TABLE {table} (a int)")).unwrap_err();
+    assert!(error.is::<QueryError>(), "{error:#}");
+    assert!(
+        error.to_string().contains("read-only transaction"),
+        "{error:#}"
+    );
+    complete(&mut *session, "SELECT 1")?;
+    assert_eq!(session.fetch(1)?.rows[0][0].as_deref(), Some("1"));
+
+    p.read_only = false;
+    let mut writable =
+        DatabaseConnector::default().connect(&p, Secret::password("qrow-test-password"))?;
+    complete(&mut *writable, "SHOW default_transaction_read_only")?;
+    assert_eq!(writable.fetch(1)?.rows[0][0].as_deref(), Some("off"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn verifies_tls_and_rejects_wrong_passwords_databases_and_settings() -> Result<()> {
     let ca = std::fs::read(std::env::var("QROW_POSTGRES_CA")?)?;
     let mut p = profile();

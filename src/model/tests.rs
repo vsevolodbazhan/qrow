@@ -1331,3 +1331,72 @@ fn settings_keep_only_changed_shortcuts() {
         "a removed shortcut stays removed"
     );
 }
+
+#[test]
+fn read_only_profiles_round_trip_and_reconnect_only_postgres_sessions() {
+    let mut profile = Profile::default();
+    let json = serde_json::to_string(&profile).unwrap();
+    assert!(!json.contains("read_only"));
+    assert!(!serde_json::from_str::<Profile>(&json).unwrap().read_only);
+    profile.read_only = true;
+    let json = serde_json::to_string(&profile).unwrap();
+    assert!(serde_json::from_str::<Profile>(&json).unwrap().read_only);
+
+    for (database_type, reconnects) in [
+        (DatabaseType::Kyuubi, false),
+        (DatabaseType::Trino, false),
+        (DatabaseType::Postgres, true),
+    ] {
+        let writable = Profile {
+            database_type,
+            ..Profile::default()
+        };
+        let read_only = Profile {
+            read_only: true,
+            ..writable.clone()
+        };
+        assert_eq!(
+            !writable.connection_identity_eq(&read_only),
+            reconnects,
+            "{database_type:?}"
+        );
+    }
+}
+
+#[test]
+fn read_only_profiles_check_sql_keep_alive_and_postgres_parameters() {
+    let mut profile = Profile {
+        host: "db".into(),
+        username: "u".into(),
+        ..Profile::default()
+    };
+    profile.lifecycle.keep_alive_seconds = 60;
+    profile.lifecycle.keep_alive_sql = "INSERT INTO t VALUES (1)".into();
+    profile.validate().unwrap();
+    profile.check_read_only("DROP TABLE t").unwrap();
+
+    profile.read_only = true;
+    assert!(profile.check_read_only("DROP TABLE t").is_err());
+    profile.check_read_only("SELECT 1").unwrap();
+    assert!(profile.validate().is_err());
+    profile.lifecycle.keep_alive_sql = "SELECT 1".into();
+    profile.validate().unwrap();
+
+    profile.parameters =
+        BTreeMap::from([("Default_Transaction_Read_Only".to_owned(), "off".to_owned())]);
+    // Only Postgres has the session setting.
+    profile.validate().unwrap();
+    profile.database_type = DatabaseType::Postgres;
+    profile.port = 5432;
+    assert_eq!(
+        profile.read_only_parameter(),
+        Some("Default_Transaction_Read_Only")
+    );
+    assert_eq!(
+        profile.validate().unwrap_err().to_string(),
+        "Session parameters cannot change the read-only setting of a read-only connection."
+    );
+    profile.read_only = false;
+    assert_eq!(profile.read_only_parameter(), None);
+    profile.validate().unwrap();
+}

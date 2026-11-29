@@ -429,6 +429,30 @@ impl Qrow {
             }))
             .item(connection_row(
                 qrow,
+                "Read-only",
+                if postgres {
+                    "Blocks SQL that writes and makes the session read-only."
+                } else {
+                    "Blocks SQL that can change data or schema."
+                },
+                &["read-only", "readonly", "write", "safe", "production"],
+                false,
+                |_, form, _, cx| {
+                    Switch::new("connection-read-only")
+                        .checked(form.read_only)
+                        .disabled(form.saving.is_some())
+                        .accessibility_label("Read-only")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.read_only = *checked;
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                },
+            ))
+            .item(connection_row(
+                qrow,
                 "Session Parameters",
                 "JSON object with setting names and string values.",
                 &["spark", "conf", "configuration", "json"],

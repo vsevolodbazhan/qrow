@@ -433,6 +433,7 @@ impl Qrow {
                     } else {
                         profile.database.clone()
                     },
+                    read_only: profile.read_only,
                     state,
                 }
             })

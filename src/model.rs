@@ -654,6 +654,10 @@ pub struct Profile {
     pub postgres_ssl_mode: Option<PostgresSslMode>,
     #[serde(default)]
     pub authentication: Authentication,
+    /// Blocks SQL that can change data. Postgres sessions also set
+    /// `default_transaction_read_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Facts about the connection that the user writes for the assistant.
     /// Qrow adds them to the workspace context of a conversation.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1198,6 +1202,7 @@ impl Default for Profile {
             tls: false,
             postgres_ssl_mode: None,
             authentication: Authentication::Password,
+            read_only: false,
             assistant_notes: String::new(),
             dbt: None,
         }
@@ -1212,6 +1217,27 @@ impl Profile {
             DatabaseType::Trino => &self.trino_schema,
             DatabaseType::Kyuubi => &self.database,
         }
+    }
+
+    /// Returns an error when the connection is read-only and `sql` can
+    /// change data. See [`crate::sql::read_only`].
+    pub fn check_read_only(&self, sql: &str) -> anyhow::Result<()> {
+        if self.read_only {
+            crate::sql::read_only::check(sql, self.database_type)?;
+        }
+        Ok(())
+    }
+
+    /// The session parameter that would turn off the Postgres read-only
+    /// setting of a read-only connection.
+    pub fn read_only_parameter(&self) -> Option<&str> {
+        if !self.read_only || self.database_type != DatabaseType::Postgres {
+            return None;
+        }
+        self.parameters
+            .keys()
+            .find(|name| name.to_ascii_lowercase().contains("transaction_read_only"))
+            .map(String::as_str)
     }
 
     /// Resolve saved profiles that predate explicit Postgres TLS modes.
@@ -1240,6 +1266,7 @@ impl Profile {
             && self.parameters == other.parameters
             && if self.database_type == DatabaseType::Postgres {
                 self.postgres_ssl_mode() == other.postgres_ssl_mode()
+                    && self.read_only == other.read_only
             } else {
                 self.tls == other.tls
             }
@@ -1286,6 +1313,13 @@ impl Profile {
             "Browser sign-in through Trino requires a Trino connection."
         );
         self.lifecycle.validate()?;
+        anyhow::ensure!(
+            self.read_only_parameter().is_none(),
+            "Session parameters cannot change the read-only setting of a read-only connection."
+        );
+        if self.read_only && self.lifecycle.keep_alive_seconds > 0 {
+            self.check_read_only(&self.lifecycle.keep_alive_sql)?;
+        }
         if let Some(dbt) = &self.dbt {
             dbt.validate()?;
         }

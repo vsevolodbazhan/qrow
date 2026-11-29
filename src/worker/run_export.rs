@@ -129,6 +129,7 @@ impl Worker {
     ) -> io::Result<Arc<Download>> {
         profile.validate().map_err(io::Error::other)?;
         crate::sql::validate_single_for(&sql, profile.database_type).map_err(io::Error::other)?;
+        profile.check_read_only(&sql).map_err(io::Error::other)?;
         if matches!(
             profile.database_type,
             DatabaseType::Postgres | DatabaseType::Trino

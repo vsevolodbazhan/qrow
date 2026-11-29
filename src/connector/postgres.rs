@@ -340,6 +340,11 @@ impl PostgresConnector {
             profile.authentication == Authentication::Password,
             "Postgres connections use password authentication."
         );
+        if let Some(name) = profile.read_only_parameter() {
+            anyhow::bail!(
+                "Session parameter \"{name}\" cannot change the read-only setting of a read-only connection"
+            );
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -447,6 +452,27 @@ impl PostgresConnector {
                 .await
                 .context("Postgres did not answer the session settings request in time")?
                 .with_context(|| format!("Could not set Postgres session parameter \"{name}\""))?;
+            }
+            if profile.read_only {
+                if let Some(control) = control {
+                    control.check()?;
+                }
+                // After the parameters, so that no parameter can turn it off.
+                let row = tokio::time::timeout(
+                    timeout,
+                    client.query_one(
+                        "SELECT pg_catalog.set_config('default_transaction_read_only', 'on', false)",
+                        &[],
+                    ),
+                )
+                .await
+                .context("Postgres did not answer the read-only request in time")?
+                .context("Could not make the Postgres session read-only")?;
+                let value: String = row.try_get(0)?;
+                anyhow::ensure!(
+                    value == "on",
+                    "Postgres did not make the session read-only"
+                );
             }
             Ok::<_, anyhow::Error>(())
         })?;

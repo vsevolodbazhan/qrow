@@ -61,7 +61,9 @@ flowchart LR
     Catalog[Catalog worker] -->|Refresh events| Activity
 ```
 
-The UI reads the selection and validates statement boundaries. The workspace
+The UI reads the selection and validates statement boundaries. On a
+[read-only connection](connections.md#make-a-connection-read-only), the worker
+checks the SQL before it opens a session. The workspace
 groups tabs by their owning connection while the worker keeps one session per
 tab. The worker opens a session when needed, runs the SQL, and fetches a bounded
 preview. Worker events wake the UI to update status and results. Selecting a

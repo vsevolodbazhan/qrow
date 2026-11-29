@@ -98,6 +98,9 @@ impl Runner {
 
     fn keep_alive(&mut self, sql: &str) -> Result<()> {
         anyhow::ensure!(!self.stopped.load(Ordering::SeqCst), "Disconnect requested");
+        if let Some(profile) = &self.profile {
+            profile.check_read_only(sql)?;
+        }
         let previous_target = {
             let mut state = self.target.lock_unpoisoned();
             state.transport_aborted = false;

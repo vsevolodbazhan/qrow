@@ -1143,3 +1143,85 @@ fn trino_connection_saves_catalog_schema_and_optional_password(cx: &mut TestAppC
     app.press(cx, "escape");
     app.wait_gone(cx, "connection-name");
 }
+
+#[gpui_kit::test]
+fn a_read_only_connection_blocks_writes_before_it_connects(cx: &mut TestAppContext) {
+    let profile = qrow::model::Profile {
+        read_only: true,
+        ..offline_profile("Production")
+    };
+    let id = profile.id;
+    let mut tab = SavedTab::new(1, Some(id));
+    tab.sql = "WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone".into();
+    let app = TestApp::launch(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            tabs: vec![tab],
+            ..Workspace::default()
+        },
+    );
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-a");
+    app.press(cx, "secondary-enter");
+    assert!(
+        app.logs(cx)
+            .contains("The connection is read-only, and DELETE can change data or settings.")
+    );
+    // The statement does not open a session.
+    assert_eq!(app.credentials.reads(), 0);
+
+    app.hover_labelled(cx, "Production");
+    cx.executor().advance_clock(Duration::from_millis(800));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "status-tooltip-Access").as_deref(),
+            Some("Access: Read-only")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_read_only_switch_saves_and_clears_the_setting(cx: &mut TestAppContext) {
+    let app = TestApp::launch(cx, Workspace::default());
+    open_new_connection(&app, cx);
+    app.select(cx, "connection-database-type", "Postgres");
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "connection-read-only").as_deref(),
+            Some("Read-only")
+        );
+        assert_eq!(
+            label(window, "setting-help-Read-only").as_deref(),
+            Some("Blocks SQL that writes and makes the session read-only.")
+        );
+    });
+    fill_connection(&app, cx, "Reporting");
+    app.fill(cx, "connection-port", "5432");
+    app.scroll_to(cx, "connection-read-only");
+    app.click(cx, "connection-read-only");
+    app.click(cx, "save-profile");
+    app.wait_gone(cx, "save-profile");
+    app.wait_until(
+        cx,
+        "the read-only profile",
+        Duration::from_secs(10),
+        |_, _| app.saved().profiles.first().is_some_and(|p| p.read_only),
+    );
+
+    let id = app.saved().profiles[0].id;
+    app.context_menu(cx, connection_row(id));
+    app.choose(cx, "popup-menu", "Edit");
+    app.wait_for(cx, "connection-read-only");
+    app.scroll_to(cx, "connection-read-only");
+    app.click(cx, "connection-read-only");
+    app.click(cx, "save-profile");
+    app.wait_gone(cx, "save-profile");
+    app.wait_until(
+        cx,
+        "the writable profile",
+        Duration::from_secs(10),
+        |_, _| app.saved().profiles.first().is_some_and(|p| !p.read_only),
+    );
+}
