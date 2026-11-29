@@ -1,6 +1,6 @@
 //! Records the Git commit, release version, and update channel of the build
-//! in a tiny leaf crate so commits and branch switches do not invalidate the
-//! main `qrow` crate.
+//! in a leaf crate, separate from `qrow-thrift`, `qrow-test-support`, and the
+//! Windows resource build script.
 
 use std::path::Path;
 use std::process::Command;

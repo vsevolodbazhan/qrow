@@ -218,6 +218,22 @@ struct PendingQueue {
 }
 
 impl PendingQueue {
+    fn enqueue_locked(&mut self, thread_id: String, path: PathBuf, payload: Payload) {
+        if self.closed {
+            return;
+        }
+        self.seq += 1;
+        let next_seq = self.seq;
+        let earliest_seq = match self.ops.get(&path) {
+            Some((_, _, earlier)) => *earlier,
+            None => {
+                self.order.push_back(path.clone());
+                next_seq
+            }
+        };
+        self.ops.insert(path, (thread_id, payload, earliest_seq));
+    }
+
     fn ready_flushes(&mut self) -> Vec<mpsc::Sender<()>> {
         let mut ready = Vec::new();
         let mut remaining = Vec::new();
@@ -318,19 +334,7 @@ impl TranscriptStore {
     fn enqueue(&self, thread_id: String, path: PathBuf, payload: Payload) {
         {
             let mut queue = self.queue.0.lock_unpoisoned();
-            if queue.closed {
-                return;
-            }
-            queue.seq += 1;
-            let next_seq = queue.seq;
-            let earliest_seq = match queue.ops.get(&path) {
-                Some((_, _, earlier)) => *earlier,
-                None => {
-                    queue.order.push_back(path.clone());
-                    next_seq
-                }
-            };
-            queue.ops.insert(path, (thread_id, payload, earliest_seq));
+            queue.enqueue_locked(thread_id, path, payload);
         }
         self.queue.1.notify_one();
     }
@@ -590,40 +594,40 @@ mod tests {
     }
 
     #[test]
-    fn save_transcript_coalesces_bursts_and_persists_latest() {
+    fn save_transcript_coalesces_bursts_and_preserves_flush_ordering() {
         let directory = tempfile::tempdir().unwrap();
         let folder = directory.path().join("transcripts");
         let store = TranscriptStore::new(folder.clone()).unwrap();
         let entries = every_kind();
-        // Hold the queue lock while enqueuing a burst to verify in-place coalescing.
+        let (flush_tx, flush_rx) = mpsc::channel();
+        // Hold the queue lock while driving production enqueue_locked so we can
+        // verify in-place coalescing and flush ordering on same-path overwrites.
         {
             let mut queue = store.queue.0.lock_unpoisoned();
             let path = transcript_path(&folder, "thread-burst").unwrap();
-            for n in 1..=entries.len() {
-                queue.seq += 1;
-                let next_seq = queue.seq;
-                let earliest_seq = match queue.ops.get(&path) {
-                    Some((_, _, earlier)) => *earlier,
-                    None => {
-                        queue.order.push_back(path.clone());
-                        next_seq
-                    }
-                };
-                queue.ops.insert(
+            queue.enqueue_locked(
+                "thread-burst".to_owned(),
+                path.clone(),
+                Payload::Transcript(transcript(&entries[..1])),
+            );
+            let flush_target = queue.seq;
+            queue.flushes.push((flush_target, flush_tx));
+            for n in 2..=entries.len() {
+                queue.enqueue_locked(
+                    "thread-burst".to_owned(),
                     path.clone(),
-                    (
-                        "thread-burst".to_owned(),
-                        Payload::Transcript(transcript(&entries[..n])),
-                        earliest_seq,
-                    ),
+                    Payload::Transcript(transcript(&entries[..n])),
                 );
             }
             assert_eq!(queue.ops.len(), 1);
             assert_eq!(queue.order.len(), 1);
-            assert_eq!(queue.ops[&path].2, 1);
+            assert_eq!(queue.ops[&path].2, flush_target);
+            // A same-path overwrite after flush registration must NOT let the flush
+            // complete before the path has actually been written.
+            assert!(queue.ready_flushes().is_empty());
         }
         store.queue.1.notify_one();
-        assert!(store.flush(Duration::from_secs(5)));
+        assert!(flush_rx.recv_timeout(Duration::from_secs(5)).is_ok());
         assert_eq!(
             load(&folder, "thread-burst").unwrap(),
             Some(transcript(&entries))

@@ -20,10 +20,11 @@ pub const COPYRIGHT: &str = "Copyright © 2026 Vsevolod Bazhan";
 /// `0.1.0-nightly.20260921.7 (dcc75d4f1a2b)`. A build without a known commit
 /// reports the version alone.
 pub fn version_label() -> String {
-    label(RELEASE_VERSION, COMMIT)
+    format_version_label(RELEASE_VERSION, COMMIT)
 }
 
-fn label(version: &str, commit: &str) -> String {
+/// Formats `version` with an optional short Git `commit`.
+pub fn format_version_label(version: &str, commit: &str) -> String {
     if commit.is_empty() {
         version.to_owned()
     } else {
@@ -37,18 +38,21 @@ mod tests {
 
     #[test]
     fn label_includes_a_known_commit() {
-        assert_eq!(label("0.1.0", "dcc75d4f1a2b"), "0.1.0 (dcc75d4f1a2b)");
+        assert_eq!(
+            format_version_label("0.1.0", "dcc75d4f1a2b"),
+            "0.1.0 (dcc75d4f1a2b)"
+        );
     }
 
     #[test]
     fn label_falls_back_to_the_version_alone() {
-        assert_eq!(label("0.1.0", ""), "0.1.0");
+        assert_eq!(format_version_label("0.1.0", ""), "0.1.0");
     }
 
     #[test]
     fn label_includes_a_nightly_release_version() {
         assert_eq!(
-            label("0.1.0-nightly.20260921.7", "dcc75d4fd874"),
+            format_version_label("0.1.0-nightly.20260921.7", "dcc75d4fd874"),
             "0.1.0-nightly.20260921.7 (dcc75d4fd874)"
         );
     }

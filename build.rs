@@ -1,7 +1,7 @@
 //! Embeds the icon and version resources of the Windows executable.
 //!
 //! Git commit and release metadata live in the `qrow-build-info` workspace
-//! crate so commits and branch switches do not invalidate the main `qrow` crate.
+//! crate, keeping Git metadata checks separate from Windows resource embedding.
 
 use std::path::PathBuf;
 

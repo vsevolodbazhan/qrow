@@ -31,6 +31,9 @@ allow = ["bzip2-1.0.6"]
 # GPUI currently brings several incompatible major versions. Keep these visible.
 multiple-versions = "warn"
 wildcards = "deny"
+# Private workspace path crates (publish = false) inherit the workspace version
+# in one place without duplicating exact pins in Cargo.toml.
+allow-wildcard-paths = true
 deny = [
     { crate = "eframe", reason = "The application uses GPUI." },
     { crate = "egui", reason = "Keep one UI toolkit." },

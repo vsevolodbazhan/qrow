@@ -814,7 +814,7 @@ job with Docker. These probes report measurements without enforced throughput
 budgets.
 
 The [dbt benchmark](../benches/dbt.rs) makes synthetic manifests with the
-[generator](../tests/support/dbt_manifest.rs) and reports the median of 7
+[generator](../crates/qrow-test-support/src/dbt_manifest.rs) and reports the median of 7
 samples. Its budgets are about 10 times the values on an M3: for 70 MB, the
 parse must take less than 750 ms, the load of the saved index less than
 55 ms, and a search less than 11 ms. To measure the peak memory of a parse,

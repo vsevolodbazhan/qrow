@@ -64,8 +64,8 @@ required-features = ["ui"]
 embed-resource = "=3.0.11"
 
 [dependencies]
-qrow-build-info = { version = "=0.6.0", path = "crates/qrow-build-info" }
-qrow-thrift = { version = "=0.6.0", path = "crates/qrow-thrift" }
+qrow-build-info = { path = "crates/qrow-build-info" }
+qrow-thrift = { path = "crates/qrow-thrift" }
 anyhow = "1"
 async-channel = { version = "2", optional = true }
 gpui-kit = { version = "=0.6.6", features = ["tree-sitter"], optional = true }
@@ -123,7 +123,7 @@ oo7 = { version = "0.6", default-features = false, features = ["async-std", "nat
 futures-lite = "2"
 
 [dev-dependencies]
-qrow-test-support = { version = "=0.6.0", path = "crates/qrow-test-support" }
+qrow-test-support = { path = "crates/qrow-test-support" }
 # Signs synthetic release checksums with synthetic keys in update tests.
 minisign = "0.7"
 csv = "1"

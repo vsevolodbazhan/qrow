@@ -207,7 +207,7 @@ impl DbtWorker {
             directory,
             manifests: HashMap::new(),
             watcher,
-            watched: HashSet::new(),
+            watched: HashMap::new(),
             due: HashMap::new(),
             settle,
             rx,
@@ -281,11 +281,29 @@ struct Due {
     forced: bool,
 }
 
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type DirIdentity = ();
+
+fn dir_identity(path: &Path) -> Option<DirIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).ok().map(|_| ())
+    }
+}
+
 struct Runner {
     directory: Option<PathBuf>,
     manifests: HashMap<PathBuf, Slot>,
     watcher: Option<notify::RecommendedWatcher>,
-    watched: HashSet<PathBuf>,
+    watched: HashMap<PathBuf, Option<DirIdentity>>,
     due: HashMap<PathBuf, Due>,
     settle: Duration,
     rx: mpsc::Receiver<Command>,
@@ -349,11 +367,10 @@ impl Runner {
                             }
                         }
                     }
-                    if rescan || touched_any {
-                        // Force re-registration when a watched directory or ancestor
-                        // changed (for example deleted or renamed in place on Linux)
-                        // so inotify never stays attached to an unlinked/moved inode.
+                    if rescan {
                         self.resync_watches(true);
+                    } else if touched_any {
+                        self.sync_watches();
                     }
                 }
                 Some(Command::Rescan) => {
@@ -477,20 +494,30 @@ impl Runner {
             .map(Path::to_owned)
             .collect();
         if force {
-            for folder in self.watched.drain() {
+            for (folder, _) in self.watched.drain() {
                 let _ = watcher.unwatch(&folder);
             }
         } else {
-            for folder in self.watched.difference(&wanted) {
-                let _ = watcher.unwatch(folder);
+            for folder in self.watched.keys() {
+                if !wanted.contains(folder) {
+                    let _ = watcher.unwatch(folder);
+                }
             }
         }
-        let mut watched = HashSet::new();
+        let mut watched = HashMap::new();
         for folder in wanted {
-            if self.watched.contains(&folder)
-                || watcher.watch(&folder, RecursiveMode::NonRecursive).is_ok()
-            {
-                watched.insert(folder);
+            let current = dir_identity(&folder);
+            if !force && self.watched.get(&folder) == Some(&current) {
+                watched.insert(folder, current);
+                continue;
+            }
+            if self.watched.contains_key(&folder) {
+                // The watched path now resolves to a different directory inode
+                // (e.g., deleted/recreated or renamed in place on Linux).
+                let _ = watcher.unwatch(&folder);
+            }
+            if watcher.watch(&folder, RecursiveMode::NonRecursive).is_ok() {
+                watched.insert(folder, current);
             }
         }
         self.watched = watched;

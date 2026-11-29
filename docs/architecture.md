@@ -30,7 +30,7 @@ the [end-to-end tests](testing.md#run-the-servers) belongs to the server fixture
 | [TLS](../src/tls.rs) | Verify servers against the system trust store, with the Windows certificate verifier on Windows, or a synthetic authority in tests. |
 | [Sign-ins](../src/oidc/) | Run the OpenID Connect browser sign-in, validate ID tokens, and give access tokens to connections. |
 | [Response protocol](../src/connector/protocol.rs) | Bound response bytes and allocation before Thrift decoding. |
-| [Build identity](../crates/qrow-build-info/) | Record the Git commit, release version, and update channel in a leaf crate so Git commits do not rebuild the main crate. |
+| [Build identity](../crates/qrow-build-info/) | Record the Git commit, release version, and update channel in a leaf crate, separate from the generated Thrift crate and the Windows resource script. |
 | [Thrift bindings](../crates/qrow-thrift/) | Hold the generated HiveServer2 Thrift types in a separate crate so edits to Qrow do not recompile them. |
 | [Storage](../src/storage.rs) | Manage `settings.json`, `workspaces.json`, per-workspace locks and background savers, machine-local `window.json`, sequential [schema migrations](../src/storage/migrations.rs), and password and token stores. |
 | [Workspace export](../src/model/workspace_export.rs) | Export and import portable `.qrow-workspace.json` bundles with an explicit field whitelist and fresh identifiers. |

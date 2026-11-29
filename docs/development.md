@@ -345,9 +345,9 @@ the [packaging script](../scripts/package/macos.sh) puts it in
 place only. macOS accepts up to three numbers in a version; packaging stops if
 the version has a different form.
 
-The [build script](../build.rs) records the short Git commit of the working tree
+The [build script](../crates/qrow-build-info/build.rs) records the short Git commit of the working tree
 in the executable. The About dialog shows it with the version. Cargo runs
-the script again when `HEAD` or a reference changes. A build without Git history
+the script again when `HEAD`, the active branch reference, or `packed-refs` changes. A build without Git history
 reports the version alone. Set `QROW_COMMIT` to record the commit for such a
 build:
 
