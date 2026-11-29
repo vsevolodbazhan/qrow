@@ -58,6 +58,18 @@ const WRITE_KEYWORDS: &[&str] = &[
     "SET_CONFIG",
 ];
 
+/// Words between `EXPLAIN` and the statement that it explains.
+const EXPLAIN_OPTIONS: &[&str] = &[
+    "ANALYZE",
+    "ANALYSE",
+    "VERBOSE",
+    "EXTENDED",
+    "CODEGEN",
+    "COST",
+    "FORMATTED",
+    "LOGICAL",
+];
+
 /// Functions that change settings. A quoted name also calls them.
 const WRITE_FUNCTIONS: &[&str] = &["set_config"];
 
@@ -90,6 +102,44 @@ fn is_word(text: &str, kind: Kind) -> bool {
             .is_some_and(|c| c.is_alphabetic() || c == '_')
 }
 
+/// The text of a quoted name without its quotes, or `None` when the name
+/// has no closing quote.
+fn quoted_name(text: &str) -> Option<&str> {
+    let quote = text.chars().next()?;
+    text.strip_prefix(quote)?.strip_suffix(quote)
+}
+
+/// The statement after `EXPLAIN` and its options, for example
+/// `(ANALYZE, FORMAT JSON)` or `ANALYZE VERBOSE`.
+fn explained<'a, 'b>(mut tokens: &'b [(&'a str, Kind)]) -> &'b [(&'a str, Kind)] {
+    loop {
+        match tokens.first() {
+            Some(&("(", _)) => {
+                let mut depth = 0usize;
+                let end = tokens
+                    .iter()
+                    .position(|&(text, _)| {
+                        match text {
+                            "(" => depth += 1,
+                            ")" => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map_or(tokens.len(), |end| end + 1);
+                tokens = &tokens[end..];
+            }
+            Some(&(text, kind))
+                if is_word(text, kind)
+                    && EXPLAIN_OPTIONS.contains(&text.to_ascii_uppercase().as_str()) =>
+            {
+                tokens = &tokens[1..];
+            }
+            _ => return tokens,
+        }
+    }
+}
+
 fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyhow::Result<()> {
     let Some(first) = tokens.iter().position(|&(text, _)| text != "(") else {
         return Ok(());
@@ -116,6 +166,10 @@ fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyh
     if METADATA_FIRST.contains(&keyword.as_str()) {
         return Ok(());
     }
+    // `EXPLAIN ANALYZE` runs the statement that it explains.
+    if keyword == "EXPLAIN" {
+        check_statement(explained(&tokens[first + 1..]), database_type)?;
+    }
     // Escapes can spell any name, for example `U&"set\005fconfig"`.
     anyhow::ensure!(
         !tokens.iter().any(|&(text, kind)| {
@@ -126,12 +180,12 @@ fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyh
     // A quoted name calls the same function, for example
     // `pg_catalog."set_config"(…)`. Quoted keywords are only names.
     if tokens.iter().any(|&(text, kind)| {
-        kind == Kind::Identifier && text.len() >= 2 && {
-            let name = &text[1..text.len() - 1];
-            WRITE_FUNCTIONS
-                .iter()
-                .any(|function| name.eq_ignore_ascii_case(function))
-        }
+        kind == Kind::Identifier
+            && quoted_name(text).is_some_and(|name| {
+                WRITE_FUNCTIONS
+                    .iter()
+                    .any(|function| name.eq_ignore_ascii_case(function))
+            })
     }) {
         anyhow::bail!(
             "The connection is read-only, and SET_CONFIG can change data or settings. {TURN_OFF}"
@@ -188,6 +242,10 @@ mod tests {
                 "DESCRIBE t",
                 "desc t",
                 "EXPLAIN SELECT * FROM t",
+                "EXPLAIN ANALYZE VERBOSE SELECT 1",
+                "EXPLAIN (ANALYZE, FORMAT JSON) WITH x AS (SELECT 1) SELECT * FROM x",
+                "EXPLAIN EXTENDED SELECT 1",
+                "EXPLAIN (SELECT 1)",
                 "USE analytics",
                 "SET search_path = public",
                 "RESET search_path",
@@ -255,6 +313,9 @@ mod tests {
                 "SELECT * FROM t FOR UPDATE",
                 "EXPLAIN ANALYZE DELETE FROM t",
                 "EXPLAIN (ANALYZE) INSERT INTO t VALUES (1)",
+                "EXPLAIN ANALYZE REFRESH MATERIALIZED VIEW c.s.mv",
+                "EXPLAIN (TYPE IO) VACUUM t",
+                "EXPLAIN ANALYZE VERBOSE OPTIMIZE t",
                 "FROM s INSERT OVERWRITE TABLE t SELECT *",
                 "SELECT 1; DELETE FROM t",
                 "\"quoted\" stuff",
@@ -289,6 +350,27 @@ mod tests {
             "SELECT current_setting('default_transaction_read_only')",
             postgres
         ));
+    }
+
+    #[test]
+    fn unfinished_sql_does_not_panic() {
+        for database_type in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            for sql in [
+                "SELECT \"é",
+                "SELECT `é",
+                "SELECT 'é",
+                "SELECT U&\"é",
+                "EXPLAIN (",
+                "(",
+            ] {
+                let _ = check(sql, database_type);
+            }
+        }
+        assert!(allowed("SELECT \"é", DatabaseType::Postgres));
     }
 
     #[test]

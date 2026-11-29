@@ -113,7 +113,9 @@ The check applies to:
 Qrow allows a statement that starts with `SELECT`, `WITH`, `VALUES`, `TABLE`,
 `FROM`, `SHOW`, `DESCRIBE`, `DESC`, `EXPLAIN`, `USE`, `SET`, `RESET`, or a
 transaction command: `BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `END`,
-`ABORT`, `SAVEPOINT`, or `RELEASE`. Qrow blocks all other statements. It also
+`ABORT`, `SAVEPOINT`, or `RELEASE`. Qrow blocks all other statements. The
+statement after `EXPLAIN` and its options must also be allowed, because
+`EXPLAIN ANALYZE` runs it. It also
 blocks an allowed statement that contains one of these keywords: `INSERT`,
 `UPDATE`, `DELETE`, `MERGE`, `UPSERT`, `INTO`, `CREATE`, `DROP`, `ALTER`,
 `TRUNCATE`, `RENAME`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `EXECUTE`, or
