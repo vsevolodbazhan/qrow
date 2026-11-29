@@ -142,7 +142,9 @@ fn ambiguous(
         && prefix
             .chars()
             .last()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            // Postgres names can contain any character that is not ASCII,
+            // for example U+0301.
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || !c.is_ascii())
         && !(database_type == DatabaseType::Postgres
             && prefix.eq_ignore_ascii_case("e")
             && text.starts_with('\''))
@@ -436,6 +438,11 @@ mod tests {
                 DatabaseType::Trino,
             ),
             ("SELECT 1 -- x\r, set_config('a', 'b', false)", postgres),
+            (
+                "SELECT 1 AS a\u{301}$q$, set_config('x', 'y', false) AS b\u{301}$q$",
+                postgres,
+            ),
+            ("SELECT 1 AS \u{301}'x'", postgres),
         ] {
             assert!(!allowed(sql, database_type), "{database_type:?}: {sql}");
         }
