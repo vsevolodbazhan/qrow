@@ -1411,9 +1411,13 @@ fn part_lines(text: &str, width: Pixels, mut measure: impl FnMut(&str) -> Pixels
             lines.push(std::mem::take(&mut line));
             line = part.to_owned();
         }
-        // A part that alone is wider than the box breaks between characters.
-        while measure(&line) > width && line.chars().count() > 1 {
-            let mut offsets: Vec<usize> = line.char_indices().map(|(i, _)| i).collect();
+        // A part that alone is wider than the box breaks between grapheme clusters.
+        while measure(&line) > width {
+            use unicode_segmentation::UnicodeSegmentation as _;
+            let mut offsets: Vec<usize> = line.grapheme_indices(true).map(|(i, _)| i).collect();
+            if offsets.len() <= 1 {
+                break;
+            }
             offsets.push(line.len());
             let mut lo = 1usize;
             let mut hi = offsets.len() - 1;
@@ -1794,6 +1798,17 @@ mod tests {
             part_lines("abcdefghij_k", px(4.), measure),
             ["abcd", "efgh", "ij_k"]
         );
+        // Joined emoji (single grapheme cluster) are never split across lines.
+        let emoji = "👩‍❤️‍👨";
+        let emoji_measure = |text: &str| {
+            use unicode_segmentation::UnicodeSegmentation as _;
+            px(text.graphemes(true).count() as f32 * 2.)
+        };
+        assert_eq!(
+            part_lines(&format!("a{emoji}b"), px(4.), emoji_measure),
+            [format!("a{emoji}"), "b".to_owned()]
+        );
+        assert_eq!(part_lines(emoji, px(1.), emoji_measure), [emoji]);
     }
 
     #[::core::prelude::v1::test]

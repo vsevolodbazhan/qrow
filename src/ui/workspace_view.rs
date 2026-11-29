@@ -1332,12 +1332,9 @@ impl Qrow {
             .on_action(cx.listener(Self::backup_workspace_action))
             .on_action(cx.listener(Self::reveal_workspace_folder_action))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
-                if let Some((start, initial, moved)) = this.assistant_state.resizing {
+                if let Some((start, initial, _)) = this.assistant_state.resizing {
                     if e.pressed_button != Some(MouseButton::Left) {
-                        this.assistant_state.resizing = None;
-                        if moved {
-                            this.changed(cx);
-                        }
+                        this.finish_assistant_resize(cx);
                         return;
                     }
                     let available = window.viewport_size().width
@@ -1382,23 +1379,15 @@ impl Qrow {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    if let Some((horizontal, _, _, moved)) = this.resize.take()
-                        && moved
-                    {
-                        if !horizontal {
-                            this.editor_height_ratio = Some(ratio_for_editor_height(
-                                this.editor_height,
-                                window.viewport_size().height,
-                                this.settings.ui_scale,
-                            ));
-                        }
-                        this.changed(cx);
-                    }
-                    if let Some((_, _, moved)) = this.assistant_state.resizing.take()
-                        && moved
-                    {
-                        this.changed(cx);
-                    }
+                    this.finish_resize(window, cx);
+                    this.finish_assistant_resize(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.finish_resize(window, cx);
+                    this.finish_assistant_resize(cx);
                 }),
             )
             .child(
@@ -1830,6 +1819,31 @@ impl Render for WindowView {
             .children(Root::render_sheet_layer(window, cx))
             .children(Root::render_dialog_layer(window, cx))
             .children(Root::render_notification_layer(window, cx))
+    }
+}
+
+impl Qrow {
+    pub(super) fn finish_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some((horizontal, _, _, moved)) = self.resize.take()
+            && moved
+        {
+            if !horizontal {
+                self.editor_height_ratio = Some(ratio_for_editor_height(
+                    self.editor_height,
+                    window.viewport_size().height,
+                    self.settings.ui_scale,
+                ));
+            }
+            self.changed(cx);
+        }
+    }
+
+    pub(super) fn finish_assistant_resize(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, _, moved)) = self.assistant_state.resizing.take()
+            && moved
+        {
+            self.changed(cx);
+        }
     }
 }
 

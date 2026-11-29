@@ -878,6 +878,7 @@ impl Runner {
             .retain(|queued| config.member(queued.member).is_some());
         self.status.queued = self.queue.iter().cloned().collect();
         self.config = config;
+        self.save();
         self.publish(true);
     }
 

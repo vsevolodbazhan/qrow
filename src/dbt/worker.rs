@@ -332,6 +332,7 @@ impl Runner {
                 }
                 Some(Command::Changed(paths)) => {
                     let mut touched_any = self.mark_changed(&paths);
+                    let mut rescan = false;
                     // Drain any queued watcher bursts before re-syncing watches once.
                     while let Ok(next_cmd) = self.rx.try_recv() {
                         match next_cmd {
@@ -340,6 +341,7 @@ impl Runner {
                             }
                             Command::Rescan => {
                                 touched_any |= self.mark_all_changed();
+                                rescan = true;
                             }
                             other => {
                                 pending = Some(other);
@@ -347,16 +349,18 @@ impl Runner {
                             }
                         }
                     }
-                    if touched_any {
+                    if rescan {
+                        self.resync_watches(true);
+                    } else if touched_any {
                         self.sync_watches();
                     }
                 }
                 Some(Command::Rescan) => {
-                    let mut touched_any = self.mark_all_changed();
+                    let _ = self.mark_all_changed();
                     while let Ok(next_cmd) = self.rx.try_recv() {
                         match next_cmd {
                             Command::Changed(more) => {
-                                touched_any |= self.mark_changed(&more);
+                                let _ = self.mark_changed(&more);
                             }
                             Command::Rescan => {}
                             other => {
@@ -365,9 +369,7 @@ impl Runner {
                             }
                         }
                     }
-                    if touched_any {
-                        self.sync_watches();
-                    }
+                    self.resync_watches(true);
                 }
                 Some(Command::Shutdown) => return,
                 None => self.refresh_due(),
@@ -453,6 +455,10 @@ impl Runner {
     /// folder that does not exist yet, like `target` before the first dbt
     /// command, is watched through the closest folder above it that exists.
     fn sync_watches(&mut self) {
+        self.resync_watches(false);
+    }
+
+    fn resync_watches(&mut self, force: bool) {
         let Some(watcher) = &mut self.watcher else {
             return;
         };
@@ -469,8 +475,14 @@ impl Runner {
             .filter_map(|path| path.ancestors().skip(1).find(|folder| folder.is_dir()))
             .map(Path::to_owned)
             .collect();
-        for folder in self.watched.difference(&wanted) {
-            let _ = watcher.unwatch(folder);
+        if force {
+            for folder in self.watched.drain() {
+                let _ = watcher.unwatch(&folder);
+            }
+        } else {
+            for folder in self.watched.difference(&wanted) {
+                let _ = watcher.unwatch(folder);
+            }
         }
         let mut watched = HashSet::new();
         for folder in wanted {

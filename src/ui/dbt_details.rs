@@ -21,7 +21,7 @@ use gpui_kit::component::{
     clipboard::Clipboard,
     h_flex,
     highlighter::{HighlightTheme, SyntaxHighlighter},
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputState},
     scroll::ScrollableElement as _,
     tag::Tag,
     text::{TextView, TextViewState, TextViewStyle},
@@ -623,8 +623,11 @@ impl DbtDetailsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter columns"));
-        let subscription = cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        let mut last_filter_rev = filter.read(cx).text_revision();
+        let subscription = cx.observe(&filter, move |this, input, cx| {
+            let rev = input.read(cx).text_revision();
+            if rev != last_filter_rev {
+                last_filter_rev = rev;
                 this.filter_changed(cx);
             }
         });
@@ -640,7 +643,7 @@ impl DbtDetailsView {
             filter,
             matching: Vec::new(),
             rows: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_all(),
+            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             shown_changed: false,
             rem_size: None,
             sql: Default::default(),

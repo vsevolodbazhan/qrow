@@ -322,16 +322,12 @@ impl Qrow {
             .and_then(|profile| profile.dbt.as_ref())
             .map(|dbt| dbt.manifest.clone());
         let dbt_state = self.dbt.state(profile);
-        let index_ptr = dbt_state
-            .and_then(|state| state.index.as_ref())
-            .map_or(0usize, |index| Arc::as_ptr(index) as usize);
+        let index = dbt_state.and_then(|state| state.index.clone());
         let parsing = dbt_state.is_some_and(|state| state.parsing);
         let error = dbt_state
             .and_then(|state| state.error.as_ref())
             .map(ToString::to_string);
-        let catalog_ptr = self.catalog.catalog(profile).map_or(0usize, |catalog| {
-            catalog as *const crate::catalog::Catalog as usize
-        });
+        let catalog = self.catalog.catalog_arc(profile);
         let browses = self
             .profiles
             .iter()
@@ -342,10 +338,10 @@ impl Qrow {
             manifest_rev,
             rules_rev,
             saved_manifest,
-            index_ptr,
+            index,
             parsing,
             error,
-            catalog_ptr,
+            catalog,
             browses,
         };
         if let Some((cached_key, cached_view)) = form.dbt.view_cache.borrow().as_ref()
@@ -969,18 +965,41 @@ impl MarkdownOpen {
     }
 }
 
-#[derive(PartialEq, Eq)]
 struct DbtViewKey {
     profile: Uuid,
     manifest_rev: u64,
     rules_rev: u64,
     saved_manifest: Option<String>,
-    index_ptr: usize,
+    index: Option<Arc<crate::dbt::Index>>,
     parsing: bool,
     error: Option<String>,
-    catalog_ptr: usize,
+    catalog: Option<Arc<crate::catalog::Catalog>>,
     browses: bool,
 }
+
+fn option_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl PartialEq for DbtViewKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.profile == other.profile
+            && self.manifest_rev == other.manifest_rev
+            && self.rules_rev == other.rules_rev
+            && self.saved_manifest == other.saved_manifest
+            && option_arc_ptr_eq(&self.index, &other.index)
+            && self.parsing == other.parsing
+            && self.error == other.error
+            && option_arc_ptr_eq(&self.catalog, &other.catalog)
+            && self.browses == other.browses
+    }
+}
+
+impl Eq for DbtViewKey {}
 
 /// The dbt fields of Connection Settings.
 pub(super) struct DbtForm {
@@ -1021,24 +1040,25 @@ impl DbtForm {
                         .unwrap_or_default(),
                 )
         });
-        // The status and the match summary follow the fields.
+        // The status and the match summary follow the fields, including IME commits
+        // while skipping caret-blink notifications.
+        let mut last_manifest_rev = manifest.read(cx).text_revision();
+        let mut last_rules_rev = rules.read(cx).text_revision();
         let subscriptions = vec![
-            cx.subscribe(
-                &manifest,
-                |_, _, event: &gpui_kit::component::input::InputEvent, cx| {
-                    if matches!(event, gpui_kit::component::input::InputEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ),
-            cx.subscribe(
-                &rules,
-                |_, _, event: &gpui_kit::component::input::InputEvent, cx| {
-                    if matches!(event, gpui_kit::component::input::InputEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ),
+            cx.observe(&manifest, move |_, input, cx| {
+                let rev = input.read(cx).text_revision();
+                if rev != last_manifest_rev {
+                    last_manifest_rev = rev;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&rules, move |_, input, cx| {
+                let rev = input.read(cx).text_revision();
+                if rev != last_rules_rev {
+                    last_rules_rev = rev;
+                    cx.notify();
+                }
+            }),
             cx.subscribe(
                 &refresh,
                 |_, _, _: &gpui_kit::component::select::SelectEvent<SearchableVec<String>>, cx| {

@@ -354,6 +354,10 @@ impl CatalogTree {
         self.connection(profile)?.catalog.as_deref()
     }
 
+    pub(super) fn catalog_arc(&self, profile: Uuid) -> Option<Arc<Catalog>> {
+        self.connection(profile)?.catalog.clone()
+    }
+
     /// How many times the catalog worker of `profile` reported that it has no
     /// refresh. A refresh that Qrow asked for ended when this number grows.
     pub(super) fn idle_reports(&self, profile: Uuid) -> u64 {
@@ -910,6 +914,15 @@ impl Builder<'_> {
         // A filtered connection has matches, so the limit hides them all.
         if started_at_limit && children.is_empty() {
             children.push(self.notice(id, profile, "Search limit reached", Tone::Muted, None));
+        }
+        // Preserve refresh progress on filtered connections that still have matches.
+        if filtered && !children.is_empty() && status.active == Some(Scope::Connection) {
+            let text = if status.total == 0 {
+                "Loading schemas…".to_owned()
+            } else {
+                format!("Loading schemas… {}/{}", status.done, status.total)
+            };
+            children.insert(0, self.notice(id, profile, text, Tone::Loading, None));
         }
         children
     }
@@ -2075,6 +2088,7 @@ impl Qrow {
             running: bool,
             connecting: bool,
             unread_error: bool,
+            query_status: Option<DotStatus>,
             assistant_states: Vec<assistant_view::ThreadStatus>,
         }
         let mut summaries: HashMap<Uuid, TabSummary> = HashMap::new();
@@ -2098,9 +2112,17 @@ impl Qrow {
                 if tab.panel.unread_error {
                     entry.unread_error = true;
                 }
-                if self.settings.assistant.enabled
-                    && let Some(state) = self.tab_assistant_status(tab.saved.id)
-                {
+                let assistant_state = self
+                    .settings
+                    .assistant
+                    .enabled
+                    .then(|| self.tab_assistant_status(tab.saved.id))
+                    .flatten();
+                let tab_dot = tab
+                    .dot_status()
+                    .max(assistant_state.and_then(assistant_view::ThreadStatus::dot_status));
+                entry.query_status = entry.query_status.max(tab_dot);
+                if let Some(state) = assistant_state {
                     entry.assistant_states.push(state);
                 }
             }
@@ -2113,7 +2135,17 @@ impl Qrow {
                     let id = profile.id;
                     let summary = summaries.remove(&id).unwrap_or_default();
                     let refresh_error = self.catalog.connection_error(id);
-                    let status = self.connection_dot_status(id, cx);
+                    let status = summary
+                        .query_status
+                        .max(if activity.unseen_errors_of(id) > 0 {
+                            Some(DotStatus::Error)
+                        } else if self.catalog.is_refreshing(id)
+                            || self.external_authentication_pending(id)
+                        {
+                            Some(DotStatus::Working)
+                        } else {
+                            None
+                        });
                     let tooltip = StatusTooltip::new(
                         profile.name.clone(),
                         match status {
