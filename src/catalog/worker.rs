@@ -539,7 +539,6 @@ impl Runner {
             if !self.handle(command) {
                 break;
             }
-            let mut last_saved = Instant::now();
             while let Some(request) = self.queue.pop_front() {
                 let Some(profile) = self.config.member(request.member).cloned() else {
                     continue;
@@ -662,17 +661,11 @@ impl Runner {
                     format!("{outcome} ({})", format_duration(duration)),
                     Some(duration),
                 );
-                // Coalesce disk writes across queued relation refreshes while
-                // still persisting periodic checkpoints and idle boundaries.
-                if self.queue.is_empty() || last_saved.elapsed() >= Duration::from_secs(2) {
-                    self.save();
-                    last_saved = Instant::now();
-                }
+                self.save();
                 if close_session {
                     self.close_session();
                 }
             }
-            self.save();
             self.close_session();
         }
         self.close_session();

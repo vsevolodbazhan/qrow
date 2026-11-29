@@ -188,7 +188,11 @@ impl DbtWorker {
             if let Ok(event) = event
                 && !matches!(
                     event.kind,
-                    notify::EventKind::Access(_) | notify::EventKind::Other
+                    notify::EventKind::Access(
+                        notify::event::AccessKind::Read
+                            | notify::event::AccessKind::Open(_)
+                            | notify::event::AccessKind::Close(notify::event::AccessMode::Read)
+                    )
                 )
             {
                 let _ = changes.send(Command::Changed(event.paths));

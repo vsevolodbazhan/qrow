@@ -19,6 +19,7 @@ pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 const SYSTEM_CONFIG_TTL: Duration = Duration::from_secs(60);
 
 static SYSTEM_CONFIG: Mutex<Option<(Instant, Arc<ClientConfig>)>> = Mutex::new(None);
+static SYSTEM_REFRESH: Mutex<()> = Mutex::new(());
 
 /// The certificate authorities that verify servers.
 #[derive(Clone)]
@@ -77,7 +78,7 @@ impl Trust {
             if let Some(existing) = crate::sync::LockExt::lock_unpoisoned(cache.as_ref()).clone() {
                 return Ok(existing);
             }
-            let built = self.build()?;
+            let (built, _) = self.build()?;
             let mut slot = crate::sync::LockExt::lock_unpoisoned(cache.as_ref());
             Ok(slot.get_or_insert(built).clone())
         } else {
@@ -89,31 +90,47 @@ impl Trust {
                     return Ok(config.clone());
                 }
             }
-            let built = self.build()?;
-            let mut slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
-            *slot = Some((Instant::now(), built.clone()));
+            let _refresh = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_REFRESH);
+            {
+                let slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+                if let Some((loaded_at, config)) = slot.as_ref()
+                    && (cfg!(windows) || loaded_at.elapsed() < SYSTEM_CONFIG_TTL)
+                {
+                    return Ok(config.clone());
+                }
+            }
+            let (built, cacheable) = self.build()?;
+            if cacheable {
+                let mut slot = crate::sync::LockExt::lock_unpoisoned(&SYSTEM_CONFIG);
+                *slot = Some((Instant::now(), built.clone()));
+            }
             Ok(built)
         }
     }
 
-    fn build(&self) -> Result<Arc<ClientConfig>> {
+    fn build(&self) -> Result<(Arc<ClientConfig>, bool)> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder =
             ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?;
         #[cfg(windows)]
         if matches!(self.authorities, Authorities::System) {
             use rustls_platform_verifier::BuilderVerifierExt;
-            return Ok(Arc::new(
-                builder
-                    .with_platform_verifier()
-                    .context("Could not use the Windows certificate verifier")?
-                    .with_no_client_auth(),
+            return Ok((
+                Arc::new(
+                    builder
+                        .with_platform_verifier()
+                        .context("Could not use the Windows certificate verifier")?
+                        .with_no_client_auth(),
+                ),
+                true,
             ));
         }
         let mut roots = RootCertStore::empty();
+        let mut cacheable = true;
         match &self.authorities {
             Authorities::System => {
                 let found = rustls_native_certs::load_native_certs();
+                cacheable = found.errors.is_empty();
                 let (added, _) = roots.add_parsable_certificates(found.certs);
                 anyhow::ensure!(
                     added > 0,
@@ -129,7 +146,7 @@ impl Trust {
             }
         }
         let config = builder.with_root_certificates(roots).with_no_client_auth();
-        Ok(Arc::new(config))
+        Ok((Arc::new(config), cacheable))
     }
 
     /// Completes a TLS handshake on `stream` and verifies that the server

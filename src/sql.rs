@@ -243,7 +243,7 @@ fn is_blank(text: &str) -> bool {
     let bytes = text.as_bytes();
     if let Some(&first) = bytes.first() {
         if first < 128 {
-            first.is_ascii_whitespace()
+            first.is_ascii_whitespace() || first == 0x0b
         } else {
             text.trim().is_empty()
         }
@@ -1158,6 +1158,30 @@ fn same_significant(
 fn keyword_tables_are_strictly_sorted() {
     assert!(FUNCTIONS.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(TYPES.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[cfg(test)]
+#[test]
+fn vertical_tab_is_blank_in_validation_and_statement_ranges() {
+    for dialect in [
+        DatabaseType::Kyuubi,
+        DatabaseType::Postgres,
+        DatabaseType::Trino,
+    ] {
+        assert!(validate_single_for("SELECT 1;\x0b", dialect).is_ok());
+        assert!(validate_single_for("\x0b", dialect).is_err());
+        assert_eq!(statement_ranges_for("SELECT 1;\x0b", dialect), vec![0..9]);
+        assert!(statement_ranges_for("\x0b", dialect).is_empty());
+        assert_eq!(
+            StatementIndex::new_for("SELECT 1;\x0b", dialect).statements(),
+            std::slice::from_ref(&(0..9))
+        );
+    }
+    for byte in 0u8..128 {
+        let buf = [byte];
+        let s = std::str::from_utf8(&buf).unwrap();
+        assert_eq!(is_blank(s), s.trim().is_empty(), "byte 0x{byte:02x}");
+    }
 }
 
 #[cfg(test)]

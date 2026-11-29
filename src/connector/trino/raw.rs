@@ -126,13 +126,20 @@ pub(super) struct Rows {
     finished: bool,
 }
 
+#[inline]
+fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn trim_json_start(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
 impl Rows {
     pub fn new(raw: Box<RawValue>) -> Result<Self> {
-        anyhow::ensure!(
-            raw.get().trim_start().starts_with('['),
-            "Trino data is not an array"
-        );
-        let offset = raw.get().find('[').unwrap() + 1;
+        let trimmed = trim_json_start(raw.get());
+        anyhow::ensure!(trimmed.starts_with('['), "Trino data is not an array");
+        let offset = raw.get().len() - trimmed.len() + 1;
         Ok(Self {
             source: RawSource::Raw(raw),
             offset,
@@ -146,7 +153,7 @@ impl Rows {
     /// `Box<RawValue>` buffer. Syntax is validated as rows are decoded.
     pub fn from_json_bytes(bytes: Vec<u8>) -> Result<Self> {
         let text = String::from_utf8(bytes).context("Trino segment is not valid UTF-8")?;
-        let trimmed = text.trim_start();
+        let trimmed = trim_json_start(&text);
         anyhow::ensure!(trimmed.starts_with('['), "Trino data is not an array");
         let offset = text.len() - trimmed.len() + 1;
         Ok(Self {
@@ -166,14 +173,15 @@ impl Rows {
         while source
             .as_bytes()
             .get(self.offset)
-            .is_some_and(u8::is_ascii_whitespace)
+            .copied()
+            .is_some_and(is_json_whitespace)
         {
             self.offset += 1;
         }
         if source.as_bytes().get(self.offset) == Some(&b']') {
             if self.validate_end {
                 anyhow::ensure!(
-                    source[self.offset + 1..].trim().is_empty(),
+                    trim_json_start(&source[self.offset + 1..]).is_empty(),
                     "Unexpected trailing Trino JSON data"
                 );
             }
@@ -189,7 +197,8 @@ impl Rows {
             while source
                 .as_bytes()
                 .get(self.offset)
-                .is_some_and(u8::is_ascii_whitespace)
+                .copied()
+                .is_some_and(is_json_whitespace)
             {
                 self.offset += 1;
             }
@@ -401,7 +410,15 @@ mod tests {
 
     #[test]
     fn from_json_bytes_rejects_malformed_row_separators() -> Result<()> {
-        for bad in ["[[1][2]]", "[[1],]", "[,]", "[[1]], [2]", "[[1]] extra"] {
+        for bad in [
+            "[[1][2]]",
+            "[[1],]",
+            "[,]",
+            "[[1]], [2]",
+            "[[1]] extra",
+            "[[1]]\u{00A0}",
+            "[[1]\x0c,[2]]",
+        ] {
             let mut rows = Rows::from_json_bytes(bad.as_bytes().to_vec())?;
             let mut outcome = Ok(());
             loop {
@@ -414,8 +431,12 @@ mod tests {
                     }
                 }
             }
-            assert!(outcome.is_err(), "expected error for malformed JSON {bad}");
+            assert!(
+                outcome.is_err(),
+                "expected error for malformed JSON {bad:?}"
+            );
         }
+        assert!(Rows::from_json_bytes("\u{00A0}[[1]]".as_bytes().to_vec()).is_err());
         let mut empty = Rows::from_json_bytes(b" [ ] ".to_vec())?;
         assert_eq!(empty.next(1, true)?, None);
         assert_eq!(empty.next(1, true)?, None);

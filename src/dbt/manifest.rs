@@ -406,7 +406,9 @@ fn parse_accepted_values(raw: &RawValue) -> Vec<Box<str>> {
             let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0));
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 let text = raw.get();
-                if let Some(s) = parse_json_str(raw) {
+                if text.starts_with('"') {
+                    let s =
+                        parse_json_str(raw).ok_or_else(|| de::Error::custom("invalid string"))?;
                     values.push(s.as_ref().into());
                 } else if matches!(text.as_bytes().first(), Some(b'{' | b'[')) {
                     let value: serde_json::Value =
@@ -437,29 +439,36 @@ fn push_json_key(out: &mut String, key: &str) {
     }
 }
 
-fn format_other_kwargs(entries: &[(&str, &RawValue)]) -> Option<Box<str>> {
+fn format_other_kwargs(entries: &mut [(&str, &RawValue)]) -> Option<Box<str>> {
+    entries.sort_by_key(|(key, _)| *key);
     let mut out = String::new();
     out.push('{');
-    for (index, (key, raw)) in entries.iter().enumerate() {
-        if index > 0 {
+    let mut written = 0usize;
+    for (key, raw) in entries.iter() {
+        let text = raw.get();
+        let formatted = if matches!(text.as_bytes().first(), Some(b'{' | b'['))
+            || (text.starts_with('"') && text.as_bytes().contains(&b'\\'))
+        {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+                continue;
+            };
+            Cow::Owned(value.to_string())
+        } else {
+            Cow::Borrowed(text)
+        };
+        if written > 0 {
             out.push(',');
         }
         push_json_key(&mut out, key);
         out.push(':');
-        let text = raw.get();
-        if matches!(text.as_bytes().first(), Some(b'{' | b'['))
-            || (text.starts_with('"') && text.as_bytes().contains(&b'\\'))
-        {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-                return None;
-            };
-            out.push_str(&value.to_string());
-        } else {
-            out.push_str(text);
-        }
+        out.push_str(&formatted);
+        written += 1;
         if out.len() >= MAX_JSON_FIELD_BYTES {
             return None;
         }
+    }
+    if written == 0 {
+        return None;
     }
     out.push('}');
     (out.len() <= MAX_JSON_FIELD_BYTES).then(|| out.into())
@@ -627,6 +636,9 @@ impl<'a> Builder<'a> {
         };
         let mut model_text = None;
         let mut others: Vec<(&str, &RawValue)> = Vec::new();
+        let mut other_index: Option<HashMap<&str, usize>> = None;
+        let mut other_min_bytes: usize = 1; // "{" + "}" minus one comma
+        let mut others_oversized = false;
         for (key, value) in &metadata.kwargs {
             match key.0.as_ref() {
                 "model" => model_text = parse_json_str(value),
@@ -635,16 +647,55 @@ impl<'a> Builder<'a> {
                 "to" => test.to_text = parse_json_str(value).map(|s| s.as_ref().into()),
                 "field" => test.field = parse_json_str(value).map(|s| s.as_ref().into()),
                 key => {
-                    if let Some((_, existing)) = others.iter_mut().find(|(k, _)| *k == key) {
+                    if others_oversized {
+                        continue;
+                    }
+                    let text = value.get();
+                    // Skip values that fail JSON decoding (e.g. lone surrogates),
+                    // matching serde_json::Value parsing without overwriting a prior valid entry.
+                    if (matches!(text.as_bytes().first(), Some(b'{' | b'['))
+                        || (text.starts_with('"') && text.as_bytes().contains(&b'\\')))
+                        && serde_json::from_str::<serde_json::Value>(text).is_err()
+                    {
+                        continue;
+                    }
+                    if let Some(index_map) = &mut other_index {
+                        if let Some(&idx) = index_map.get(key) {
+                            others[idx].1 = *value;
+                        } else {
+                            let idx = others.len();
+                            others.push((key, *value));
+                            index_map.insert(key, idx);
+                            other_min_bytes += key.len() + 5;
+                            if other_min_bytes > MAX_JSON_FIELD_BYTES {
+                                others_oversized = true;
+                                others.clear();
+                                other_index = None;
+                            }
+                        }
+                    } else if let Some((_, existing)) = others.iter_mut().find(|(k, _)| *k == key) {
                         *existing = *value;
                     } else {
                         others.push((key, *value));
+                        other_min_bytes += key.len() + 5;
+                        if other_min_bytes > MAX_JSON_FIELD_BYTES {
+                            others_oversized = true;
+                            others.clear();
+                        } else if others.len() == 16 {
+                            other_index = Some(
+                                others
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (k, _))| (*k, i))
+                                    .collect(),
+                            );
+                        }
                     }
                 }
             }
         }
-        if !others.is_empty() {
-            test.arguments = format_other_kwargs(&others);
+        if !others_oversized && !others.is_empty() {
+            test.arguments = format_other_kwargs(&mut others);
         }
         self.tests.push(PendingTest {
             test,
@@ -1163,5 +1214,63 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(reference(text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn test_kwargs_invalid_unicode_escape_and_oversized_kwargs() {
+        let manifest = r#"{
+            "metadata": {"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"},
+            "nodes": {
+                "model.p.m": {
+                    "unique_id": "model.p.m",
+                    "resource_type": "model",
+                    "name": "m",
+                    "schema": "s",
+                    "database": "d"
+                },
+                "test.p.t1": {
+                    "unique_id": "test.p.t1",
+                    "resource_type": "test",
+                    "name": "t1",
+                    "attached_node": "model.p.m",
+                    "column_name": "c",
+                    "test_metadata": {
+                        "name": "custom",
+                        "kwargs": {"good": true, "bad": "\uD800", "values": ["ok", "\uD800"]}
+                    }
+                }
+            }
+        }"#;
+        let index = super::parse(manifest.as_bytes()).expect("parse manifest");
+        assert_eq!(index.tests.len(), 1);
+        assert_eq!(index.tests[0].arguments.as_deref(), Some("{\"good\":true}"));
+        assert!(index.tests[0].values.is_empty());
+
+        let mut large_kwargs = String::from("{");
+        for i in 0..2000 {
+            if i > 0 {
+                large_kwargs.push(',');
+            }
+            large_kwargs.push_str(&format!("\"k{i}\":{i}"));
+        }
+        large_kwargs.push('}');
+        let oversized = format!(
+            r#"{{
+                "metadata": {{"dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json"}},
+                "nodes": {{
+                    "model.p.m": {{"unique_id": "model.p.m", "resource_type": "model", "name": "m", "schema": "s", "database": "d"}},
+                    "test.p.t2": {{
+                        "unique_id": "test.p.t2",
+                        "resource_type": "test",
+                        "name": "t2",
+                        "attached_node": "model.p.m",
+                        "test_metadata": {{"name": "custom", "kwargs": {large_kwargs}}}
+                    }}
+                }}
+            }}"#
+        );
+        let index = super::parse(oversized.as_bytes()).expect("parse oversized");
+        assert_eq!(index.tests.len(), 1);
+        assert!(index.tests[0].arguments.is_none());
     }
 }
