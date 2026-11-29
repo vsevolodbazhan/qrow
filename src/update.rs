@@ -37,7 +37,7 @@ const MAX_ASSET_BYTES: u64 = 1 << 30;
 /// The channel of this build. Only builds of the release workflow have one;
 /// other builds never check for updates.
 pub fn build_channel() -> Option<Channel> {
-    match env!("QROW_UPDATE_CHANNEL") {
+    match crate::build_info::UPDATE_CHANNEL {
         "stable" => Some(Channel::Stable),
         "nightly" => Some(Channel::Nightly),
         _ => None,

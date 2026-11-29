@@ -4,14 +4,14 @@ cd "$(dirname "$0")/../.."
 . scripts/core/preflight.sh
 qrow_require_commands uv thrift
 qrow_preflight_finish || exit 1
-thrift --gen rs -out src/connector vendor/TCLIService.thrift
+thrift --gen rs -out crates/qrow-thrift/src vendor/TCLIService.thrift
 # Thrift 0.24's Rust generator boxes union elements incorrectly and shadows a map.
 # Keep these narrowly scoped corrections reproducible alongside the pinned IDL.
 # Qrow is only a client, so also remove the server processor. The bindings then
 # build without the `server` feature of the thrift crate.
 uv run --locked python - <<'PY'
 from pathlib import Path
-p = Path('src/connector/t_c_l_i_service.rs')
+p = Path('crates/qrow-thrift/src/t_c_l_i_service.rs')
 s = p.read_text()
 assert s.count('val.push(Box::new(elem))') == 3
 assert s.count('Ok(val) => { val.insert(map_key_0, val); }') == 1

@@ -5579,6 +5579,9 @@ dependencies = [
  "parquet",
  "postcard",
  "proptest",
+ "qrow-build-info",
+ "qrow-test-support",
+ "qrow-thrift",
  "reqwest",
  "ring",
  "rustls",
@@ -5602,6 +5605,24 @@ dependencies = [
  "url",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "qrow-build-info"
+version = "0.6.0"
+
+[[package]]
+name = "qrow-test-support"
+version = "0.6.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "qrow-thrift"
+version = "0.6.0"
+dependencies = [
+ "thrift",
 ]
 
 [[package]]

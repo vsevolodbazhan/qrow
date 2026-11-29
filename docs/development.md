@@ -86,12 +86,12 @@ export RUSTC_WRAPPER=sccache
 export SCCACHE_CLIENT_SIDE=1
 ```
 
-sccache does not cache the crates that Cargo builds incrementally: the `qrow`
-crate and the crates in `vendor/`. It also does not cache procedural macros,
-build scripts, or links. In a different worktree, the crates that depend on
-these crates, or whose build inputs contain the worktree path, can miss the
-cache. In one measurement, a new worktree got 78% cache hits, and the first
-UI test build took 8.5 minutes instead of 11.5 minutes.
+sccache does not cache the crates that Cargo builds incrementally: the workspace
+crates (`qrow` and the crates in `crates/`). It also does not cache procedural macros,
+build scripts, or links. Dependency crates (including `vendor/`) build with
+`incremental = false` in dev profiles so sccache can cache them across worktrees. In a
+different worktree, crates whose build inputs contain the worktree path can miss the
+cache.
 
 Do not set one `CARGO_TARGET_DIR` for many worktrees. Cargo compares file
 times to find changed files, so a worktree can use the build of the `qrow`

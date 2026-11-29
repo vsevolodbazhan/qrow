@@ -1,11 +1,49 @@
-[package]
-name = "qrow"
+[workspace]
+members = [
+    ".",
+    "crates/qrow-build-info",
+    "crates/qrow-thrift",
+    "crates/qrow-test-support",
+]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
 version = "0.6.0"
 edition = "2024"
-description = "Desktop SQL workbench, written in Rust."
 license = "MIT"
 homepage = "https://qrow.dev"
 repository = "https://github.com/vsevolodbazhan/qrow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+bare_urls = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+large_stack_arrays = "warn"
+large_futures = "warn"
+needless_collect = "warn"
+redundant_clone = "warn"
+inefficient_to_string = "warn"
+
+[package]
+name = "qrow"
+version.workspace = true
+edition.workspace = true
+description = "Desktop SQL workbench, written in Rust."
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 # Qrow ships as release packages. crates.io ignores the patches in vendor/.
 publish = false
 default-run = "qrow"
@@ -26,6 +64,8 @@ required-features = ["ui"]
 embed-resource = "=3.0.11"
 
 [dependencies]
+qrow-build-info = { version = "=0.6.0", path = "crates/qrow-build-info" }
+qrow-thrift = { version = "=0.6.0", path = "crates/qrow-thrift" }
 anyhow = "1"
 async-channel = { version = "2", optional = true }
 gpui-kit = { version = "=0.6.6", features = ["tree-sitter"], optional = true }
@@ -83,6 +123,7 @@ oo7 = { version = "0.6", default-features = false, features = ["async-std", "nat
 futures-lite = "2"
 
 [dev-dependencies]
+qrow-test-support = { version = "=0.6.0", path = "crates/qrow-test-support" }
 # Signs synthetic release checksums with synthetic keys in update tests.
 minisign = "0.7"
 csv = "1"
@@ -181,26 +222,8 @@ opt-level = 3
 [profile.release.package.postcard]
 opt-level = 3
 
-[lints.rust]
-unsafe_code = "forbid"
-unused_must_use = "deny"
-
-[lints.rustdoc]
-broken_intra_doc_links = "deny"
-bare_urls = "warn"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-await_holding_lock = "deny"
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
-mem_forget = "deny"
-large_stack_arrays = "warn"
-large_futures = "warn"
-needless_collect = "warn"
-redundant_clone = "warn"
-inefficient_to_string = "warn"
+[lints]
+workspace = true
 
 [[bench]]
 name = "sql"

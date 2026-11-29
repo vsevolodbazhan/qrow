@@ -109,7 +109,7 @@ class CatalogTests(unittest.TestCase):
         coverage = catalog.SUITES["coverage"]
         self.assertEqual(coverage.steps[1].command, (
             "cargo", "llvm-cov", "--locked", "--no-default-features", "--lib", "--tests",
-            "--ignore-filename-regex", "src/connector/t_c_l_i_service.rs|tests/|src/bin/",
+            "--ignore-filename-regex", "crates/qrow-thrift/src/t_c_l_i_service.rs|tests/|src/bin/",
             "--fail-under-lines", "80", "--lcov", "--output-path", "{target}/coverage/core.lcov",
         ))
         self.assertEqual(coverage.steps[1].env, (("RUST_TEST_THREADS", "1"),))
@@ -167,6 +167,8 @@ class ChangeRuleTests(unittest.TestCase):
         rust = ["fmt", "clippy", "clippy-app", "rustdoc", "unit", "ui"]
         cases = {
             "src/ui.rs": rust,
+            "crates/qrow-build-info/src/lib.rs": rust,
+            "crates/qrow-thrift/Cargo.toml": [*rust, "policy", "deps"],
             "tests/ui/support.rs": rust,
             "tests/fixture/server/Blocking.java": [],
             "vendor/gpui-base/src/lib.rs": rust,

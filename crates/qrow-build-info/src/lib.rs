@@ -1,4 +1,4 @@
-//! Identity of the running build, reported by the About dialog.
+//! Identity of the running build, reported by the About dialog and updater.
 
 /// The package version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -6,11 +6,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The version shown to users. Release builds can include a channel label.
 pub const RELEASE_VERSION: &str = env!("QROW_RELEASE_VERSION");
 
+/// The release channel recorded at build time (`"stable"`, `"nightly"`, or `""`).
+pub const UPDATE_CHANNEL: &str = env!("QROW_UPDATE_CHANNEL");
+
 /// The short Git commit recorded at build time. Empty for a build made outside
 /// a checkout and without `QROW_COMMIT`.
 pub const COMMIT: &str = env!("QROW_COMMIT");
 
-/// The copyright holder of Qrow. Keep it equal to the [LICENSE](../LICENSE).
+/// The copyright holder of Qrow. Keep it equal to the root `LICENSE`.
 pub const COPYRIGHT: &str = "Copyright © 2026 Vsevolod Bazhan";
 
 /// The release version with its commit, for example

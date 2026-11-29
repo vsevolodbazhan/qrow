@@ -3,9 +3,7 @@ pub mod postgres;
 pub mod protocol;
 pub mod sasl;
 pub mod trino;
-#[allow(clippy::all)]
-#[rustfmt::skip]
-pub mod t_c_l_i_service;
+pub use qrow_thrift::t_c_l_i_service;
 
 use crate::model::{Batch, Column, Profile};
 use anyhow::Result;

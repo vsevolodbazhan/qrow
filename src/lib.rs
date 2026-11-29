@@ -2,7 +2,7 @@ pub mod activity;
 #[cfg(feature = "ui")]
 mod assets;
 pub mod assistant;
-pub mod build_info;
+pub use qrow_build_info as build_info;
 pub mod catalog;
 pub mod completion;
 pub mod connector;
@@ -23,3 +23,13 @@ pub mod tls;
 pub mod ui;
 pub mod update;
 pub mod worker;
+
+#[cfg(test)]
+mod build_info_tests {
+    #[test]
+    fn reexported_build_info_reports_version() {
+        assert!(!crate::build_info::VERSION.is_empty());
+        assert!(!crate::build_info::RELEASE_VERSION.is_empty());
+        assert!(crate::build_info::version_label().starts_with(crate::build_info::RELEASE_VERSION));
+    }
+}

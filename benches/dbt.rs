@@ -1,7 +1,6 @@
 //! The cost of dbt manifests: the parse, the saved index, a lookup, and a
 //! search. Reports medians and fails on gross regressions.
-#[path = "../tests/support/dbt_manifest.rs"]
-mod dbt_manifest;
+use qrow_test_support::dbt_manifest;
 
 use std::{hint::black_box, time::Instant};
 

@@ -168,7 +168,7 @@ def nextest(expression, *arguments):
 
 PYTHON = "{python}"  # Replaced with the interpreter that runs qtest.
 
-CLIPPY_CORE = Step(("cargo", "clippy", "--locked", "--no-default-features", "--all-targets", "--", "-D", "warnings"))
+CLIPPY_CORE = Step(("cargo", "clippy", "--locked", "--workspace", "--no-default-features", "--all-targets", "--", "-D", "warnings"))
 # GPUI's test support for the UI and E2E test targets lives behind the ui-test feature.
 UI_TEST_FEATURE = ("--features", "ui-test")
 CLIPPY_APP = Step(("cargo", "clippy", "--locked", *UI_TEST_FEATURE, "--all-targets", "--", "-D", "warnings"))
@@ -210,7 +210,7 @@ def suites_for_platform(system):
             Suite("clippy", "Clippy for the core library.", ("cargo",), (CLIPPY_CORE,)),
             Suite("clippy-app", "Clippy for the application with all features.", APP, (clippy_app,)),
             Suite("rustdoc", "Rust API documentation without warnings.", ("cargo",),
-                  (Step(("cargo", "doc", "--locked", "--no-default-features", "--no-deps"),
+                  (Step(("cargo", "doc", "--locked", "--workspace", "--no-default-features", "--no-deps"),
                         env=(("RUSTDOCFLAGS", "-D warnings"),)),)),
             Suite("app-unit", "Application unit tests and doctests; portable core tests run in coverage.",
                   (*APP, "cargo-nextest"),
@@ -227,7 +227,7 @@ def suites_for_platform(system):
             Suite("coverage", "Core line coverage with an 80% floor.", ("cargo", "cargo-llvm-cov"),
                   (Step(("mkdir", "-p", "{target}/coverage")),
                    Step(("cargo", "llvm-cov", "--locked", "--no-default-features", "--lib", "--tests",
-                         "--ignore-filename-regex", "src/connector/t_c_l_i_service.rs|tests/|src/bin/",
+                         "--ignore-filename-regex", "crates/qrow-thrift/src/t_c_l_i_service.rs|tests/|src/bin/",
                          "--fail-under-lines", "80", "--lcov", "--output-path", "{target}/coverage/core.lcov"),
                         env=(("RUST_TEST_THREADS", "1"),)),
                   )),
@@ -371,14 +371,14 @@ GROUPS = {
 }
 
 # Changed paths select suites for `qtest run --changed` and the hooks.
-RUST_PATHS = (r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|build\.rs|src/|tests/(?!fixture/)|benches/|vendor/"
+RUST_PATHS = (r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|build\.rs|crates/|src/|tests/(?!fixture/)|benches/|vendor/"
               r"|\.cargo/config\.toml$|themes/|assets/(app-icons|connection-type-icons)/|\.config/nextest\.toml$)")
 RUST_SUITES = ("fmt", "clippy", "clippy-app", "rustdoc", "unit", "ui")
 CHANGE_RULES = (
     (RUST_PATHS, RUST_SUITES),
-    (r"^(Cargo\.toml|Cargo\.lock|deny\.toml|dependency-reviews\.toml|scripts/core/policy\.py|\.github/(workflows|actions)/)",
+    (r"^(Cargo\.toml|crates/[^/]+/Cargo\.toml|Cargo\.lock|deny\.toml|dependency-reviews\.toml|scripts/core/policy\.py|\.github/(workflows|actions)/)",
      ("policy",)),
-    (r"^(Cargo\.toml|Cargo\.lock|deny\.toml|dependency-reviews\.toml)", ("deps",)),
+    (r"^(Cargo\.toml|crates/[^/]+/Cargo\.toml|Cargo\.lock|deny\.toml|dependency-reviews\.toml)", ("deps",)),
     # The scripts suite also lints the Python and shell helpers of the desktop driver and the website scripts.
     (r"^(\.githooks/|\.github/(workflows|actions)/|pyproject\.toml$|uv\.lock$|scripts/|qtest(?:\.cmd)?$|docs/testing\.md$"
      r"|tests/desktop/[^/]+\.(py|sh)$|website/[^/]+\.sh$)",

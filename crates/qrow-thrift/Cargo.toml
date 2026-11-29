@@ -1,0 +1,14 @@
+[package]
+name = "qrow-thrift"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+thrift = { version = "0.24", default-features = false }
+
+[lints]
+workspace = true
