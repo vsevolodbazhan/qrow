@@ -24,6 +24,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct Http {
     pub transport: Arc<Transport>,
+    runtime: Arc<Runtime>,
     requests: Mutex<Requests>,
     peer: Mutex<Option<SocketAddr>>,
     pub statement: Url,
@@ -107,12 +108,14 @@ impl Http {
             }
             secret => secret,
         };
+        let runtime = Arc::new(Runtime::new()?);
         let http = Self {
             requests: Mutex::new(Requests {
                 scope,
                 client: Some(client),
-                runtime: Some(Arc::new(Runtime::new()?)),
+                runtime: Some(runtime.clone()),
             }),
+            runtime,
             transport,
             peer: Mutex::default(),
             statement,
@@ -139,15 +142,15 @@ impl Http {
         allowance: Arc<crate::export::budget::Allowance>,
         external: Option<Arc<AtomicBool>>,
     ) -> super::segment_download::Control {
-        super::segment_download::Control {
-            scope: cancel.requests.clone(),
-            requested: cancel.requested.clone(),
+        super::segment_download::Control::new(
+            cancel.requests.clone(),
+            cancel.requested.clone(),
             external,
             allowance,
-            trust: self.trust.clone(),
-            timeout: self.timeout,
-            threads: cancel.threads.clone(),
-        }
+            self.trust.clone(),
+            self.timeout,
+            cancel.threads.clone(),
+        )
     }
 
     pub fn disable_authentication(&self) {
@@ -166,11 +169,10 @@ impl Http {
             &self.trust,
             allowance,
         )?;
-        let runtime = Arc::new(Runtime::new()?);
         *self.requests.lock_unpoisoned() = Requests {
             scope: scope.clone(),
             client: Some(client),
-            runtime: Some(runtime),
+            runtime: Some(self.runtime.clone()),
         };
         Ok(scope)
     }
@@ -261,6 +263,8 @@ impl Http {
             }),
             _ => None,
         };
+        let can_retry = authenticate && matches!(self.secret, Secret::External(_));
+        let mut request = Some(request);
         // Rebuild only after an explicit rejection. A network error returns at
         // once because repeating a submission could execute SQL twice.
         for attempt in 0..=2 {
@@ -275,7 +279,14 @@ impl Http {
                 *self.cleanup_token.lock_unpoisoned() =
                     Some(zeroize::Zeroizing::new(token.as_str().to_owned()));
             }
-            let mut current = request.try_clone().context("Cannot retry Trino request")?;
+            let mut current = if can_retry {
+                request
+                    .as_ref()
+                    .and_then(|req| req.try_clone())
+                    .context("Cannot retry Trino request")?
+            } else {
+                request.take().context("Cannot retry Trino request")?
+            };
             if let Some(token) = &token {
                 current = current.bearer_auth(token.as_str());
             }
@@ -366,12 +377,16 @@ impl Http {
                 "Trino response exceeds 16 MiB"
             );
         }
+        let initial_cap = response
+            .content_length()
+            .map(|len| (len as usize).min(MAX_RESPONSE_BYTES))
+            .unwrap_or(0);
         let bytes = requests
             .runtime
             .as_ref()
             .context("Trino operation is closed")?
             .block_on(requests.scope.run(async {
-                let mut bytes = Vec::new();
+                let mut bytes = Vec::with_capacity(initial_cap);
                 while let Some(chunk) = response
                     .chunk()
                     .await
@@ -438,7 +453,6 @@ impl Http {
             builder = builder.use_preconfigured_tls((*self.trust.client_config()?).clone());
         }
         let client = builder.build()?;
-        let runtime = Runtime::new()?;
         let mut request = client
             .request(method, url.clone())
             .headers(headers.request()?)
@@ -455,7 +469,7 @@ impl Http {
         let remaining = deadline.saturating_duration_since(Instant::now());
         anyhow::ensure!(!remaining.is_zero(), "Trino cleanup deadline expired");
         let request = request.timeout(remaining);
-        runtime.block_on(transport.run(async {
+        self.runtime.block_on(transport.run(async {
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
                 request.send().await.map_err(|error| {
                     anyhow::Error::new(error.without_url()).context("Trino cleanup request failed")
@@ -481,9 +495,6 @@ const MAX_HEADER_STATE: usize = 256 * 1024;
 const MAX_REQUEST_HEADERS: usize = 512 * 1024;
 const MAX_HEADER_ENTRIES: usize = 1024;
 
-fn encode(text: &str) -> String {
-    form_urlencoded::byte_serialize(text.as_bytes()).collect()
-}
 fn decode(text: &str, limit: usize) -> Result<String> {
     anyhow::ensure!(
         text.len() <= limit * 3,
@@ -592,36 +603,28 @@ impl SessionHeaders {
             ("x-trino-role", &self.roles),
             ("x-trino-prepared-statement", &self.prepared),
         ] {
-            let size = map
-                .iter()
-                .map(|(key, value)| {
-                    form_urlencoded::byte_serialize(key.as_bytes())
-                        .map(str::len)
-                        .sum::<usize>()
-                        + 1
-                        + form_urlencoded::byte_serialize(value.as_bytes())
-                            .map(str::len)
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-                + map.len().saturating_sub(1);
-            total += size;
-            anyhow::ensure!(
-                total <= MAX_REQUEST_HEADERS,
-                "Trino request session headers exceed 512 KiB"
-            );
-            let mut value = String::with_capacity(size);
+            if map.is_empty() {
+                continue;
+            }
+            let mut value = String::new();
             for (key, item) in map {
                 if !value.is_empty() {
                     value.push(',');
                 }
-                value.push_str(&encode(key));
+                for chunk in form_urlencoded::byte_serialize(key.as_bytes()) {
+                    value.push_str(chunk);
+                }
                 value.push('=');
-                value.push_str(&encode(item));
+                for chunk in form_urlencoded::byte_serialize(item.as_bytes()) {
+                    value.push_str(chunk);
+                }
+                anyhow::ensure!(
+                    total.saturating_add(value.len()) <= MAX_REQUEST_HEADERS,
+                    "Trino request session headers exceed 512 KiB"
+                );
             }
-            if !value.is_empty() {
-                headers.insert(name, HeaderValue::from_str(&value)?);
-            }
+            total += value.len();
+            headers.insert(name, HeaderValue::from_str(&value)?);
         }
         Ok(headers)
     }
@@ -631,6 +634,23 @@ impl SessionHeaders {
             headers.values().map(HeaderValue::len).sum::<usize>() <= MAX_REQUEST_HEADERS,
             "Trino response headers exceed 512 KiB"
         );
+        const MUTATION_HEADERS: [&str; 9] = [
+            "x-trino-set-catalog",
+            "x-trino-set-schema",
+            "x-trino-set-session",
+            "x-trino-set-role",
+            "x-trino-added-prepare",
+            "x-trino-clear-session",
+            "x-trino-deallocated-prepare",
+            "x-trino-started-transaction-id",
+            "x-trino-clear-transaction-id",
+        ];
+        if !MUTATION_HEADERS
+            .iter()
+            .any(|name| headers.contains_key(*name))
+        {
+            return Ok(());
+        }
         let mut candidate = self.clone();
         for (name, target) in [
             ("x-trino-set-catalog", &mut candidate.catalog),

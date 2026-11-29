@@ -13,7 +13,7 @@ use reqwest::{
 };
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -28,8 +28,49 @@ pub(super) struct Control {
     pub trust: Trust,
     pub timeout: Duration,
     pub threads: Arc<super::segment_threads::Threads>,
+    runtime: Arc<OnceLock<Arc<Runtime>>>,
+    client: Arc<OnceLock<Client>>,
 }
 impl Control {
+    pub fn new(
+        scope: Arc<Transport>,
+        requested: Arc<AtomicBool>,
+        external: Option<Arc<AtomicBool>>,
+        allowance: Arc<budget::Allowance>,
+        trust: Trust,
+        timeout: Duration,
+        threads: Arc<super::segment_threads::Threads>,
+    ) -> Self {
+        Self {
+            scope,
+            requested,
+            external,
+            allowance,
+            trust,
+            timeout,
+            threads,
+            runtime: Arc::new(OnceLock::new()),
+            client: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn runtime(&self) -> Result<Arc<Runtime>> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime.clone());
+        }
+        let created = Arc::new(Runtime::new()?);
+        let _ = self.runtime.set(created);
+        Ok(self.runtime.get().expect("initialized runtime").clone())
+    }
+
+    fn pooled_client(&self) -> Result<Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let created = self.client()?;
+        let _ = self.client.set(created);
+        Ok(self.client.get().expect("initialized client").clone())
+    }
     pub fn check(&self) -> Result<()> {
         ensure!(
             !self.scope.is_closed()
@@ -117,9 +158,8 @@ impl Control {
             wire
         };
         self.check().map_err(Failure::terminal)?;
-        let value = serde_json::from_slice(&bytes)
+        let rows = raw::Rows::from_json_bytes(bytes)
             .map_err(|_| Failure::terminal(anyhow::anyhow!("Invalid Trino segment JSON")))?;
-        let rows = raw::Rows::new(value).map_err(Failure::terminal)?;
         Ok(Decoded {
             rows,
             _allowance: self.allowance.clone(),
@@ -134,8 +174,8 @@ impl Control {
         spec: &Spec,
         deadline: Instant,
     ) -> std::result::Result<Vec<u8>, Failure> {
-        let runtime = Runtime::new().map_err(Failure::terminal)?;
-        let client = self.client().map_err(Failure::terminal)?;
+        let runtime = self.runtime().map_err(Failure::terminal)?;
+        let client = self.pooled_client().map_err(Failure::terminal)?;
         runtime
             .block_on(self.scope.run(async {
                 let result = async {

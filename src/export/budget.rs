@@ -174,6 +174,43 @@ impl Allocation {
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Adjusts an allowance-backed allocation in place without double-charging
+    /// the old and new capacities simultaneously.
+    pub(super) fn resize(&mut self, new_bytes: usize) -> io::Result<()> {
+        let Some(allowance) = &self.allowance else {
+            return Err(io::Error::other("Cannot resize a global allocation."));
+        };
+        if new_bytes == self.bytes {
+            return Ok(());
+        }
+        if new_bytes < self.bytes {
+            let delta = self.bytes - new_bytes;
+            allowance.used.fetch_sub(delta, Ordering::Release);
+            self.bytes = new_bytes;
+            return Ok(());
+        }
+        let delta = new_bytes - self.bytes;
+        let mut used = allowance.used.load(Ordering::Acquire);
+        loop {
+            if delta > allowance.limit.saturating_sub(used) {
+                return Err(io::Error::other(
+                    "This export exceeds its working memory limit.",
+                ));
+            }
+            match allowance.used.compare_exchange_weak(
+                used,
+                used + delta,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
+        }
+        self.bytes = new_bytes;
+        Ok(())
+    }
 }
 
 impl Drop for Allowance {

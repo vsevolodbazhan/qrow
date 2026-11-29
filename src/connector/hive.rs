@@ -994,7 +994,11 @@ fn decode_columns_limited(
             }};
         }
         match column {
-            TColumn::BoolVal(c) => append!(c, |v: bool| v.to_string()),
+            TColumn::BoolVal(c) => append!(c, |v: bool| if v {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }),
             TColumn::ByteVal(c) => append!(c, |v: i8| integer_text(i64::from(v))),
             TColumn::I16Val(c) => append!(c, |v: i16| integer_text(i64::from(v))),
             TColumn::I32Val(c) => append!(c, |v: i32| integer_text(i64::from(v))),
@@ -1004,18 +1008,23 @@ fn decode_columns_limited(
                 append!(c, |_| texts.next().unwrap_or_default())
             }
             TColumn::StringVal(c) => append!(c, |v| v),
-            TColumn::BinaryVal(c) => append!(c, |v: Vec<u8>| {
-                use std::fmt::Write;
-                let mut out = String::with_capacity(2 + v.len() * 2);
-                out.push_str("0x");
-                for b in v {
-                    let _ = write!(out, "{b:02x}");
-                }
-                out
-            }),
+            TColumn::BinaryVal(c) => append!(c, hex_encode),
         }
     }
     Ok(rows)
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+fn hex_encode(bytes: Vec<u8>) -> String {
+    let mut out = Vec::with_capacity(2 + bytes.len() * 2);
+    out.extend_from_slice(b"0x");
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    // All bytes are valid ASCII hex digits.
+    String::from_utf8(out).expect("hex digits are valid UTF-8")
 }
 
 // Preflight integer storage without formatting each value twice.
@@ -1030,10 +1039,24 @@ fn integer_length(value: i64) -> usize {
 }
 
 fn integer_text(value: i64) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(integer_length(value));
-    write!(&mut text, "{value}").expect("Writing an integer to a String cannot fail");
-    text
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut mag = value.unsigned_abs();
+    if mag == 0 {
+        return "0".to_owned();
+    }
+    while mag > 0 {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if value < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    std::str::from_utf8(&buf[i..])
+        .expect("ASCII digits are valid UTF-8")
+        .to_owned()
 }
 
 fn is_null(nulls: &[u8], index: usize) -> bool {

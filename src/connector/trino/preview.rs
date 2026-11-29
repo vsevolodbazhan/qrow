@@ -6,10 +6,17 @@ use std::{
     io::{BufWriter, Write},
 };
 
+const READ_BUFFER_BYTES: usize = 64 * 1024;
+
 pub(super) struct Prefix {
     writer: BufWriter<File>,
     reader: File,
     offset: u64,
+    written: u64,
+    dirty: bool,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
     rows: usize,
     consumed: usize,
     bytes: usize,
@@ -21,8 +28,13 @@ impl Prefix {
         let file = tempfile::tempfile()?;
         Ok(Self {
             reader: file.try_clone()?,
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(READ_BUFFER_BYTES, file),
             offset: 0,
+            written: 0,
+            dirty: false,
+            buf: Vec::new(),
+            pos: 0,
+            filled: 0,
             rows: 0,
             consumed: 0,
             bytes: 0,
@@ -44,15 +56,21 @@ impl Prefix {
             return Ok(());
         }
         self.writer.write_all(&(row.len() as u64).to_le_bytes())?;
+        self.written += 8;
         for value in row {
             match value {
-                None => self.writer.write_all(&u64::MAX.to_le_bytes())?,
+                None => {
+                    self.writer.write_all(&u64::MAX.to_le_bytes())?;
+                    self.written += 8;
+                }
                 Some(value) => {
                     self.writer.write_all(&(value.len() as u64).to_le_bytes())?;
                     self.writer.write_all(value.as_bytes())?;
+                    self.written += 8 + value.len() as u64;
                 }
             }
         }
+        self.dirty = true;
         self.rows += 1;
         self.bytes += bytes;
         Ok(())
@@ -62,7 +80,10 @@ impl Prefix {
         if self.available() == 0 {
             return Ok(None);
         }
-        self.writer.flush()?;
+        if self.dirty {
+            self.writer.flush()?;
+            self.dirty = false;
+        }
         let mut size = [0; 8];
         self.read(&mut size)?;
         anyhow::ensure!(
@@ -89,27 +110,53 @@ impl Prefix {
         Ok(Some(row))
     }
 
-    fn read(&mut self, bytes: &mut [u8]) -> Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.reader.read_exact_at(bytes, self.offset)?;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileExt;
-            let mut read = 0;
-            while read < bytes.len() {
-                let count = self
-                    .reader
-                    .seek_read(&mut bytes[read..], self.offset + read as u64)?;
-                anyhow::ensure!(count > 0, "Incomplete Trino preview record");
-                read += count;
+    fn read(&mut self, mut out: &mut [u8]) -> Result<()> {
+        while !out.is_empty() {
+            let avail = self.filled - self.pos;
+            if avail > 0 {
+                let take = avail.min(out.len());
+                out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                out = &mut out[take..];
+                continue;
             }
+            if out.len() >= READ_BUFFER_BYTES {
+                read_raw(&self.reader, self.offset, out)?;
+                self.offset += out.len() as u64;
+                return Ok(());
+            }
+            let remaining = self.written.saturating_sub(self.offset) as usize;
+            let to_read = remaining.min(READ_BUFFER_BYTES);
+            anyhow::ensure!(to_read > 0, "Incomplete Trino preview record");
+            if self.buf.len() < to_read {
+                self.buf.resize(READ_BUFFER_BYTES, 0);
+            }
+            read_raw(&self.reader, self.offset, &mut self.buf[..to_read])?;
+            self.offset += to_read as u64;
+            self.pos = 0;
+            self.filled = to_read;
         }
-        self.offset += bytes.len() as u64;
         Ok(())
     }
+}
+
+fn read_raw(reader: &File, offset: u64, bytes: &mut [u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        reader.read_exact_at(bytes, offset)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut read = 0;
+        while read < bytes.len() {
+            let count = reader.seek_read(&mut bytes[read..], offset + read as u64)?;
+            anyhow::ensure!(count > 0, "Incomplete Trino preview record");
+            read += count;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

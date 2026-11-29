@@ -104,9 +104,24 @@ pub(super) fn columns(raw: &RawValue) -> Result<Vec<Column>> {
     Ok(columns)
 }
 
+enum RawSource {
+    Raw(Box<RawValue>),
+    Owned(String),
+}
+
+impl RawSource {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Raw(raw) => raw.get(),
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+}
+
 pub(super) struct Rows {
-    raw: Box<RawValue>,
+    source: RawSource,
     offset: usize,
+    validate_end: bool,
 }
 
 impl Rows {
@@ -116,11 +131,29 @@ impl Rows {
             "Trino data is not an array"
         );
         let offset = raw.get().find('[').unwrap() + 1;
-        Ok(Self { raw, offset })
+        Ok(Self {
+            source: RawSource::Raw(raw),
+            offset,
+            validate_end: false,
+        })
+    }
+
+    /// Takes ownership of a JSON array payload without copying it into a second
+    /// `Box<RawValue>` buffer. Syntax is validated as rows are decoded.
+    pub fn from_json_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let text = String::from_utf8(bytes).context("Trino segment is not valid UTF-8")?;
+        let trimmed = text.trim_start();
+        anyhow::ensure!(trimmed.starts_with('['), "Trino data is not an array");
+        let offset = text.len() - trimmed.len() + 1;
+        Ok(Self {
+            source: RawSource::Owned(text),
+            offset,
+            validate_end: true,
+        })
     }
 
     pub fn next(&mut self, width: usize, direct: bool) -> Result<Option<Row>> {
-        let source = self.raw.get();
+        let source = self.source.as_str();
         while source
             .as_bytes()
             .get(self.offset)
@@ -139,6 +172,12 @@ impl Rows {
             self.offset += 1;
         }
         if source.as_bytes().get(self.offset) == Some(&b']') {
+            if self.validate_end {
+                anyhow::ensure!(
+                    source[self.offset + 1..].trim().is_empty(),
+                    "Unexpected trailing Trino JSON data"
+                );
+            }
             return Ok(None);
         }
         let mut sequence =
@@ -181,16 +220,33 @@ impl<'de> Visitor<'de> for RowSeed {
             let value = if value == "null" {
                 None
             } else if value.starts_with('"') {
-                let mut deserializer = serde_json::Deserializer::from_str(value);
-                let value = de::Deserializer::deserialize_str(
-                    &mut deserializer,
-                    CellText {
-                        direct: self.direct,
-                        remaining: budget::MAX_ROW_BYTES.saturating_sub(bytes),
-                    },
-                )
-                .map_err(de::Error::custom)?;
-                Some(value)
+                let inner = &value[1..value.len() - 1];
+                let remaining = budget::MAX_ROW_BYTES.saturating_sub(bytes);
+                let decoded = if !inner.as_bytes().contains(&b'\\') {
+                    // Fast path for unescaped JSON strings: validate bounds directly
+                    // without spawning a third serde_json::Deserializer.
+                    if self.direct && inner.len() > budget::MAX_CELL_BYTES {
+                        return Err(de::Error::custom("Trino export cell exceeds 8 MiB"));
+                    }
+                    if self.direct && inner.len() > remaining {
+                        return Err(de::Error::custom("Trino export row exceeds 16 MiB"));
+                    }
+                    if inner.len() > budget::MAX_ROW_BYTES {
+                        return Err(de::Error::custom("Trino cell exceeds 16 MiB"));
+                    }
+                    inner.to_owned()
+                } else {
+                    let mut deserializer = serde_json::Deserializer::from_str(value);
+                    de::Deserializer::deserialize_str(
+                        &mut deserializer,
+                        CellText {
+                            direct: self.direct,
+                            remaining,
+                        },
+                    )
+                    .map_err(de::Error::custom)?
+                };
+                Some(decoded)
             } else {
                 if self.direct && value.len() > budget::MAX_CELL_BYTES {
                     return Err(de::Error::custom("Trino export cell exceeds 8 MiB"));

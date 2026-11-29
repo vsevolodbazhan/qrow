@@ -16,7 +16,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::{ChannelBinding, TlsConnect, TlsStream};
@@ -262,6 +262,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Interruptible<S> {
     }
 }
 
+const WIRE_BUFFER_BYTES: usize = 64 * 1024;
+
 pub(super) struct Wire<S> {
     stream: S,
     limit: Arc<AtomicUsize>,
@@ -271,6 +273,9 @@ pub(super) struct Wire<S> {
     body: usize,
     failed: bool,
     boundary: Arc<AtomicBool>,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
 }
 
 impl<S> Wire<S> {
@@ -293,7 +298,16 @@ impl<S> Wire<S> {
             body: 0,
             failed: false,
             boundary,
+            buf: Vec::new(),
+            pos: 0,
+            filled: 0,
         }
+    }
+
+    fn update_boundary(&self) {
+        let at_boundary =
+            self.pos == self.filled && (self.received == 0 || (self.sent == 5 && self.body == 0));
+        self.boundary.store(at_boundary, Ordering::SeqCst);
     }
 }
 
@@ -313,69 +327,109 @@ impl<S: AsyncRead + Unpin> AsyncRead for Wire<S> {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if this.sent == 5 && this.body == 0 {
-            this.sent = 0;
-            this.received = 0;
-        }
-        while this.received < 5 {
-            let mut input = ReadBuf::new(&mut this.header[this.received..]);
-            ready!(Pin::new(&mut this.stream).poll_read(cx, &mut input))?;
-            let count = input.filled().len();
-            if count == 0 {
-                return Poll::Ready(if this.received == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Truncated Postgres message header",
-                    ))
-                });
-            }
-            this.received += count;
-            this.boundary.store(false, Ordering::SeqCst);
-            if this.received == 5 {
-                let length = u32::from_be_bytes(this.header[1..].try_into().unwrap()) as usize;
-                let mut limit = this.limit.load(Ordering::SeqCst);
-                if limit == EXPORT_FRAME_BYTES
-                    && matches!(this.header[0], b'E' | b'N' | b'R' | b'S' | b'A')
-                {
-                    limit = 1024 * 1024;
-                }
-                if length < 4 || length.saturating_add(1) > limit {
-                    this.failed = true;
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Postgres message exceeds the transport limit",
-                    )));
-                }
-                this.body = length - 4;
-            }
-        }
-        if this.sent < 5 {
-            let count = (5 - this.sent).min(output.remaining());
-            output.put_slice(&this.header[this.sent..this.sent + count]);
-            this.sent += count;
+        let initial_filled = output.filled().len();
+        loop {
             if this.sent == 5 && this.body == 0 {
-                this.boundary.store(true, Ordering::SeqCst);
+                this.sent = 0;
+                this.received = 0;
             }
-            return Poll::Ready(Ok(()));
+            if this.received < 5 {
+                let avail = this.filled - this.pos;
+                if avail > 0 {
+                    let take = (5 - this.received).min(avail);
+                    this.header[this.received..this.received + take]
+                        .copy_from_slice(&this.buf[this.pos..this.pos + take]);
+                    this.pos += take;
+                    this.received += take;
+                    if this.received == 5 {
+                        let length =
+                            u32::from_be_bytes(this.header[1..].try_into().unwrap()) as usize;
+                        let mut limit = this.limit.load(Ordering::SeqCst);
+                        if limit == EXPORT_FRAME_BYTES
+                            && matches!(this.header[0], b'E' | b'N' | b'R' | b'S' | b'A')
+                        {
+                            limit = 1024 * 1024;
+                        }
+                        if length < 4 || length.saturating_add(1) > limit {
+                            this.failed = true;
+                            this.update_boundary();
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Postgres message exceeds the transport limit",
+                            )));
+                        }
+                        this.body = length - 4;
+                    }
+                    continue;
+                }
+            } else if this.sent < 5 {
+                let count = (5 - this.sent).min(output.remaining());
+                output.put_slice(&this.header[this.sent..this.sent + count]);
+                this.sent += count;
+                if output.remaining() == 0 {
+                    this.update_boundary();
+                    return Poll::Ready(Ok(()));
+                }
+                continue;
+            } else if this.body > 0 {
+                let avail = this.filled - this.pos;
+                if avail > 0 {
+                    let count = this.body.min(avail).min(output.remaining());
+                    output.put_slice(&this.buf[this.pos..this.pos + count]);
+                    this.pos += count;
+                    this.body -= count;
+                    if output.remaining() == 0 {
+                        this.update_boundary();
+                        return Poll::Ready(Ok(()));
+                    }
+                    continue;
+                }
+            }
+
+            // Internal buffer is empty. If we already delivered validated bytes
+            // to `output`, return them now rather than blocking on the socket.
+            if output.filled().len() > initial_filled {
+                this.update_boundary();
+                return Poll::Ready(Ok(()));
+            }
+            if this.buf.is_empty() {
+                this.buf.resize(WIRE_BUFFER_BYTES, 0);
+            }
+            this.pos = 0;
+            this.filled = 0;
+            let mut input = ReadBuf::new(&mut this.buf);
+            match Pin::new(&mut this.stream).poll_read(cx, &mut input) {
+                Poll::Pending => {
+                    this.update_boundary();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => {
+                    this.update_boundary();
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(())) => {
+                    let count = input.filled().len();
+                    if count == 0 {
+                        this.update_boundary();
+                        return Poll::Ready(if this.received == 0 {
+                            Ok(())
+                        } else if this.received < 5 {
+                            Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "Truncated Postgres message header",
+                            ))
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "Truncated Postgres message body",
+                            ))
+                        });
+                    }
+                    this.filled = count;
+                    this.boundary.store(false, Ordering::SeqCst);
+                }
+            }
         }
-        let count = this.body.min(output.remaining()).min(8192);
-        let mut input = ReadBuf::new(output.initialize_unfilled_to(count));
-        ready!(Pin::new(&mut this.stream).poll_read(cx, &mut input))?;
-        let count = input.filled().len();
-        if count == 0 && this.body > 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Truncated Postgres message body",
-            )));
-        }
-        output.advance(count);
-        this.body -= count;
-        if this.body == 0 {
-            this.boundary.store(true, Ordering::SeqCst);
-        }
-        Poll::Ready(Ok(()))
     }
 }
 
@@ -533,11 +587,10 @@ mod tests {
             let limit = Arc::new(AtomicUsize::new(30000));
             let mut wire = Wire::new(client, limit.clone());
             let mut out = vec![0; 32768];
-            assert_eq!(wire.read(&mut out).await.unwrap(), 5);
-            let mut remaining = 20000;
+            let mut remaining = 20005;
             while remaining > 0 {
                 let count = wire.read(&mut out).await.unwrap();
-                assert!(count <= 8192);
+                assert!(count > 0 && count <= WIRE_BUFFER_BYTES);
                 remaining -= count;
             }
             limit.store(16, Ordering::SeqCst);

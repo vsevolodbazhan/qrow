@@ -218,6 +218,12 @@ pub trait Session: Send {
     fn result_limited(&self) -> bool {
         false
     }
+    /// Wait up to `timeout` after a `QueryState::Running` poll, then poll once.
+    /// Connectors backed by local channels/condvars override this to wake immediately.
+    fn wait_poll(&mut self, timeout: Duration) -> Result<QueryState> {
+        thread::sleep(timeout);
+        self.poll()
+    }
     fn close_operation(&mut self) -> Result<()>;
     /// Start maintenance SQL without replacing the user's result cursor.
     fn execute_keep_alive(&mut self, sql: &str) -> Result<Arc<dyn Cancellation>>;
@@ -225,8 +231,14 @@ pub trait Session: Send {
     fn close(&mut self) -> Result<()>;
 }
 
-/// The time between two status requests for a running operation.
+/// The maximum time between two status requests for a running operation.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Starting backoff interval for polling connectors before ramping up to [`POLL_INTERVAL`].
+pub const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+pub(crate) fn next_poll_interval(current: Duration) -> Duration {
+    current.saturating_mul(2).min(POLL_INTERVAL)
+}
 
 /// How an operation ended.
 #[derive(Debug, PartialEq)]
@@ -235,24 +247,44 @@ pub enum Completion {
     Cancelled,
 }
 
-/// Asks for the status of the current operation every [`POLL_INTERVAL`]
-/// until it ends. Fails when `deadline` passes first.
+/// Polls the current operation with short exponential backoff up to
+/// [`POLL_INTERVAL`] until it ends. Fails when `deadline` passes first.
 pub fn wait_for_completion<S: Session + ?Sized>(
     session: &mut S,
     deadline: Option<Instant>,
 ) -> Result<Completion> {
+    let mut state = session.poll()?;
+    let mut interval = INITIAL_POLL_INTERVAL;
     loop {
-        match session.poll()? {
+        match state {
             QueryState::Finished { has_results } => {
                 return Ok(Completion::Finished { has_results });
             }
             QueryState::Cancelled => return Ok(Completion::Cancelled),
-            QueryState::Running | QueryState::Streaming { .. } => {
-                anyhow::ensure!(
-                    deadline.is_none_or(|deadline| Instant::now() < deadline),
-                    "The operation did not end in time"
-                );
-                thread::sleep(POLL_INTERVAL);
+            QueryState::Running => {
+                let wait = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        anyhow::ensure!(!remaining.is_zero(), "The operation did not end in time");
+                        interval.min(remaining)
+                    }
+                    None => interval,
+                };
+                state = session.wait_poll(wait)?;
+                interval = next_poll_interval(interval);
+            }
+            QueryState::Streaming { .. } => {
+                let wait = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        anyhow::ensure!(!remaining.is_zero(), "The operation did not end in time");
+                        interval.min(remaining)
+                    }
+                    None => interval,
+                };
+                thread::sleep(wait);
+                state = session.poll()?;
+                interval = next_poll_interval(interval);
             }
         }
     }
@@ -264,14 +296,24 @@ pub fn wait_for_result<S: Session + ?Sized>(
     session: &mut S,
     deadline: Option<Instant>,
 ) -> Result<QueryState> {
+    let mut state = session.poll()?;
+    let mut interval = INITIAL_POLL_INTERVAL;
     loop {
-        match session.poll()? {
+        match state {
             QueryState::Running => {
-                anyhow::ensure!(
-                    deadline.is_none_or(|deadline| Instant::now() < deadline),
-                    "The result schema did not arrive in time"
-                );
-                thread::sleep(POLL_INTERVAL);
+                let wait = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        anyhow::ensure!(
+                            !remaining.is_zero(),
+                            "The result schema did not arrive in time"
+                        );
+                        interval.min(remaining)
+                    }
+                    None => interval,
+                };
+                state = session.wait_poll(wait)?;
+                interval = next_poll_interval(interval);
             }
             state => return Ok(state),
         }
@@ -464,7 +506,7 @@ mod tests {
             wait_for_completion(&mut session, None).unwrap(),
             Completion::Finished { has_results: true }
         );
-        assert!(started.elapsed() >= POLL_INTERVAL);
+        assert!(started.elapsed() >= INITIAL_POLL_INTERVAL);
         let mut session = Scripted(VecDeque::from([QueryState::Cancelled]));
         assert_eq!(
             wait_for_completion(&mut session, None).unwrap(),
@@ -495,6 +537,6 @@ mod tests {
             session.finish_execution().unwrap(),
             Completion::Finished { has_results: true }
         );
-        assert!(started.elapsed() >= POLL_INTERVAL);
+        assert!(started.elapsed() >= INITIAL_POLL_INTERVAL);
     }
 }

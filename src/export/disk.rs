@@ -27,7 +27,7 @@ fn volume_id(directory: &Path) -> io::Result<u64> {
 
 const FLOOR: u64 = 1024 * 1024 * 1024;
 const CHUNK: usize = 8 * 1024 * 1024;
-const LEASE_BYTES: u64 = 4 * 1024 * 1024;
+const LEASE_BYTES: u64 = 1024 * 1024;
 pub(crate) const IO_BUFFER_BYTES: usize = 256 * 1024;
 static VOLUMES: LazyLock<Arc<Reservations>> = LazyLock::new(|| Arc::new(Reservations::default()));
 
@@ -175,7 +175,11 @@ impl<W: Write> Write for DiskWriter<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush().map_err(|error| self.error(error))
+        let result = self.inner.flush().map_err(|error| self.error(error));
+        // Release any remaining lease once bytes are flushed so written space
+        // is not double-counted against concurrent writers on the same volume.
+        self.release_lease();
+        result
     }
 }
 

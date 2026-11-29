@@ -432,24 +432,32 @@ impl PostgresConnector {
             control.register(transport.clone())?;
         }
         // Parameters remain separate from SQL, including names and values with quotes.
-        runtime.block_on(async {
-            for (name, value) in &profile.parameters {
+        if !profile.parameters.is_empty() {
+            runtime.block_on(async {
                 if let Some(control) = control {
                     control.check()?;
                 }
-                tokio::time::timeout(
+                let statement = tokio::time::timeout(
                     timeout,
-                    client.query(
-                        "SELECT pg_catalog.set_config($1, $2, false)",
-                        &[name, value],
-                    ),
+                    client.prepare_bounded("SELECT pg_catalog.set_config($1, $2, false)"),
                 )
                 .await
                 .context("Postgres did not answer the session settings request in time")?
-                .with_context(|| format!("Could not set Postgres session parameter \"{name}\""))?;
-            }
-            Ok::<_, anyhow::Error>(())
-        })?;
+                .context("Could not prepare Postgres session settings request")?;
+                for (name, value) in &profile.parameters {
+                    if let Some(control) = control {
+                        control.check()?;
+                    }
+                    tokio::time::timeout(timeout, client.query(&statement, &[name, value]))
+                        .await
+                        .context("Postgres did not answer the session settings request in time")?
+                        .with_context(|| {
+                            format!("Could not set Postgres session parameter \"{name}\"")
+                        })?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
         if let Some(control) = control {
             control.check()?;
         }
@@ -549,13 +557,13 @@ impl PostgresSession {
             }
             result?;
         }
-        let operation = self.start(sql, mode)?;
+        let operation = self.start(sql, mode, true)?;
         let cancel = operation.cancel.clone();
         self.operation = Some(operation);
         Ok(cancel)
     }
 
-    fn start(&self, sql: &str, mode: Mode) -> Result<Operation> {
+    fn start(&self, sql: &str, mode: Mode, read_context: bool) -> Result<Operation> {
         anyhow::ensure!(
             !self.cancel.closed.load(Ordering::SeqCst),
             "Postgres session is closed"
@@ -592,18 +600,48 @@ impl PostgresSession {
                 let types = schema::types(&client, &requested, &statement).await?;
                 let has_results = !statement.columns().is_empty();
                 drop(statement);
-                let context = if !has_results {
+                let context = if !has_results || !read_context {
                     crate::export::Context::default()
                 } else {
-                    let description = requested.until(client.prepare_bounded(
-                        "SELECT pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('TimeZone')"
-                    )).await?;
-                    let settings = requested.until(client.query_one(&description, &[])).await?;
-                    let values: [&str; 3] = [settings.try_get(0)?, settings.try_get(1)?, settings.try_get(2)?];
-                    anyhow::ensure!(values.iter().all(|value| value.len() <= 64 * 1024), "Postgres export settings exceed their metadata limit");
-                    crate::export::Context { postgres: Some(crate::export::PostgresContext {
-                        date_style: values[0].into(), interval_style: values[1].into(), time_zone: values[2].into(),
-                    }) }
+                    let settings_stream = requested
+                        .until(client.simple_query_raw(
+                            "SELECT pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('TimeZone')",
+                        ))
+                        .await?;
+                    pin_mut!(settings_stream);
+                    let mut values: Option<[String; 3]> = None;
+                    while let Some(message) = requested
+                        .until(async { settings_stream.next().await.transpose() })
+                        .await?
+                    {
+                        if let SimpleQueryMessage::Row(row) = message {
+                            let row_values = [
+                                row.get(0)
+                                    .context("Missing Postgres DateStyle setting")?
+                                    .to_owned(),
+                                row.get(1)
+                                    .context("Missing Postgres IntervalStyle setting")?
+                                    .to_owned(),
+                                row.get(2)
+                                    .context("Missing Postgres TimeZone setting")?
+                                    .to_owned(),
+                            ];
+                            anyhow::ensure!(
+                                row_values.iter().all(|value| value.len() <= 64 * 1024),
+                                "Postgres export settings exceed their metadata limit"
+                            );
+                            values = Some(row_values);
+                        }
+                    }
+                    let [date_style, interval_style, time_zone] =
+                        values.context("Postgres did not return session settings")?;
+                    crate::export::Context {
+                        postgres: Some(crate::export::PostgresContext {
+                            date_style,
+                            interval_style,
+                            time_zone,
+                        }),
+                    }
                 };
                 requested.check()?;
                 let stream = requested.until(client.simple_query_raw(&sql)).await?;
@@ -648,21 +686,40 @@ impl PostgresSession {
                             anyhow::ensure!(row.len() == width, "Postgres returned a row with the wrong width");
                             match &mut output {
                                 Output::Prefix(prefix) => prefix.append(&row, &task_progress)?,
-                                Output::Direct(sender) => {
-                                    crate::export::budget::selected_row_bytes((0..row.len()).map(|index| row.get(index)))?;
-                                    let owned: Row = (0..row.len()).map(|index| row.get(index).map(str::to_owned)).collect();
-                                    let send = sender.send(owned);
-                                    pin_mut!(send);
-                                    loop {
-                                        tokio::select! {
-                                            sent = &mut send => {
-                                                sent.map_err(|_| anyhow::anyhow!("Postgres export consumer closed"))?;
-                                                break;
-                                            }
-                                            _ = cancellation_tick.tick() => {
-                                                if requested.requested.load(Ordering::SeqCst) {
-                                                    requested.send().await?;
-                                                    requested.check()?;
+                                Output::Direct {
+                                    sender,
+                                    batch,
+                                    bytes,
+                                } => {
+                                    let row_bytes = crate::export::budget::selected_row_bytes(
+                                        (0..row.len()).map(|index| row.get(index)),
+                                    )?;
+                                    let owned: Row = (0..row.len())
+                                        .map(|index| row.get(index).map(str::to_owned))
+                                        .collect();
+                                    batch.push(owned);
+                                    *bytes = bytes.saturating_add(row_bytes);
+                                    if batch.len() >= results::DIRECT_BATCH_ROWS
+                                        || *bytes >= results::DIRECT_BATCH_BYTES
+                                    {
+                                        let ready = std::mem::replace(
+                                            batch,
+                                            Vec::with_capacity(results::DIRECT_BATCH_ROWS),
+                                        );
+                                        *bytes = 0;
+                                        let send = sender.send(ready);
+                                        pin_mut!(send);
+                                        loop {
+                                            tokio::select! {
+                                                sent = &mut send => {
+                                                    sent.map_err(|_| anyhow::anyhow!("Postgres export consumer closed"))?;
+                                                    break;
+                                                }
+                                                _ = cancellation_tick.tick() => {
+                                                    if requested.requested.load(Ordering::SeqCst) {
+                                                        requested.send().await?;
+                                                        requested.check()?;
+                                                    }
                                                 }
                                             }
                                         }
@@ -673,7 +730,29 @@ impl PostgresSession {
                         _ => {}
                     }
                 }
-                if let Output::Prefix(prefix) = &mut output { prefix.commit(&task_progress)?; }
+                match &mut output {
+                    Output::Prefix(prefix) => prefix.commit(&task_progress)?,
+                    Output::Direct { sender, batch, .. } if !batch.is_empty() => {
+                        let ready = std::mem::take(batch);
+                        let send = sender.send(ready);
+                        pin_mut!(send);
+                        loop {
+                            tokio::select! {
+                                sent = &mut send => {
+                                    sent.map_err(|_| anyhow::anyhow!("Postgres export consumer closed"))?;
+                                    break;
+                                }
+                                _ = cancellation_tick.tick() => {
+                                    if requested.requested.load(Ordering::SeqCst) {
+                                        requested.send().await?;
+                                        requested.check()?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Output::Direct { .. } => {}
+                }
                 Ok::<_, anyhow::Error>(())
             }
             .await;
@@ -783,6 +862,38 @@ impl Session for PostgresSession {
         })
     }
 
+    fn wait_poll(&mut self, timeout: Duration) -> Result<QueryState> {
+        let operation = self
+            .keep_alive
+            .as_mut()
+            .or(self.operation.as_mut())
+            .context("No Postgres operation")?;
+        if operation.cancelled {
+            return Ok(QueryState::Cancelled);
+        }
+        if operation.results.is_none() {
+            match operation.receiver.recv_timeout(timeout) {
+                Ok(Ok(results)) => operation.results = Some(results),
+                Ok(Err(error))
+                    if error
+                        .downcast_ref::<QueryError>()
+                        .is_some_and(|error| error.0.starts_with("57014:")) =>
+                {
+                    operation.cancelled = true;
+                    return Ok(QueryState::Cancelled);
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(QueryState::Running),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("Postgres operation stopped before it returned a result")
+                }
+            }
+        } else {
+            std::thread::sleep(timeout);
+        }
+        self.poll()
+    }
+
     fn export_context(&self) -> crate::export::Context {
         self.operation
             .as_ref()
@@ -847,7 +958,7 @@ impl Session for PostgresSession {
             .transport
             .limit
             .store(transport::PREVIEW_FRAME_BYTES, Ordering::SeqCst);
-        let operation = self.start(sql, Mode::Preview)?;
+        let operation = self.start(sql, Mode::Preview, false)?;
         let cancel = operation.cancel.clone();
         self.keep_alive = Some(operation);
         Ok(cancel)

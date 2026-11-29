@@ -15,11 +15,15 @@ use std::{
 
 pub type TlsStream = StreamOwned<ClientConnection, TcpStream>;
 
+type CachedConfig = OnceLock<Result<Arc<ClientConfig>, String>>;
+
+static SYSTEM_CONFIG: CachedConfig = OnceLock::new();
+
 /// The certificate authorities that verify servers.
 #[derive(Clone)]
 pub struct Trust {
     authorities: Authorities,
-    config: Arc<OnceLock<Result<Arc<ClientConfig>, String>>>,
+    config: Option<Arc<CachedConfig>>,
 }
 
 #[derive(Clone)]
@@ -48,7 +52,7 @@ impl Trust {
     pub fn system() -> Self {
         Self {
             authorities: Authorities::System,
-            config: Arc::default(),
+            config: None,
         }
     }
 
@@ -63,13 +67,13 @@ impl Trust {
         );
         Ok(Self {
             authorities: Authorities::Only(Arc::new(certificates)),
-            config: Arc::default(),
+            config: Some(Arc::default()),
         })
     }
 
     pub(crate) fn client_config(&self) -> Result<Arc<ClientConfig>> {
-        self.config
-            .get_or_init(|| self.build().map_err(|error| format!("{error:#}")))
+        let lock = self.config.as_deref().unwrap_or(&SYSTEM_CONFIG);
+        lock.get_or_init(|| self.build().map_err(|error| format!("{error:#}")))
             .clone()
             .map_err(anyhow::Error::msg)
     }

@@ -273,10 +273,12 @@ pub fn negotiate<S: Read + Write>(
 }
 
 fn send_handshake(stream: &mut impl Write, status: u8, payload: &[u8]) -> io::Result<()> {
+    let mut packet = Vec::with_capacity(5 + payload.len());
+    packet.push(status);
+    packet.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    packet.extend_from_slice(payload);
     (|| {
-        stream.write_all(&[status])?;
-        stream.write_all(&(payload.len() as u32).to_be_bytes())?;
-        stream.write_all(payload)?;
+        stream.write_all(&packet)?;
         stream.flush()
     })()
     .map_err(write_error)
@@ -318,7 +320,7 @@ pub struct FrameReader<R> {
 impl<R: Read> FrameReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
-            inner: BufReader::new(inner),
+            inner: BufReader::with_capacity(256 * 1024, inner),
             frame_remaining: 0,
             response_remaining: usize::MAX,
             timeout: DEFAULT_READ_TIMEOUT,
@@ -390,13 +392,15 @@ impl<W> FrameWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            frame: vec![],
+            // Reserve 4 leading bytes for the frame length so flush emits one write.
+            frame: vec![0; 4],
         }
     }
 }
 impl<W: Write> Write for FrameWriter<W> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.frame.len().saturating_add(buffer.len()) > MAX_FRAME {
+        let payload_len = self.frame.len().saturating_sub(4);
+        if payload_len.saturating_add(buffer.len()) > MAX_FRAME {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Request exceeds 64 MiB",
@@ -406,12 +410,11 @@ impl<W: Write> Write for FrameWriter<W> {
         Ok(buffer.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        if !self.frame.is_empty() {
-            self.inner
-                .write_all(&(self.frame.len() as u32).to_be_bytes())
-                .map_err(write_error)?;
+        let payload_len = self.frame.len().saturating_sub(4);
+        if payload_len > 0 {
+            self.frame[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
             self.inner.write_all(&self.frame).map_err(write_error)?;
-            self.frame.clear();
+            self.frame.truncate(4);
         }
         self.inner.flush().map_err(write_error)
     }

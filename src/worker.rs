@@ -1113,6 +1113,7 @@ impl Runner {
         self.set_cursor(Cursor::Draining);
         let started = Instant::now();
         let mut count = 0usize;
+        let mut progress_dirty = false;
         let context = source.table(None).rows.context().clone();
         let mut preview = run_export::ExportPreview::new(self.rows, self.bytes);
         let result = (|| -> Result<()> {
@@ -1137,7 +1138,6 @@ impl Runner {
             let transfer_started = Instant::now();
             let initial_bytes = download.spool().unwrap().bytes();
             let mut last_progress: Option<Instant> = None;
-            let mut progress_dirty = false;
             loop {
                 crate::export::check_cancelled(download.cancelled())?;
                 let _fetch_memory = producer.reserve_fetch()?;
@@ -1163,9 +1163,11 @@ impl Runner {
                     .expect("A cursor drain has a spool")
                     .bytes();
                 let now = Instant::now();
-                if last_progress
+                let should_emit = last_progress
                     .is_none_or(|prev| now.duration_since(prev) >= run_export::PROGRESS_INTERVAL)
-                {
+                    || (profile.database_type == crate::model::DatabaseType::Kyuubi
+                        && profile.transfer.settings().speed_limit_mb > 0);
+                if should_emit {
                     last_progress = Some(now);
                     progress_dirty = false;
                     self.emit(Event::DownloadProgress {
@@ -1186,22 +1188,22 @@ impl Runner {
                     download.cancelled(),
                 )?;
             }
-            if progress_dirty {
-                self.emit(Event::DownloadProgress {
-                    execution,
-                    rows: count,
-                    bytes: download
-                        .spool()
-                        .expect("A cursor drain has a spool")
-                        .bytes(),
-                    elapsed: started.elapsed(),
-                    percentage: None,
-                });
-            }
             self.session_mut()?.close_operation()?;
             download.complete(producer)?;
             Ok(())
         })();
+        if progress_dirty {
+            self.emit(Event::DownloadProgress {
+                execution,
+                rows: count,
+                bytes: download
+                    .spool()
+                    .expect("A cursor drain has a spool")
+                    .bytes(),
+                elapsed: started.elapsed(),
+                percentage: None,
+            });
+        }
         self.rows = preview.rows;
         self.bytes = preview.bytes;
         if result.is_ok() {

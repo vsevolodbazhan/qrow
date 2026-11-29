@@ -303,7 +303,7 @@ impl Operation {
                     .segments
                     .as_mut()
                     .context("Trino returned unrequested encoded data")?;
-                reader.install(spooling::Page::new(data)?)?;
+                reader.install(spooling::Page::new(&data)?)?;
                 self.encoded_started = true;
             } else {
                 anyhow::ensure!(

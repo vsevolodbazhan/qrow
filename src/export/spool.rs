@@ -399,14 +399,18 @@ impl Producer {
                 }
                 let needed_cap = encoded_rows.len() + row_encoded_est;
                 if needed_cap > encoded_rows.capacity() {
-                    // Charge the new capacity before growing the buffer so peak
-                    // allocations stay accounted in the producer allowance.
+                    // Charge only the capacity delta before growing the buffer so
+                    // old and new capacities are never double-charged under a
+                    // live 64 MiB fetch reservation.
                     let target_cap = needed_cap
                         .max(encoded_rows.capacity().saturating_mul(2))
                         .min(budget::MAX_RECORD_BYTES);
-                    let next_alloc = self.memory.acquire(target_cap)?;
+                    if let Some(alloc) = &mut encoded_alloc {
+                        alloc.resize(target_cap)?;
+                    } else {
+                        encoded_alloc = Some(self.memory.acquire(target_cap)?);
+                    }
                     encoded_rows.reserve_exact(target_cap - encoded_rows.len());
-                    encoded_alloc = Some(next_alloc);
                 }
                 push_varint(&mut encoded_rows, col_count as u64);
                 for raw in row {

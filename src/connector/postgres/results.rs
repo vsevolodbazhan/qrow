@@ -1,6 +1,12 @@
-//! A growing preview prefix or a capacity-one direct-export channel.
+//! A growing preview prefix or a bounded batched direct-export channel.
 use super::*;
 use crate::export::budget;
+use std::collections::VecDeque;
+
+const PREFIX_READ_BUFFER_BYTES: usize = 64 * 1024;
+pub(super) const DIRECT_BATCH_ROWS: usize = 256;
+pub(super) const DIRECT_BATCH_BYTES: usize = 2 * budget::MIB;
+const DIRECT_CHANNEL_BATCHES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
@@ -72,14 +78,14 @@ impl Progress {
             state = self.changed.wait(state).unwrap();
         }
     }
-    fn row(&self, consumed: usize) -> Result<Option<u64>> {
+    fn row(&self, consumed: usize) -> Result<Option<(usize, u64)>> {
         let mut state = self.state.lock_unpoisoned();
         loop {
             if let Some(Err(error)) = &state.outcome {
                 return Err(error.clone().error());
             }
             if consumed < state.rows {
-                return Ok(Some(state.bytes));
+                return Ok(Some((state.rows, state.bytes)));
             }
             if state.outcome.is_some() {
                 return Ok(None);
@@ -101,16 +107,25 @@ pub(super) enum Rows {
         file: File,
         offset: u64,
         consumed: usize,
+        cached_rows: usize,
+        cached_bytes: u64,
+        buf: Vec<u8>,
+        pos: usize,
+        filled: usize,
     },
     Direct {
-        receiver: tokio::sync::mpsc::Receiver<Row>,
-        pending: Option<Row>,
+        receiver: tokio::sync::mpsc::Receiver<Vec<Row>>,
+        pending: VecDeque<Row>,
     },
 }
 
 pub(super) enum Output {
     Prefix(Prefix),
-    Direct(tokio::sync::mpsc::Sender<Row>),
+    Direct {
+        sender: tokio::sync::mpsc::Sender<Vec<Row>>,
+        batch: Vec<Row>,
+        bytes: usize,
+    },
 }
 
 pub(super) struct Prefix {
@@ -140,16 +155,25 @@ pub(super) fn source(mode: Mode) -> Result<(Output, Rows)> {
                     file: reader,
                     offset: 0,
                     consumed: 0,
+                    cached_rows: 0,
+                    cached_bytes: 0,
+                    buf: Vec::new(),
+                    pos: 0,
+                    filled: 0,
                 },
             ))
         }
         Mode::Export => {
-            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            let (sender, receiver) = tokio::sync::mpsc::channel(DIRECT_CHANNEL_BATCHES);
             Ok((
-                Output::Direct(sender),
+                Output::Direct {
+                    sender,
+                    batch: Vec::with_capacity(DIRECT_BATCH_ROWS),
+                    bytes: 0,
+                },
                 Rows::Direct {
                     receiver,
-                    pending: None,
+                    pending: VecDeque::new(),
                 },
             ))
         }
@@ -215,27 +239,65 @@ impl Prefix {
     }
 }
 
-fn read(file: &File, offset: &mut u64, committed: u64, bytes: &mut [u8]) -> Result<()> {
-    anyhow::ensure!(
-        bytes.len() as u64 <= committed.saturating_sub(*offset),
-        "Incomplete Postgres preview record"
-    );
+fn read_raw(file: &File, offset: u64, bytes: &mut [u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        file.read_exact_at(bytes, *offset)?;
+        file.read_exact_at(bytes, offset)?;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
         let mut read = 0;
         while read < bytes.len() {
-            let count = file.seek_read(&mut bytes[read..], *offset + read as u64)?;
+            let count = file.seek_read(&mut bytes[read..], offset + read as u64)?;
             anyhow::ensure!(count > 0, "Incomplete Postgres preview record");
             read += count;
         }
     }
-    *offset += bytes.len() as u64;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_buffered(
+    file: &File,
+    offset: &mut u64,
+    committed: u64,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    filled: &mut usize,
+    mut out: &mut [u8],
+) -> Result<()> {
+    let logical_offset = *offset - (*filled - *pos) as u64;
+    anyhow::ensure!(
+        out.len() as u64 <= committed.saturating_sub(logical_offset),
+        "Incomplete Postgres preview record"
+    );
+    while !out.is_empty() {
+        let avail = *filled - *pos;
+        if avail > 0 {
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&buf[*pos..*pos + take]);
+            *pos += take;
+            out = &mut out[take..];
+            continue;
+        }
+        let remaining_file = committed.saturating_sub(*offset) as usize;
+        if out.len() >= PREFIX_READ_BUFFER_BYTES {
+            read_raw(file, *offset, out)?;
+            *offset += out.len() as u64;
+            return Ok(());
+        }
+        let to_read = remaining_file.min(PREFIX_READ_BUFFER_BYTES);
+        anyhow::ensure!(to_read > 0, "Incomplete Postgres preview record");
+        if buf.len() < to_read {
+            buf.resize(PREFIX_READ_BUFFER_BYTES, 0);
+        }
+        read_raw(file, *offset, &mut buf[..to_read])?;
+        *offset += to_read as u64;
+        *pos = 0;
+        *filled = to_read;
+    }
     Ok(())
 }
 
@@ -257,13 +319,25 @@ impl Results {
                 file,
                 offset,
                 consumed,
+                cached_rows,
+                cached_bytes,
+                buf,
+                pos,
+                filled,
             } => {
                 for _ in 0..count {
-                    let Some(committed) = progress.row(*consumed)? else {
-                        break;
-                    };
+                    if *consumed >= *cached_rows {
+                        let Some((known_rows, known_bytes)) = progress.row(*consumed)? else {
+                            break;
+                        };
+                        *cached_rows = known_rows;
+                        *cached_bytes = known_bytes;
+                    } else {
+                        progress.completed()?;
+                    }
+                    let committed = *cached_bytes;
                     let mut length = [0; 8];
-                    read(file, offset, committed, &mut length)?;
+                    read_buffered(file, offset, committed, buf, pos, filled, &mut length)?;
                     let width = u64::from_le_bytes(length) as usize;
                     anyhow::ensure!(
                         width == self.columns.len(),
@@ -271,7 +345,7 @@ impl Results {
                     );
                     let mut row = Vec::with_capacity(width);
                     for _ in 0..width {
-                        read(file, offset, committed, &mut length)?;
+                        read_buffered(file, offset, committed, buf, pos, filled, &mut length)?;
                         let length = u64::from_le_bytes(length);
                         if length == u64::MAX {
                             row.push(None);
@@ -281,7 +355,7 @@ impl Results {
                                 "Invalid Postgres preview cell length"
                             );
                             let mut bytes = vec![0; length as usize];
-                            read(file, offset, committed, &mut bytes)?;
+                            read_buffered(file, offset, committed, buf, pos, filled, &mut bytes)?;
                             row.push(Some(String::from_utf8(bytes)?));
                         }
                     }
@@ -292,15 +366,20 @@ impl Results {
             Rows::Direct { receiver, pending } => {
                 progress.completed()?;
                 let mut bytes = rows.capacity() * std::mem::size_of::<Row>();
-                for _ in 0..count {
-                    let next = pending.take().or_else(|| runtime.block_on(receiver.recv()));
-                    let Some(row) = next else {
-                        progress.wait()?;
-                        break;
+                while rows.len() < count {
+                    if pending.is_empty() {
+                        let Some(batch) = runtime.block_on(receiver.recv()) else {
+                            progress.wait()?;
+                            break;
+                        };
+                        pending.extend(batch);
+                    }
+                    let Some(row) = pending.pop_front() else {
+                        continue;
                     };
                     let size = budget::row_bytes(&row)?;
                     if !rows.is_empty() && bytes + size > 48 * budget::MIB {
-                        *pending = Some(row);
+                        pending.push_front(row);
                         break;
                     }
                     bytes += size;
