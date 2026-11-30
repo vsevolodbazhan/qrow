@@ -1,5 +1,6 @@
 use gpui_base::TestSupportExt as _;
-use std::rc::Rc;
+use gpui_base::motion::{Transition, transition};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::{
     AbsoluteLength, AnyElement, App, AppContext as _, AvailableSpace, Context, Entity, FocusHandle,
@@ -134,6 +135,15 @@ pub struct CommandState {
     applied_placeholder: SharedString,
     applied_query: SharedString,
     pub(crate) options: CommandOptions,
+    /// The results revision of the last frame. See
+    /// [`crate::command::Command::results_revision`].
+    shown_revision: u64,
+    /// When the current results arrived, while they fade in.
+    results_arrived: Option<Instant>,
+    /// Whether the last frame drew the gliding highlight.
+    had_highlight: bool,
+    /// The natural height of the list, which the smooth list eases toward.
+    list_height: Rc<Cell<Option<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,6 +172,10 @@ impl CommandState {
             applied_placeholder: SharedString::default(),
             applied_query: SharedString::default(),
             options: CommandOptions::default(),
+            shown_revision: 0,
+            results_arrived: None,
+            had_highlight: false,
+            list_height: Rc::new(Cell::new(None)),
             _subscriptions,
         }
     }
@@ -659,6 +673,9 @@ impl CommandState {
     /// The frame every item row shares, so that the measured height matches the
     /// rendered one.
     fn item_row(&self, selected: bool, cx: &App) -> gpui::Div {
+        // A smooth list paints the highlight as one layer below the rows, so
+        // that it can glide between them.
+        let paints_highlight = !self.smooth(cx);
         div()
             .flex()
             .flex_row()
@@ -670,9 +687,29 @@ impl CommandState {
             .text_sm()
             .rounded(cx.theme().radius)
             .when(selected, |this| {
-                this.bg(cx.theme().accent)
+                this.when(paints_highlight, |this| this.bg(cx.theme().accent))
                     .text_color(cx.theme().accent_foreground)
             })
+    }
+
+    /// Whether the list animates: the host asks for it, and the system does
+    /// not ask for reduced motion.
+    fn smooth(&self, cx: &App) -> bool {
+        self.options.smooth && !cx.reduce_motion()
+    }
+
+    /// The top and the height of the selected row in the scrolled content.
+    fn selected_row_bounds(&self) -> Option<(Pixels, Pixels)> {
+        let selected = self.selected_index?;
+        let row_ix = self
+            .rows
+            .iter()
+            .position(|row| *row == CommandRow::Item(selected))?;
+        let size = self.row_sizes.get(row_ix)?;
+        let top = self.row_sizes[..row_ix]
+            .iter()
+            .fold(px(0.), |top, size| top + size.height);
+        Some((top, size.height))
     }
 
     fn heading_row(&self, heading: SharedString, cx: &App) -> gpui::Div {
@@ -819,6 +856,66 @@ impl Render for CommandState {
         let row_sizes = self.row_sizes.clone();
         let command_state = cx.entity();
 
+        // MARK: Motion
+        let smooth = self.smooth(cx);
+        let motion = cx.theme().motion_tokens().clone();
+        let now = cx.background_executor().now();
+        let new_results = self.shown_revision != self.options.results_revision;
+        if new_results {
+            self.shown_revision = self.options.results_revision;
+            self.results_arrived = smooth.then_some(now);
+        }
+        // New results start a little transparent, so that the text stays
+        // readable while it changes.
+        let results_opacity = match self.results_arrived {
+            Some(arrived) if smooth => {
+                let duration = motion.duration_normal.as_secs_f32();
+                let time = (now.saturating_duration_since(arrived).as_secs_f32() / duration)
+                    .min(1.);
+                if time < 1. {
+                    window.request_animation_frame();
+                } else {
+                    self.results_arrived = None;
+                }
+                0.75 + 0.25 * (1. - (1. - time).powi(3))
+            }
+            _ => 1.,
+        };
+        let channel = cx.entity_id().as_u64() as usize;
+        let highlight = smooth
+            .then(|| self.selected_row_bounds())
+            .flatten()
+            .map(|(top, height)| {
+                // New results and a first selection put the highlight in
+                // place; a move between rows glides.
+                let duration = if new_results || !self.had_highlight {
+                    std::time::Duration::ZERO
+                } else {
+                    motion.duration_fast
+                };
+                let policy = || Transition::new(duration).easing(motion.easing_move.clone());
+                (
+                    transition((channel, "selection-top"), top, policy(), window, cx),
+                    transition((channel, "selection-height"), height, policy(), window, cx),
+                )
+            });
+        self.had_highlight = highlight.is_some();
+        let list_height = smooth
+            .then(|| self.list_height.get())
+            .flatten()
+            .map(|height| {
+                transition(
+                    (channel, "list-height"),
+                    height,
+                    Transition::new(motion.duration_normal).easing(motion.easing_move.clone()),
+                    window,
+                    cx,
+                )
+            });
+        let list_inset = window.rem_size() * 0.25;
+        let scroll_top = self.scroll_handle.base_handle().offset().y;
+        let measured_height = self.list_height.clone();
+
         v_flex()
             .id("command")
             .test_support()
@@ -860,12 +957,13 @@ impl Render for CommandState {
                         ),
                 )
             })
-            .child(
-                v_flex()
+            .child({
+                let list = v_flex()
                     .id("command-list-container")
                     .role(Role::ListBox)
                     .relative()
                     .flex_1()
+                    .opacity(results_opacity)
                     // The rows carry their inset on the virtual list itself so
                     // that a mid-scroll clip edge sits flush against the
                     // surrounding dividers; only the empty slot needs the
@@ -874,6 +972,12 @@ impl Render for CommandState {
                     .on_prepaint({
                         let measure_state = command_state.clone();
                         move |bounds, window, cx| {
+                            // The smooth list eases toward this height. A
+                            // new height draws the next frame.
+                            if smooth && measured_height.get() != Some(bounds.size.height) {
+                                measured_height.set(Some(bounds.size.height));
+                                measure_state.update(cx, |_, cx| cx.notify());
+                            }
                             measure_state.update(cx, |state, cx| {
                                 // The list's `p_1` is one quarter rem on each
                                 // side. Its rem-dependent padding and inherited
@@ -911,6 +1015,20 @@ impl Render for CommandState {
                     .when(rows_count == 0 && !self.loading, |this| {
                         this.child(self.render_empty(window, cx))
                     })
+                    .when_some(highlight, |this, (top, height)| {
+                        this.child(
+                            div()
+                                .id("command-selection")
+                                .test_support()
+                                .absolute()
+                                .left(list_inset)
+                                .right(list_inset)
+                                .top(list_inset + top + scroll_top)
+                                .h(height)
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().accent),
+                        )
+                    })
                     .when(rows_count > 0, |this| {
                         this.child(
                             v_virtual_list(
@@ -932,8 +1050,23 @@ impl Render for CommandState {
                             .track_scroll(&self.scroll_handle),
                         )
                         .child(Scrollbar::vertical(&self.scroll_handle))
-                    }),
-            )
+                    });
+                // The smooth list shows its natural height through a frame
+                // that eases toward it, so that the palette grows and
+                // shrinks smoothly.
+                if smooth {
+                    div()
+                        .id("command-list-motion")
+                        .test_support()
+                        .flex_none()
+                        .when_some(list_height, |this, height| this.h(height))
+                        .overflow_hidden()
+                        .child(list.flex_none())
+                        .into_any_element()
+                } else {
+                    list.into_any_element()
+                }
+            })
             .when_some(self.options.footer.as_ref(), |this, footer| {
                 this.child(footer(self, window, cx))
             })

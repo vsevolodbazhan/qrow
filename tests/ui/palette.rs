@@ -1033,3 +1033,82 @@ fn quick_jump_cuts_a_long_column_type_and_keeps_the_column_name(cx: &mut TestApp
         assert!(window.try_find("tooltip").is_some())
     });
 }
+
+/// The bounds of the selected palette row.
+fn selected_row_bounds(window: &gpui_kit::Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+    elements(window)
+        .into_iter()
+        .find(|el| el.role() == Some(Role::ListBoxOption) && el.selected() == Some(true))
+        .map(|el| el.bounds())
+}
+
+#[gpui_kit::test]
+fn smooth_palette_glides_the_selection_and_fades_out_on_escape(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let rivendell = offline_profile("Rivendell");
+    save_sample_catalog(&dir, &rivendell);
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(rivendell.id))],
+        profiles: vec![rivendell],
+        ..Workspace::default()
+    };
+    workspace.settings.smooth_transitions = true;
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+    // Tests start with reduced motion, which turns the motion off.
+    cx.update(|cx| cx.set_reduce_motion(false));
+
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "bookings");
+    app.wait_until(cx, "results", TIMEOUT, |window, _| {
+        palette_options(window).len() > 1
+    });
+    cx.executor().advance_clock(Duration::from_millis(400));
+    app.settle(cx);
+    // The list eases its height, and the highlight is one layer on the
+    // selected row.
+    app.update(cx, |window, _| {
+        assert!(window.try_find("command-list-motion").is_some());
+        let highlight = bounds_of(window, "command-selection");
+        let row = selected_row_bounds(window).expect("a selected row");
+        assert_eq!(highlight.top(), row.top());
+        assert_eq!(highlight.size.height, row.size.height);
+    });
+
+    // The highlight glides to the next row.
+    app.press(cx, "down");
+    app.update(cx, |window, cx| {
+        window.render_frame(cx);
+        let highlight = bounds_of(window, "command-selection");
+        let row = selected_row_bounds(window).expect("a selected row");
+        assert!(
+            highlight.top() < row.top(),
+            "{highlight:?} glides to {row:?}"
+        );
+    });
+    cx.executor().advance_clock(Duration::from_millis(400));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        let highlight = bounds_of(window, "command-selection");
+        let row = selected_row_bounds(window).expect("a selected row");
+        assert_eq!(highlight.top(), row.top());
+    });
+
+    // Reduced motion paints the highlight on the row, without a layer.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("command-selection").is_none());
+        assert!(window.try_find("command-list-motion").is_none());
+    });
+    cx.update(|cx| cx.set_reduce_motion(false));
+    app.settle(cx);
+
+    // Escape fades the palette out before it closes.
+    app.press(cx, "escape");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("command-palette").is_some(), "fading out");
+    });
+    cx.executor().advance_clock(Duration::from_millis(400));
+    app.wait_gone(cx, "command-palette");
+}

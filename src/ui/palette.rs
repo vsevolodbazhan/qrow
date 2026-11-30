@@ -217,12 +217,27 @@ struct PresentedSection {
     items: Vec<PresentedItem>,
 }
 
+/// The motion settings of the palette.
+#[derive(Clone, Copy)]
+struct PaletteMotion {
+    /// **Smooth Caret** of the editor, for the search field.
+    caret: bool,
+    /// **Smooth Transitions**, for the list and the dialog.
+    transitions: bool,
+}
+
 /// Retained state of the open Command Palette / Quick Jump modal.
 pub(super) struct PaletteView {
     qrow: WeakEntity<Qrow>,
     command_state: Entity<CommandState>,
     snapshot: Arc<PaletteSnapshot>,
     smooth_caret: bool,
+    /// Whether the palette animates: **Smooth Transitions** is on.
+    smooth: bool,
+    /// Counts the result sets, so that the list fades in new results.
+    results_revision: u64,
+    /// When the palette started to fade out after a dismissal.
+    closing_since: Option<std::time::Instant>,
     editor_font_family: SharedString,
     applied_query: SharedString,
     displayed_query: SharedString,
@@ -242,7 +257,7 @@ impl PaletteView {
         qrow: WeakEntity<Qrow>,
         snapshot: Arc<PaletteSnapshot>,
         initial_mode: PaletteMode,
-        smooth_caret: bool,
+        motion: PaletteMotion,
         editor_font_family: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -267,7 +282,10 @@ impl PaletteView {
             qrow,
             command_state,
             snapshot,
-            smooth_caret,
+            smooth_caret: motion.caret,
+            smooth: motion.transitions,
+            results_revision: 0,
+            closing_since: None,
             editor_font_family,
             applied_query: SharedString::default(),
             displayed_query: SharedString::default(),
@@ -322,6 +340,21 @@ impl PaletteView {
         self.mode
     }
 
+    /// Whether the palette fades out after a dismissal.
+    fn closing(&self) -> bool {
+        self.closing_since.is_some()
+    }
+
+    /// The opacity of the closing palette at `now`, from 1 to 0.
+    fn fade(&self, now: std::time::Instant, cx: &App) -> f32 {
+        let Some(since) = self.closing_since else {
+            return 1.;
+        };
+        let duration = cx.theme().motion_tokens().duration_fast.as_secs_f32();
+        let time = (now.saturating_duration_since(since).as_secs_f32() / duration).min(1.);
+        1. - time * time
+    }
+
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.command_state
             .update(cx, |state, cx| state.focus(window, cx));
@@ -342,6 +375,7 @@ impl PaletteView {
             };
             self.displayed_query = raw_query;
             self.model_synced = false;
+            self.results_revision += 1;
             cx.notify();
             return;
         }
@@ -369,6 +403,7 @@ impl PaletteView {
                 view.sections = sections;
                 view.displayed_query = raw_query;
                 view.model_synced = false;
+                view.results_revision += 1;
                 cx.notify();
             });
         }));
@@ -742,6 +777,8 @@ impl Render for PaletteView {
             .filterable(false)
             .clear_on_cancel(false)
             .smooth_caret(self.smooth_caret)
+            .smooth(self.smooth)
+            .results_revision(self.results_revision)
             .placeholder(placeholder)
             .max_h(rems(LIST_MAX_HEIGHT_REMS))
             .empty(move |_, _, cx| {
@@ -944,6 +981,51 @@ impl Qrow {
         self.open_palette(PaletteMode::Commands, window, cx);
     }
 
+    /// Close the palette without a choice. With **Smooth Transitions**, the
+    /// palette fades out first.
+    fn dismiss_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.fade_out_palette(window, cx) {
+            self.close_palette(window, cx);
+        }
+    }
+
+    /// Start to fade out the palette, and close it at the end of the fade.
+    /// Return `false` when the palette does not fade, so that it closes at
+    /// once.
+    fn fade_out_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(palette) = self.palette.clone() else {
+            return false;
+        };
+        if !palette.read(cx).smooth || cx.reduce_motion() {
+            return false;
+        }
+        if palette.read(cx).closing() {
+            return true;
+        }
+        let now = cx.background_executor().now();
+        palette.update(cx, |view, cx| {
+            view.closing_since = Some(now);
+            cx.notify();
+        });
+        let duration = cx.theme().motion_tokens().duration_fast;
+        let closing = palette.entity_id();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Only the palette that faded closes, not a newer one.
+                if this
+                    .palette
+                    .as_ref()
+                    .is_some_and(|palette| palette.entity_id() == closing)
+                {
+                    this.close_palette(window, cx);
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
             window.close_dialog(cx);
@@ -958,9 +1040,17 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A palette that fades out is gone for the user: the new one opens.
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.read(cx).closing())
+        {
+            self.close_palette(window, cx);
+        }
         if let Some(palette) = self.palette.clone() {
             if palette.read(cx).mode() == mode {
-                self.close_palette(window, cx);
+                self.dismiss_palette(window, cx);
             } else {
                 palette.update(cx, |view, cx| view.set_mode(mode, window, cx));
             }
@@ -973,6 +1063,7 @@ impl Qrow {
         self.ensure_all_catalogs();
         let snapshot = self.palette_snapshot(cx);
         let smooth_caret = self.settings.editor_smooth_caret;
+        let smooth = self.settings.smooth_transitions;
         let editor_font: SharedString = self.settings.editor_font_family.clone().into();
         let weak = cx.weak_entity();
         let view = cx.new(|cx| {
@@ -980,7 +1071,10 @@ impl Qrow {
                 weak.clone(),
                 snapshot,
                 mode,
-                smooth_caret,
+                PaletteMotion {
+                    caret: smooth_caret,
+                    transitions: smooth,
+                },
                 editor_font,
                 window,
                 cx,
@@ -994,12 +1088,26 @@ impl Qrow {
             let rem = window.rem_size();
             let width =
                 (rem * DIALOG_REMS).min((window.viewport_size().width - rem * 2.).max(px(0.)));
+            let now = cx.background_executor().now();
+            let fade = view.read(cx).fade(now, cx);
+            if fade < 1. {
+                window.request_animation_frame();
+            }
+            let cancel = close.clone();
             dialog
                 .w(width)
                 .p_0()
                 .bg(cx.theme().popover)
                 .close_button(false)
                 .overlay_closable(true)
+                .animated(smooth && !cx.reduce_motion())
+                .fade(fade)
+                // Escape and a click outside fade the palette out first.
+                .on_cancel(move |_, window, cx| {
+                    !cancel
+                        .update(cx, |this, cx| this.fade_out_palette(window, cx))
+                        .unwrap_or(false)
+                })
                 .content({
                     let view = view.clone();
                     move |content, _, _| content.p_0().gap_0().child(view.clone())

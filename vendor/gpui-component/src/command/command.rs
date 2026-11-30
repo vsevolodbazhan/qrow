@@ -23,6 +23,8 @@ pub(crate) struct CommandOptions {
     pub(crate) bordered: bool,
     pub(crate) clear_on_cancel: bool,
     pub(crate) smooth_caret: bool,
+    pub(crate) smooth: bool,
+    pub(crate) results_revision: u64,
     pub(crate) header: Option<Rc<CommandSlot>>,
     pub(crate) footer: Option<Rc<CommandSlot>>,
 }
@@ -37,6 +39,8 @@ impl Default for CommandOptions {
             bordered: true,
             clear_on_cancel: true,
             smooth_caret: false,
+            smooth: false,
+            results_revision: 0,
             header: None,
             footer: None,
         }
@@ -221,6 +225,24 @@ impl Command {
     /// Enable smooth horizontal caret motion in the search field, default: `false`.
     pub fn smooth_caret(mut self, smooth_caret: bool) -> Self {
         self.options.smooth_caret = smooth_caret;
+        self
+    }
+
+    /// Animate the list, default: `false`. The highlight glides to the
+    /// selected row, the list height eases when the results change, and new
+    /// results fade in. The system reduced-motion setting turns it off.
+    pub fn smooth(mut self, smooth: bool) -> Self {
+        self.options.smooth = smooth;
+        self
+    }
+
+    /// Tell the palette that its items are new results, default: `0`.
+    ///
+    /// The model reinstalls on every host render, so only a change of this
+    /// number starts the fade of new results. The highlight then jumps to the
+    /// selected row instead of gliding.
+    pub fn results_revision(mut self, revision: u64) -> Self {
+        self.options.results_revision = revision;
         self
     }
 

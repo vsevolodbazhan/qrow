@@ -127,6 +127,10 @@ change. Typing stops the editor fade at once.
 Your messages fade in as a whole, without sliding. Each new part of an
 assistant reply fades as it arrives.
 New tool-call cards also fade in. Their status and result updates stay immediate.
+Quick Jump and the Command Palette fade in when they open, and fade out when
+Escape, a click outside, or their shortcut closes them. A selected row closes
+the palette at once. The highlight glides to the selected row, the list
+height eases when the number of results changes, and new results fade in.
 Window and splitter resizing stay immediate. Activity slides in from the right
 and closes toward the right. Its contents keep their full width during motion.
 These options follow the system reduced-motion setting.

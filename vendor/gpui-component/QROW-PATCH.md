@@ -217,3 +217,16 @@ with the other GPUI crates as one set.
   sets `aria_label` from its item label so assistive technology and UI tests
   can read option names. Qrow uses these for the Command Palette and Quick Jump
   dialog.
+- `src/command/command.rs` and `src/command/state.rs`: `Command::smooth(true)`
+  animates the list. One highlight layer glides to the selected row, a frame
+  eases the list height toward its natural height, and new results fade in
+  from 75% opacity. `Command::results_revision` tells the state that its
+  items are new results, because the model reinstalls on every host render.
+  New results and a first selection put the highlight in place without a
+  glide. The system reduced-motion setting turns the motion off. Qrow's
+  palette UI test checks the highlight bounds during and after a glide.
+- `src/dialog/dialog.rs`: `Dialog::animated(false)` draws the last frame of
+  the open animation at once, and `Dialog::fade` sets the opacity of the
+  dialog and its overlay. A zero-length animation would divide by zero, so the
+  animation keeps its length and the dialog ignores its progress. Qrow's
+  palette fades out with `fade` before it closes.
