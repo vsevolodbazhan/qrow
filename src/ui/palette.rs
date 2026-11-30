@@ -77,7 +77,12 @@ pub(super) enum PaletteAction {
     Tab(Uuid),
     Connection(Uuid),
     Catalog(CatalogTarget),
-    DbtResource { profile: Uuid, unique_id: String },
+    /// A dbt resource, at the definition of `column` when it has one.
+    DbtResource {
+        profile: Uuid,
+        unique_id: String,
+        column: Option<String>,
+    },
     Command(&'static str),
 }
 
@@ -1247,14 +1252,23 @@ impl Qrow {
             PaletteAction::Catalog(target) => {
                 self.reveal_catalog_target(target, window, cx);
             }
-            PaletteAction::DbtResource { profile, unique_id } => {
+            PaletteAction::DbtResource {
+                profile,
+                unique_id,
+                column,
+            } => {
                 if self.activity.read(cx).is_open() {
                     self.activity
                         .update(cx, |activity, cx| activity.close(window, cx));
                 }
                 self.uncover_workspace(window, cx);
                 self.dbt_details_origin = None;
-                self.open_dbt_details(profile, &unique_id, window, cx);
+                match column {
+                    Some(column) => {
+                        self.open_dbt_details_at_column(profile, &unique_id, &column, window, cx);
+                    }
+                    None => self.open_dbt_details(profile, &unique_id, window, cx),
+                }
             }
             PaletteAction::Command(id) => {
                 self.execute_palette_command(id, window, cx);
@@ -1392,9 +1406,14 @@ fn palette_action_key(action: &PaletteAction) -> SharedString {
             column_ix.unwrap_or(0)
         )
         .into(),
-        PaletteAction::DbtResource { profile, unique_id } => {
-            format!("dbt:{profile}:{unique_id}").into()
-        }
+        PaletteAction::DbtResource {
+            profile,
+            unique_id,
+            column,
+        } => match column {
+            Some(column) => format!("dbt:{profile}:{unique_id}:{column}").into(),
+            None => format!("dbt:{profile}:{unique_id}").into(),
+        },
         PaletteAction::Command(id) => format!("cmd:{id}").into(),
     }
 }
@@ -2393,13 +2412,26 @@ impl Candidate<'_> {
                     tags: Vec::new(),
                     kind_label: Some("Column".into()),
                     shortcut: None,
-                    action: PaletteAction::Catalog(CatalogTarget::Column {
-                        profile: profile.id,
-                        schema: schema.to_owned(),
-                        relation: relation.to_owned(),
-                        column: column.name.clone(),
-                        column_ix: Some(column_ix),
-                    }),
+                    // A column of a table that a dbt resource builds opens
+                    // at its definition in the dbt details.
+                    action: match profile
+                        .dbt
+                        .as_ref()
+                        .and_then(|lookup| lookup.badge(schema, relation, None))
+                    {
+                        Some(badge) => PaletteAction::DbtResource {
+                            profile: profile.id,
+                            unique_id: badge.unique_id,
+                            column: Some(column.name.clone()),
+                        },
+                        None => PaletteAction::Catalog(CatalogTarget::Column {
+                            profile: profile.id,
+                            schema: schema.to_owned(),
+                            relation: relation.to_owned(),
+                            column: column.name.clone(),
+                            column_ix: Some(column_ix),
+                        }),
+                    },
                 }
             }
         }
@@ -2878,6 +2910,7 @@ fn relation_target(
             PaletteAction::DbtResource {
                 profile: profile.id,
                 unique_id: badge.unique_id,
+                column: None,
             },
         ),
         None => (
@@ -3676,9 +3709,11 @@ mod tests {
         assert_eq!(sections.len(), 1);
         let top = &sections[0].items[0];
         assert_eq!(top.label.as_ref(), "customer_id");
+        // A dbt model builds `orders`, so its column opens in the dbt details.
         assert!(matches!(
-            top.action,
-            PaletteAction::Catalog(CatalogTarget::Column { .. })
+            &top.action,
+            PaletteAction::DbtResource { unique_id, column: Some(column), .. }
+                if unique_id == "model.jaffle.stg_orders" && column == "customer_id"
         ));
 
         // Trailing dot lists columns of the matching table.

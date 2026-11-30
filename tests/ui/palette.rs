@@ -325,6 +325,16 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
         }],
         1,
     );
+    // The catalog writes the column in another case than the manifest.
+    catalog.apply_columns(
+        &model_schema,
+        Some(&model_table),
+        BTreeMap::from([(
+            model_table.clone(),
+            vec![column("id", "BIGINT"), column("COL_001", "DOUBLE")],
+        )]),
+        1,
+    );
     storage::save_catalog(
         &storage::catalog_cache_path(dir.path(), profile.id),
         &catalog,
@@ -367,6 +377,25 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
     // Selecting the dbt model opens the Show dbt details sheet.
     app.wait_until(cx, "dbt details sheet opened", TIMEOUT, |window, _| {
         label(window, "dbt-details-Unique ID").as_deref() == Some(model_id.as_str())
+    });
+
+    // A column of the table opens the dbt details at its definition.
+    app.press(cx, "escape");
+    app.wait_gone(cx, "dbt-details-Unique ID");
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, &format!("{model_table}.col_001"));
+    app.wait_until(cx, "column listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == "COL_001")
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_for(cx, "dbt-details-column-col_001");
+    app.update(cx, |window, _| {
+        let card = window.find("dbt-details-column-col_001");
+        assert!(card.visible(), "the column definition is on screen");
     });
 }
 

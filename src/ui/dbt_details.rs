@@ -71,6 +71,22 @@ impl Qrow {
         self.open_dbt_details_sheet(view, window, cx);
     }
 
+    /// Open the details sheet of the dbt resource `unique_id` of `profile`
+    /// at the definition of its column `column`.
+    pub(super) fn open_dbt_details_at_column(
+        &mut self,
+        profile: Uuid,
+        unique_id: &str,
+        column: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dbt_details(profile, unique_id, window, cx);
+        if let Some(view) = self.dbt_details.clone() {
+            view.update(cx, |view, cx| view.reveal_column(column, cx));
+        }
+    }
+
     /// Open the sheet of the details `view`.
     fn open_dbt_details_sheet(
         &mut self,
@@ -188,6 +204,9 @@ pub(super) struct DbtDetailsView {
     filter: Entity<InputState>,
     /// The positions of the columns that match the filter.
     matching: Vec<usize>,
+    /// The position of the column that the sheet opened at. It has a
+    /// highlight.
+    revealed_column: Option<usize>,
     rows: Vec<Row>,
     /// The list measures all rows, so that the scrollbar has the right
     /// size. A large model takes one long frame to measure.
@@ -642,6 +661,7 @@ impl DbtDetailsView {
             data: None,
             filter,
             matching: Vec::new(),
+            revealed_column: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_all(),
             shown_changed: false,
@@ -860,6 +880,36 @@ impl DbtDetailsView {
         true
     }
 
+    /// Open the columns and scroll to the column `name`, which shows with a
+    /// highlight. Letter case does not matter, because the catalog and the
+    /// manifest can write a name differently. Without the column, the
+    /// columns open at their header.
+    fn reveal_column(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let name = name.to_lowercase();
+        self.revealed_column = data
+            .columns
+            .iter()
+            .position(|column| column.name.to_lowercase() == name);
+        self.open[Part::Columns.position()] = true;
+        self.rows = self.make_rows();
+        self.list.reset(self.rows.len());
+        self.keep_filter_rendered(cx);
+        let target = match self.revealed_column {
+            Some(position) => Row::Column(position),
+            None => Row::Part(Part::Columns),
+        };
+        if let Some(item_ix) = self.rows.iter().position(|row| *row == target) {
+            self.list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
     /// Give the list the focus handle of the filter, so that the list
     /// keeps the filter row and its keyboard input when the user scrolls
     /// it out of view.
@@ -934,6 +984,7 @@ impl DbtDetailsView {
         self.unique_id = unique_id;
         self.open = open;
         self.pending_anchor = None;
+        self.revealed_column = None;
         // The SQL belongs to the old resource. The Markdown of the
         // resources in the history stays for a way back.
         let kept: Vec<&str> = std::iter::once(self.unique_id.as_str())
@@ -1335,7 +1386,11 @@ impl DbtDetailsView {
                     .px_3()
                     .py_2()
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(if self.revealed_column == Some(position) {
+                        cx.theme().ring
+                    } else {
+                        cx.theme().border
+                    })
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().group_box)
                     .gap_1()

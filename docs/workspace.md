@@ -295,8 +295,10 @@ connection, or workspace. Hover over a cut name to see the full name.
 
 A table or view that a dbt model, seed, snapshot, or source builds shows its
 dbt kind, for example `dbt table`, in place of **Table**. Selecting it opens
-the **Show dbt details** sheet. A dbt resource without a table in the cached
-catalog does not show in Quick Jump.
+the **Show dbt details** sheet. Selecting a column of such a table opens the
+sheet at the column: the **Columns** part opens, and the column shows with a
+highlight. A dbt resource without a table in the cached catalog does not show
+in Quick Jump.
 
 Selecting a schema, table, view, or column opens the Connections sidebar if it
 is hidden, expands the parent nodes, selects the row, and scrolls it into view.
