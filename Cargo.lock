@@ -5570,6 +5570,7 @@ dependencies = [
  "gpui-kit",
  "httparse",
  "keyring",
+ "lsp-types",
  "lz4_flex",
  "minisign",
  "minisign-verify",

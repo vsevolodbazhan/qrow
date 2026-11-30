@@ -280,6 +280,22 @@ fn base_commands() -> Vec<Command> {
             [(ToggleComment, Some("SqlEditor"))]
         ),
         command!(
+            "go_to_definition",
+            "Go to Definition",
+            Editor,
+            Editor,
+            Keys("f12"),
+            [(GoToDefinition, Some("SqlEditor"))]
+        ),
+        command!(
+            "show_dbt_details",
+            "Show dbt Details",
+            Editor,
+            Editor,
+            Keys("alt-f12"),
+            [(ShowDbtDetails, Some("SqlEditor"))]
+        ),
+        command!(
             "new_tab",
             "New Tab",
             Tabs,

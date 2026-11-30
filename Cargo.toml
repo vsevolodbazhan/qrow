@@ -50,7 +50,7 @@ default-run = "qrow"
 
 [features]
 default = ["ui"]
-ui = ["dep:gpui-kit", "dep:tree-sitter-sequel", "dep:async-channel"]
+ui = ["dep:gpui-kit", "dep:tree-sitter-sequel", "dep:async-channel", "dep:lsp-types"]
 ui-test = ["ui", "gpui-kit/test-support"]
 
 [[bin]]
@@ -69,6 +69,9 @@ qrow-thrift = { path = "crates/qrow-thrift" }
 anyhow = "1"
 async-channel = { version = "2", optional = true }
 gpui-kit = { version = "=0.6.6", features = ["tree-sitter"], optional = true }
+# The location types of the editor's Go to Definition hook. GPUI Kit uses the
+# same version and does not export them.
+lsp-types = { version = "=0.97.0", optional = true }
 tree-sitter-sequel = { version = "0.3.8", optional = true }
 base64 = "0.22"
 lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }

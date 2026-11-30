@@ -1588,6 +1588,8 @@ fn command_keywords(id: &str) -> &'static str {
         "run_and_export" => "execute download csv parquet",
         "format_sql" => "prettify beautify indent sql",
         "toggle_comment" => "sql line comment",
+        "go_to_definition" => "jump navigate declaration table column cte schema tree",
+        "show_dbt_details" => "dbt model documentation column description",
         "import_sql_file" => "open load file",
         "save_as_sql_file" => "write file export sql",
         "toggle_results" => "hide show bottom panel",

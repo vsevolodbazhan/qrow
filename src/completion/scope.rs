@@ -140,6 +140,9 @@ pub enum ClauseContext {
 pub struct OuterSource {
     pub source: Source,
     pub visible_ctes: Vec<usize>,
+    /// How many query blocks out the source is: 0 for the block right
+    /// around the subquery at the cursor.
+    pub level: usize,
 }
 
 /// Full scope analysis of one SQL statement at a cursor offset.
@@ -946,9 +949,13 @@ impl<'a> Analyzer<'a> {
                 .map(|source| OuterSource {
                     source,
                     visible_ctes: visible.to_vec(),
+                    level: 0,
                 })
                 .collect();
-            next_outer_sources.extend(outer_sources.iter().cloned());
+            next_outer_sources.extend(outer_sources.iter().cloned().map(|outer| OuterSource {
+                level: outer.level + 1,
+                ..outer
+            }));
             let mut next_outer_subqueries = subqueries.clone();
             next_outer_subqueries.extend(outer_subqueries.iter().cloned());
             for (open, close_opt) in nested_cursor_parens {
@@ -1101,6 +1108,7 @@ impl<'a> Analyzer<'a> {
                                 .map(|source| OuterSource {
                                     source,
                                     visible_ctes: visible.to_vec(),
+                                    level: 0,
                                 })
                                 .collect()
                         } else {

@@ -1,0 +1,636 @@
+//! Go to Definition and Show dbt details in the SQL editor.
+//!
+//! [`crate::completion::definition`] finds what the name at the cursor
+//! refers to. This module follows it: a CTE, a subquery, or one of their
+//! columns moves the cursor to its declaration in the SQL; a schema, table,
+//! view, or column selects its row in the schema tree; Show dbt details
+//! opens the dbt resource of a table or column. A column that more than one
+//! table of the statement has opens a short list to choose from.
+//!
+//! The editor underlines the name under the pointer while ⌘ (Ctrl) is held,
+//! through its definition provider. A ⌘-click sends the location to the
+//! show-document hook, which hands it to Qrow.
+
+use super::catalog_tree::CatalogTarget;
+use super::commands::command_notice;
+use super::*;
+use crate::completion::{Choice, Definition, LocalKind, Target};
+use gpui_kit::assets::IconName as Icons;
+use gpui_kit::component::input::{DefinitionProvider, Position, Rope, RopeExt as _};
+use gpui_kit::component::{Icon, h_flex};
+use std::ops::Range;
+use std::rc::Rc;
+
+/// The target URI of every location that the provider gives. Qrow follows
+/// the location itself; the URI only marks it.
+const DEFINITION_URI: &str = "qrow:definition";
+
+/// What the user asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Follow {
+    /// Go to Definition: the declaration in the SQL, or the row in the
+    /// schema tree.
+    Definition,
+    /// Show dbt details of the table or column.
+    Dbt,
+}
+
+/// The definition provider of the editor of one query tab.
+struct SqlDefinitions {
+    qrow: WeakEntity<Qrow>,
+    tab: Uuid,
+}
+
+impl DefinitionProvider for SqlDefinitions {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
+        let Some(qrow) = self.qrow.upgrade() else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let qrow = qrow.read(cx);
+        let links = qrow
+            .definition_in_tab(self.tab, &text.to_string(), offset)
+            .filter(|(profile, definition)| {
+                definition
+                    .choices
+                    .iter()
+                    .any(|choice| qrow.reachable(*profile, &choice.target))
+            })
+            .and_then(|(_, definition)| {
+                let range = lsp_types::Range {
+                    start: text.offset_to_position(definition.origin.start),
+                    end: text.offset_to_position(definition.origin.end),
+                };
+                Some(lsp_types::LocationLink {
+                    origin_selection_range: Some(range),
+                    target_uri: DEFINITION_URI.parse().ok()?,
+                    target_range: range,
+                    target_selection_range: range,
+                })
+            });
+        Task::ready(Ok(links.into_iter().collect()))
+    }
+}
+
+impl Qrow {
+    /// Give the editor of `tab` its definition provider and the hook that
+    /// follows a ⌘-click.
+    pub(super) fn install_definitions(
+        &self,
+        input: &Entity<EditorState>,
+        tab: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let qrow = cx.weak_entity();
+        let follow = qrow.clone();
+        input.update(cx, |state, _| {
+            let lsp = state.lsp_mut();
+            lsp.definition_provider = Some(Rc::new(SqlDefinitions { qrow, tab }));
+            lsp.show_document = Some(Rc::new(move |params, window, cx| {
+                if params.uri.as_str() != DEFINITION_URI {
+                    return false;
+                }
+                // The editor is busy with the click, so follow it after.
+                let position = params.selection.map(|range| range.start);
+                let qrow = follow.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = qrow.update(cx, |this, cx| {
+                        this.follow_clicked_definition(tab, position, window, cx);
+                    });
+                });
+                true
+            }));
+        });
+    }
+
+    /// The connection of `tab` and the definition at `offset` of `sql`.
+    fn definition_in_tab(
+        &self,
+        tab: Uuid,
+        sql: &str,
+        offset: usize,
+    ) -> Option<(Option<Uuid>, Definition)> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == tab)?;
+        let profile = tab
+            .saved
+            .profile
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == id));
+        let database_type = self.tab_database_type(tab.saved.profile);
+        let catalog = profile
+            .filter(|profile| profile.catalog.browses())
+            .and_then(|profile| self.catalog.catalog(profile.id));
+        let default_schema = profile.map_or("", |profile| profile.default_schema());
+        let definition =
+            crate::completion::definition(sql, offset, database_type, catalog, default_schema)?;
+        Some((profile.map(|profile| profile.id), definition))
+    }
+
+    /// The catalog of `profile` when Qrow reads metadata for it.
+    fn browsed_catalog(&self, profile: Option<Uuid>) -> Option<&crate::catalog::Catalog> {
+        let profile = profile.and_then(|id| self.profiles.iter().find(|p| p.id == id))?;
+        if !profile.catalog.browses() {
+            return None;
+        }
+        self.catalog.catalog(profile.id)
+    }
+
+    /// Whether Go to Definition can show `target`: a declaration in the
+    /// SQL, or a row of the schema tree that the cache has or that a read
+    /// of its parent can show.
+    fn reachable(&self, profile: Option<Uuid>, target: &Target) -> bool {
+        if matches!(target, Target::Local { .. }) {
+            return true;
+        }
+        let Some(catalog) = self.browsed_catalog(profile) else {
+            return false;
+        };
+        match target {
+            Target::Local { .. } => true,
+            Target::Schema { cached, .. } => *cached,
+            Target::Relation { schema, cached, .. } => {
+                *cached
+                    || catalog
+                        .schema(schema)
+                        .is_some_and(|schema| schema.relations.is_none())
+            }
+            Target::Column {
+                schema,
+                relation,
+                cached,
+                ..
+            } => *cached || catalog.relation(schema, relation).is_some(),
+        }
+    }
+
+    /// Go to Definition of the name at the cursor of the active editor.
+    pub(super) fn go_to_definition(
+        &mut self,
+        _: &GoToDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_cursor(Follow::Definition, window, cx);
+    }
+
+    /// Show dbt details of the table or column at the cursor of the active
+    /// editor.
+    pub(super) fn show_dbt_details_at_cursor(
+        &mut self,
+        _: &ShowDbtDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_cursor(Follow::Dbt, window, cx);
+    }
+
+    fn follow_cursor(&mut self, follow: Follow, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let tab_id = tab.saved.id;
+        let (sql, cursor) = {
+            let input = tab.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        self.follow_at(tab_id, &sql, cursor, follow, window, cx);
+    }
+
+    /// Follow a ⌘-click on the name that starts at `position`.
+    fn follow_clicked_definition(
+        &mut self,
+        tab: Uuid,
+        position: Option<Position>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == tab)
+            .map(|tab| tab.input.clone())
+        else {
+            return;
+        };
+        let (sql, offset) = {
+            let input = input.read(cx);
+            let offset = position.map_or(input.cursor(), |position| {
+                input.text().position_to_offset(&position)
+            });
+            (input.value().to_string(), offset)
+        };
+        self.follow_at(tab, &sql, offset, Follow::Definition, window, cx);
+    }
+
+    fn follow_at(
+        &mut self,
+        tab: Uuid,
+        sql: &str,
+        offset: usize,
+        follow: Follow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_completion(cx);
+        let profile = self
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == tab)
+            .and_then(|tab| tab.saved.profile);
+        // The first use in a session reads the cache file on this computer.
+        if let Some(profile) = profile
+            && self
+                .profiles
+                .iter()
+                .any(|candidate| candidate.id == profile && candidate.catalog.browses())
+        {
+            self.ensure_catalog(profile);
+        }
+        let found = self.definition_in_tab(tab, sql, offset);
+        match follow {
+            Follow::Definition => self.follow_definition(tab, found, window, cx),
+            Follow::Dbt => self.follow_dbt(found, window, cx),
+        }
+    }
+
+    fn follow_definition(
+        &mut self,
+        tab: Uuid,
+        found: Option<(Option<Uuid>, Definition)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((profile, definition)) = found else {
+            command_notice(
+                "No definition found",
+                "Place the cursor on the name of a schema, table, column, or common table \
+                 expression.",
+                window,
+                cx,
+            );
+            return;
+        };
+        let choices: Vec<Choice> = definition
+            .choices
+            .iter()
+            .filter(|choice| self.reachable(profile, &choice.target))
+            .cloned()
+            .collect();
+        match choices.as_slice() {
+            [] => self.unreachable_notice(profile, &definition.name, window, cx),
+            [choice] => {
+                let target = choice.target.clone();
+                self.show_target(tab, profile, target, window, cx);
+            }
+            _ => self.open_definition_chooser(
+                tab,
+                profile,
+                definition.origin.clone(),
+                choices.into_iter().map(|choice| (choice, None)).collect(),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Tell why a catalog name has no definition to show.
+    fn unreachable_notice(
+        &self,
+        profile: Option<Uuid>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let profile = profile.and_then(|id| self.profiles.iter().find(|p| p.id == id));
+        match profile {
+            None => command_notice(
+                "No connection",
+                "Choose a connection for the tab to find its tables and columns.",
+                window,
+                cx,
+            ),
+            Some(profile) if !profile.catalog.browses() => command_notice(
+                "Metadata refresh is off",
+                "Turn on metadata refresh for the connection to find its tables and columns.",
+                window,
+                cx,
+            ),
+            Some(_) => command_notice(
+                "No definition found",
+                format!("{name} is not in the cached metadata. Refresh metadata to read it."),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Show `target`: select its declaration in the SQL of `tab`, or its
+    /// row in the schema tree.
+    fn show_target(
+        &mut self,
+        tab: Uuid,
+        profile: Option<Uuid>,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog_target = match target {
+            Target::Local { range, .. } => {
+                if let Some(tab) = self.tabs.iter().find(|candidate| candidate.saved.id == tab) {
+                    tab.input.update(cx, |state, cx| {
+                        state.set_selected_range(range, cx);
+                        state.focus(window, cx);
+                    });
+                }
+                return;
+            }
+            target => target,
+        };
+        let Some(profile) = profile else {
+            return;
+        };
+        let cached_relation = |schema: &str, relation: &str| {
+            self.catalog
+                .catalog(profile)
+                .is_some_and(|catalog| catalog.relation(schema, relation).is_some())
+        };
+        let reveal = match catalog_target {
+            Target::Schema { schema, .. } => CatalogTarget::Schema { profile, schema },
+            Target::Relation {
+                schema,
+                relation,
+                cached: true,
+            } => CatalogTarget::Relation {
+                profile,
+                schema,
+                relation,
+            },
+            // A schema without its table list shows the table after its read.
+            Target::Relation { schema, .. } => CatalogTarget::Schema { profile, schema },
+            Target::Column {
+                schema,
+                relation,
+                column,
+                cached: true,
+            } => CatalogTarget::Column {
+                profile,
+                schema,
+                relation,
+                column,
+                column_ix: None,
+            },
+            // A table without cached columns shows them after its read.
+            Target::Column {
+                schema, relation, ..
+            } if cached_relation(&schema, &relation) => CatalogTarget::Relation {
+                profile,
+                schema,
+                relation,
+            },
+            Target::Column { schema, .. } => CatalogTarget::Schema { profile, schema },
+            Target::Local { .. } => return,
+        };
+        self.reveal_catalog_target(reveal, window, cx);
+    }
+
+    fn follow_dbt(
+        &mut self,
+        found: Option<(Option<Uuid>, Definition)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_id = self.tabs.get(self.active).and_then(|tab| tab.saved.profile);
+        let Some(profile) = profile_id.and_then(|id| self.profiles.iter().find(|p| p.id == id))
+        else {
+            command_notice(
+                "No connection",
+                "Choose a connection for the tab, then attach a dbt project to it.",
+                window,
+                cx,
+            );
+            return;
+        };
+        if profile.dbt.is_none() {
+            command_notice(
+                "No dbt project",
+                "Attach a dbt project to the connection in its settings.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let profile = profile.id;
+        let Some(lookup) = self.dbt_lookup(profile) else {
+            command_notice(
+                "The dbt project is not ready",
+                "Wait until the dbt manifest loads, then try again.",
+                window,
+                cx,
+            );
+            return;
+        };
+        let mut choices: Vec<(Choice, Option<String>)> = Vec::new();
+        let origin = found
+            .as_ref()
+            .map(|(_, definition)| definition.origin.clone());
+        for choice in found
+            .map(|(_, definition)| definition.choices)
+            .unwrap_or_default()
+        {
+            let (schema, relation) = match &choice.target {
+                Target::Relation {
+                    schema, relation, ..
+                }
+                | Target::Column {
+                    schema, relation, ..
+                } => (schema, relation),
+                Target::Schema { .. } | Target::Local { .. } => continue,
+            };
+            let Some(badge) = lookup.badge(schema, relation, None) else {
+                continue;
+            };
+            if !choices.iter().any(|(known, id)| {
+                id.as_deref() == Some(badge.unique_id.as_str()) && known.target == choice.target
+            }) {
+                choices.push((choice, Some(badge.unique_id)));
+            }
+        }
+        match (choices.len(), origin) {
+            (0, _) | (_, None) => command_notice(
+                "No dbt resource found",
+                "Place the cursor on a table or column that a dbt model, seed, snapshot, or \
+                 source builds.",
+                window,
+                cx,
+            ),
+            (1, _) => {
+                let (choice, unique_id) = choices.remove(0);
+                if let Some(unique_id) = unique_id {
+                    self.show_dbt_target(profile, &unique_id, &choice.target, window, cx);
+                }
+            }
+            (_, Some(origin)) => {
+                let tab = self.tabs[self.active].saved.id;
+                self.open_definition_chooser(tab, Some(profile), origin, choices, window, cx);
+            }
+        }
+    }
+
+    /// Open the dbt details of `unique_id`, at the column of `target` when
+    /// it is a column.
+    fn show_dbt_target(
+        &mut self,
+        profile: Uuid,
+        unique_id: &str,
+        target: &Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.activity.read(cx).is_open() {
+            self.activity
+                .update(cx, |activity, cx| activity.close(window, cx));
+        }
+        self.uncover_workspace(window, cx);
+        self.dbt_details_origin = None;
+        match target {
+            Target::Column { column, .. } if !column.is_empty() => {
+                self.open_dbt_details_at_column(profile, unique_id, column, window, cx);
+            }
+            _ => self.open_dbt_details(profile, unique_id, window, cx),
+        }
+    }
+
+    /// A short list below the name at `origin` to choose the source of a
+    /// column. A choice with a dbt resource ID opens its dbt details;
+    /// others go to their definition.
+    fn open_definition_chooser(
+        &mut self,
+        tab: Uuid,
+        profile: Option<Uuid>,
+        origin: Range<usize>,
+        choices: Vec<(Choice, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == tab)
+            .map(|tab| tab.input.clone())
+        else {
+            return;
+        };
+        let position = input
+            .read(cx)
+            .range_to_bounds(&origin)
+            .map(|bounds| point(bounds.left(), bounds.bottom() + self.ui_px(4.)))
+            .unwrap_or_else(|| window.mouse_position());
+        let code_font: SharedString = self.settings.editor_font_family.clone().into();
+        let qrow = cx.weak_entity();
+        let rows: Vec<(SharedString, SharedString, Icons, Choice, Option<String>)> = choices
+            .into_iter()
+            .map(|(choice, unique_id)| {
+                let (label, detail, icon) = choice_text(&choice);
+                (label.into(), detail.into(), icon, choice, unique_id)
+            })
+            .collect();
+        self.open_context_menu(
+            position,
+            move |menu, _, _| {
+                rows.into_iter().enumerate().fold(
+                    menu,
+                    |menu, (index, (label, detail, icon, choice, id))| {
+                        let code_font = code_font.clone();
+                        let qrow = qrow.clone();
+                        menu.item(
+                            PopupMenuItem::element(move |_, cx| {
+                                h_flex()
+                                    .id(SharedString::from(format!("definition-choice-{index}")))
+                                    .test_support()
+                                    .aria_label(label.clone())
+                                    .w_full()
+                                    .gap_4()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(code_font.clone())
+                                            .whitespace_nowrap()
+                                            .child(label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .whitespace_nowrap()
+                                            .child(detail.clone()),
+                                    )
+                            })
+                            .icon(Icon::new(icon))
+                            .on_click(move |_, window, cx| {
+                                let choice = choice.clone();
+                                let id = id.clone();
+                                let _ = qrow.update(cx, |this, cx| match (id, profile) {
+                                    (Some(id), Some(profile)) => {
+                                        this.show_dbt_target(
+                                            profile,
+                                            &id,
+                                            &choice.target,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    _ => this.show_target(tab, profile, choice.target, window, cx),
+                                });
+                            }),
+                        )
+                    },
+                )
+            },
+            window,
+            cx,
+        );
+    }
+}
+
+/// The name, the place, and the icon of a choice in the list.
+fn choice_text(choice: &Choice) -> (String, String, Icons) {
+    let qualified = |name: &str| match &choice.via {
+        Some(via) => format!("{via}.{name}"),
+        None => name.to_owned(),
+    };
+    match &choice.target {
+        Target::Column {
+            schema,
+            relation,
+            column,
+            ..
+        } => (
+            qualified(column),
+            format!("{schema}.{relation}"),
+            Icons::Table,
+        ),
+        Target::Relation {
+            schema, relation, ..
+        } => (relation.clone(), schema.clone(), Icons::Table),
+        Target::Schema { schema, .. } => (schema.clone(), "schema".into(), Icons::Database),
+        Target::Local {
+            kind, name, owner, ..
+        } => {
+            let detail = match kind {
+                LocalKind::Cte => "cte".into(),
+                LocalKind::Subquery => "subquery".into(),
+                LocalKind::Column => owner.clone().unwrap_or_default(),
+            };
+            (qualified(name), detail, Icons::Layers)
+        }
+    }
+}

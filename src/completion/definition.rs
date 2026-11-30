@@ -116,6 +116,9 @@ pub(super) fn definition_in(
                 kind,
             }
         })
+        // Without blanks and comments, so that `b . status` is one dotted
+        // name.
+        .filter(|token| !token.is_blank())
         .collect();
     // The name that has the cursor, or else the name that ends at it.
     let at = tokens
@@ -153,12 +156,16 @@ pub(super) fn definition_in(
         })
         .collect();
     let segment = (at - first) / 2;
-    let next = tokens[last + 1..].iter().find(|token| !token.is_blank());
-    // A function call, like `count(` or `schema.function(`.
-    if next.is_some_and(|token| token.kind == Kind::Plain && token.text == "(") {
+    let previous = first.checked_sub(1).map(|index| &tokens[index]);
+    // A function call, like `count(` or `schema.function(`, but not the
+    // column list after `INSERT INTO table`.
+    if tokens
+        .get(last + 1)
+        .is_some_and(|token| token.kind == Kind::Plain && token.text == "(")
+        && !previous.is_some_and(|token| token.is(&["INTO"]))
+    {
         return None;
     }
-    let previous = tokens[..first].iter().rev().find(|token| !token.is_blank());
     let in_from = super::clause_is_from(&tokens[..first]);
     let relation = previous.is_some_and(|token| {
         token.is(&RELATION_WORDS) || (token.kind == Kind::Plain && token.text == "," && in_from)
@@ -227,6 +234,13 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Whether names that differ only in letter case are the same name.
+    /// Postgres folds unquoted names when they are read, and then compares
+    /// them exactly.
+    fn folds(&self) -> bool {
+        self.database_type != DatabaseType::Postgres
+    }
+
     fn schema(&self, name: &str) -> Option<(&'a String, &'a Schema)> {
         let catalog = self.catalog?;
         catalog
@@ -236,7 +250,7 @@ impl<'a> Resolver<'a> {
                 catalog
                     .schemas
                     .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .find(|(key, _)| self.folds() && key.eq_ignore_ascii_case(name))
             })
             .map(|(key, schema)| (key, schema.as_ref()))
     }
@@ -249,7 +263,7 @@ impl<'a> Resolver<'a> {
             .or_else(|| {
                 relations
                     .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .find(|(key, _)| self.folds() && key.eq_ignore_ascii_case(name))
             })
             .map(|(key, relation)| (schema_name, key, relation.as_ref()))
     }
@@ -309,11 +323,6 @@ impl<'a> Resolver<'a> {
                 columns
                     .iter()
                     .find(|candidate| self.same(&candidate.name, column))
-            })
-            .or_else(|| {
-                columns
-                    .iter()
-                    .find(|candidate| candidate.name.eq_ignore_ascii_case(column))
             });
         match found {
             Some(found) => Found::Target(Target::Column {
@@ -520,13 +529,32 @@ impl<'a> Resolver<'a> {
             }
         }
         let mut choices = self.owners(&entries, column);
-        if choices.is_empty() {
-            // A correlated subquery can use the columns of the query around it.
+        // A correlated subquery can use the columns of the queries around
+        // it. The nearest query with the column wins.
+        let mut levels: Vec<usize> = analysis
+            .outer_sources
+            .iter()
+            .map(|outer| outer.level)
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        for level in levels {
+            if !choices.is_empty() {
+                break;
+            }
             let outer: Vec<ScopeEntry<'a>> = analysis
                 .outer_sources
                 .iter()
+                .filter(|outer| outer.level == level)
                 .map(|outer| ScopeEntry::Named(&outer.source, &outer.visible_ctes))
-                .chain(analysis.outer_subqueries.iter().map(ScopeEntry::Subquery))
+                .collect();
+            choices = self.owners(&outer, column);
+        }
+        if choices.is_empty() {
+            let outer: Vec<ScopeEntry<'a>> = analysis
+                .outer_subqueries
+                .iter()
+                .map(ScopeEntry::Subquery)
                 .collect();
             choices = self.owners(&outer, column);
         }
@@ -615,15 +643,32 @@ impl<'a> Resolver<'a> {
             owner: Some(relation.name.clone()),
             range: range.clone(),
         };
-        if let Some(explicit) = &relation.explicit_columns
-            && let Some(index) = explicit.iter().position(|name| self.same(name, column))
-        {
-            return relation
-                .explicit_ranges
-                .get(index)
-                .map(|range| local(range, &explicit[index]));
+        // An explicit column list renames the columns of the body. Postgres
+        // keeps the names of the columns after the end of a shorter list.
+        let mut skip = 0;
+        if let Some(explicit) = &relation.explicit_columns {
+            if let Some(index) = explicit.iter().position(|name| self.same(name, column)) {
+                return relation
+                    .explicit_ranges
+                    .get(index)
+                    .map(|range| local(range, &explicit[index]));
+            }
+            skip = explicit.len();
         }
-        for projection in &relation.projections {
+        for (position, projection) in relation.projections.iter().enumerate() {
+            // A `*` has an unknown count of columns, so the columns after
+            // it cannot be matched with the explicit list.
+            if position < skip
+                && matches!(
+                    projection,
+                    Projection::All | Projection::QualifiedAll { .. }
+                )
+            {
+                return None;
+            }
+            if position < skip {
+                continue;
+            }
             match projection {
                 Projection::Column {
                     name,

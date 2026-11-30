@@ -2400,6 +2400,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.auto_scroll.stop();
     }
 
+    /// Qrow patch: a pressed or released modifier updates the state under a
+    /// still pointer, like Cmd-hover for go-to-definition.
+    pub(super) fn on_modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let position = window.mouse_position();
+        let offset = self
+            .last_bounds
+            .as_ref()
+            .filter(|bounds| bounds.contains(&position))
+            .map(|_| self.index_for_mouse_position(position).0);
+        M::on_modifiers_changed(self, offset, event, window, cx);
+        cx.notify();
+    }
+
     pub(super) fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -4401,7 +4419,7 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
             .on_mouse_move(window.listener_for(&entity, InputBaseState::on_mouse_move))
             .on_scroll_wheel(window.listener_for(&entity, InputBaseState::on_scroll_wheel))
             .when(self.is_multi_line() && !self.disabled, |this| {
-                this.on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
+                this.on_modifiers_changed(cx.listener(InputBaseState::on_modifiers_changed))
             })
             .when(!self.disabled, |this| {
                 if self.is_multi_line() && window.modifiers().alt {

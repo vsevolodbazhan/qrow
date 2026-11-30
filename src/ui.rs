@@ -30,6 +30,7 @@ mod shortcuts;
 mod shortcuts_page;
 mod sign_in_view;
 mod sql_completion;
+mod sql_definition;
 mod sql_files;
 mod status_dot;
 mod status_tooltip;
@@ -143,7 +144,9 @@ actions!(
         RevealWorkspaceFolder,
         SubmitWorkspaceName,
         OpenQuickJump,
-        OpenCommandPalette
+        OpenCommandPalette,
+        GoToDefinition,
+        ShowDbtDetails
     ]
 );
 #[derive(Action, Clone, PartialEq, Eq)]
@@ -1470,6 +1473,7 @@ impl Qrow {
                 .placeholder(shortcuts::run_hint(cx))
                 .default_value(saved.sql.clone())
         });
+        self.install_definitions(&input, tab_id, cx);
         let subscription = cx.subscribe(&input, move |this, _, event, cx| {
             if matches!(event, InputEvent::Blur) {
                 this.close_completion(cx);

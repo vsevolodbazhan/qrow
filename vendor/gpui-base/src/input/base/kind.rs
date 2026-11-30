@@ -294,6 +294,17 @@ pub trait InputModeKind: sealed::Sealed + Sized + 'static {
     ) {
     }
 
+    /// Reacts to a pressed or released modifier key. `offset` is the text
+    /// under the pointer, when the pointer is over the input.
+    fn on_modifiers_changed(
+        _state: &mut InputBaseState<Self>,
+        _offset: Option<usize>,
+        _event: &gpui::ModifiersChangedEvent,
+        _window: &mut Window,
+        _cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) {
+    }
+
     /// Reacts to the pointer moving, for the hover popover.
     fn on_mouse_move(
         _state: &mut InputBaseState<Self>,

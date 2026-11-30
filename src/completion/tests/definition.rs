@@ -307,3 +307,66 @@ fn the_statement_at_the_cursor_is_the_scope() {
         [column("bookings", "status", true)]
     );
 }
+
+#[test]
+fn blanks_and_comments_around_a_dot_keep_one_dotted_name() {
+    assert_eq!(
+        targets("SELECT b . sta|tus FROM avia.bookings b JOIN avia.flight_events e ON true"),
+        [column("bookings", "status", true)]
+    );
+    assert_eq!(
+        targets("SELECT b /* x */.sta|tus FROM avia.bookings b JOIN avia.flight_events e ON true"),
+        [column("bookings", "status", true)]
+    );
+}
+
+#[test]
+fn an_explicit_cte_column_list_hides_the_names_of_the_body() {
+    assert_eq!(
+        targets("WITH c (x) AS (SELECT amount FROM avia.bookings) SELECT c.amo|unt FROM c"),
+        []
+    );
+    // Postgres keeps the names of the columns after a shorter list.
+    let sql = "WITH c (x) AS (SELECT amount, status FROM avia.bookings) SELECT c.status FROM c";
+    let at = sql.rfind("status").unwrap() + 1;
+    let (_, found) =
+        super::super::definition(sql, at, DatabaseType::Postgres, Some(&catalog(NOW)), "avia")
+            .map_or((String::new(), None), |found| (String::new(), Some(found)));
+    assert_eq!(
+        found.unwrap().choices[0].target,
+        local(
+            LocalKind::Column,
+            "status",
+            Some("c"),
+            word(sql, "status", 0)
+        )
+    );
+}
+
+#[test]
+fn postgres_compares_quoted_names_exactly() {
+    let (_, found) = at(
+        "SELECT b.\"STA|TUS\" FROM avia.bookings b",
+        DatabaseType::Postgres,
+    );
+    assert_eq!(found, None);
+}
+
+#[test]
+fn a_correlated_column_belongs_to_the_nearest_query_that_has_it() {
+    assert_eq!(
+        targets(
+            "SELECT * FROM avia.bookings b WHERE EXISTS (SELECT 1 FROM avia.flight_events e \
+             WHERE EXISTS (SELECT 1 FROM avia.flights f WHERE sta|tus = 'x'))"
+        ),
+        [column("flight_events", "status", true)]
+    );
+}
+
+#[test]
+fn an_insert_target_with_a_column_list_is_a_relation() {
+    assert_eq!(
+        targets("INSERT INTO avia.book|ings (booking_id) VALUES (1)"),
+        [relation("avia", "bookings", true)]
+    );
+}
