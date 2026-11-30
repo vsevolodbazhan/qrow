@@ -669,3 +669,82 @@ fn palette_preserves_text_field_focus_and_excludes_disabled_shared_catalogs(
         |_, _| app.saved().tabs[0].sql == "SELECT 9",
     );
 }
+
+#[gpui_kit::test]
+fn quick_jump_runs_async_search_on_large_catalog_and_confirms_latest_query(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = offline_profile("Warehouse");
+    let mut catalog = Catalog::new(&profile);
+    catalog.apply_schemas(vec!["warehouse".into()], &CatalogSettings::default(), 1);
+    let relations: Vec<RelationEntry> = (0..300)
+        .map(|ix| RelationEntry {
+            name: format!("table_{ix:03}"),
+            kind: RelationKind::Table,
+            comment: None,
+        })
+        .collect();
+    catalog.apply_relations("warehouse", None, relations, 1);
+    let cols: Vec<CatalogColumn> = (0..20)
+        .map(|c| CatalogColumn {
+            name: format!("col_{c:02}"),
+            data_type: "BIGINT".into(),
+            comment: None,
+        })
+        .collect();
+    let mut col_map = BTreeMap::new();
+    for ix in 0..300 {
+        col_map.insert(format!("table_{ix:03}"), cols.clone());
+    }
+    catalog.apply_columns("warehouse", None, col_map, 1);
+    let path = storage::catalog_cache_path(dir.path(), profile.id);
+    storage::save_catalog(&path, &catalog).unwrap();
+
+    let workspace = Workspace {
+        tabs: vec![SavedTab {
+            title: "Main".into(),
+            sql: "SELECT 1".into(),
+            ..SavedTab::new(1, Some(profile.id))
+        }],
+        profiles: vec![profile],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "table_275.col_11");
+    app.wait_until(
+        cx,
+        "async large catalog result appears",
+        TIMEOUT,
+        |window, _| {
+            selected_palette_options(window)
+                .iter()
+                .any(|text| text == "table_275.col_11")
+        },
+    );
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+
+    // Selecting the async Quick Jump match reveals the column in the catalog tree.
+    app.wait_until(cx, "col_11 selected in tree", TIMEOUT, |window, _| {
+        selected_tree_rows(window)
+            .iter()
+            .any(|row| row.contains("col_11"))
+    });
+
+    // Rapid type + immediate Enter (before waiting for background results)
+    // still confirms the latest query rather than a stale row.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "table_010.col_03");
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(cx, "col_03 selected in tree", TIMEOUT, |window, _| {
+        selected_tree_rows(window)
+            .iter()
+            .any(|row| row.contains("col_03"))
+    });
+}

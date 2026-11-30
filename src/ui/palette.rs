@@ -10,8 +10,8 @@ use super::catalog_tree::CatalogTarget;
 use super::dbt::resource_label;
 use super::shortcuts;
 use super::*;
-use crate::catalog::RelationKind;
-use crate::dbt::Kind as DbtKind;
+use crate::catalog::{Catalog, CatalogColumn, RelationKind};
+use crate::dbt::{Entry as DbtEntry, Index as DbtIndex, Kind as DbtKind};
 use crate::model::DatabaseType;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::tooltip::{ManagedTooltipExt as _, Tooltip};
@@ -23,11 +23,25 @@ use gpui_kit::component::{
     kbd::Kbd,
     v_flex,
 };
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::Cell,
+    cmp::{Ordering as CmpOrdering, Reverse},
+    collections::BinaryHeap,
+    ops::Range,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Maximum ranked matches installed into `Command` per query so virtual-list
-/// row measurement stays instant even with tens of thousands of columns.
-const MAX_RESULTS: usize = 80;
+/// row measurement stays instant even with hundreds of thousands of columns.
+const MAX_RESULTS: usize = 50;
+
+/// Snapshots with at most this many catalog relations + dbt entries run search
+/// synchronously to avoid an unnecessary thread hop on tiny workspaces.
+const SYNC_SEARCH_ITEM_LIMIT: usize = 250;
 
 /// Maximum items per catalog/dbt category when the Quick Jump query is empty.
 const EMPTY_DBT_LIMIT: usize = 8;
@@ -94,48 +108,28 @@ struct ConnectionItem {
 }
 
 #[derive(Clone, Debug)]
-struct DbtItem {
-    profile: Uuid,
-    profile_name: String,
-    unique_id: String,
-    label: String,
-    kind: DbtKind,
-    resource_kind: String,
-    schema: String,
-    identifier: String,
-    package: String,
-    tags: Vec<String>,
-    active_profile: bool,
+struct CatalogProfile {
+    id: Uuid,
+    name: String,
+    active: bool,
 }
 
-#[derive(Clone, Debug)]
-struct SchemaItem {
-    profile: Uuid,
-    profile_name: String,
-    schema: String,
-    active_profile: bool,
+/// Connections that share one immutable `Arc<Catalog>`.
+///
+/// Grouping by `Arc` pointer lets snapshot creation run in O(connections) with
+/// zero catalog string clones and lets Quick Jump score shared schemas, tables,
+/// and columns once instead of once per connection.
+#[derive(Clone)]
+struct CatalogGroup {
+    catalog: Arc<Catalog>,
+    profiles: Vec<CatalogProfile>,
 }
 
-#[derive(Clone, Debug)]
-struct RelationItem {
-    profile: Uuid,
-    profile_name: String,
-    schema: String,
-    relation: String,
-    kind: RelationKind,
-    active_profile: bool,
-}
-
-#[derive(Clone, Debug)]
-struct ColumnItem {
-    profile: Uuid,
-    profile_name: String,
-    schema: String,
-    relation: String,
-    column: String,
-    column_ix: usize,
-    data_type: String,
-    active_profile: bool,
+/// Connections that share one immutable `Arc<DbtIndex>`.
+#[derive(Clone)]
+struct DbtGroup {
+    index: Arc<DbtIndex>,
+    profiles: Vec<CatalogProfile>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,18 +142,41 @@ struct CommandEntry {
     keywords: &'static str,
 }
 
-/// In-memory snapshot of everything searchable by the palette.
+/// Zero-copy in-memory snapshot of everything searchable by the palette.
 #[derive(Clone, Default)]
 struct PaletteSnapshot {
     multiple_connections: bool,
     workspaces: Vec<WorkspaceItem>,
     tabs: Vec<TabItem>,
     connections: Vec<ConnectionItem>,
-    dbt_models: Vec<DbtItem>,
-    schemas: Vec<SchemaItem>,
-    relations: Vec<RelationItem>,
-    columns: Vec<ColumnItem>,
+    dbt_groups: Vec<DbtGroup>,
+    catalog_groups: Vec<CatalogGroup>,
     commands: Vec<CommandEntry>,
+}
+
+impl PaletteSnapshot {
+    /// True when the snapshot is small enough that synchronous search finishes
+    /// well under a millisecond without spawning a background task.
+    fn is_small(&self) -> bool {
+        let mut count = 0usize;
+        for group in &self.dbt_groups {
+            count += group.index.entries().len();
+            if count > SYNC_SEARCH_ITEM_LIMIT {
+                return false;
+            }
+        }
+        for group in &self.catalog_groups {
+            for schema in group.catalog.schemas.values() {
+                if let Some(rels) = &schema.relations {
+                    count += rels.len();
+                    if count > SYNC_SEARCH_ITEM_LIMIT {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,19 +214,22 @@ struct PresentedSection {
 pub(super) struct PaletteView {
     qrow: WeakEntity<Qrow>,
     command_state: Entity<CommandState>,
-    snapshot: PaletteSnapshot,
+    snapshot: Arc<PaletteSnapshot>,
     smooth_caret: bool,
     editor_font_family: SharedString,
     applied_query: SharedString,
+    displayed_query: SharedString,
     mode: PaletteMode,
     sections: Vec<PresentedSection>,
+    search_gen: Arc<AtomicU64>,
+    _search_task: Option<Task<()>>,
     _observer: Subscription,
 }
 
 impl PaletteView {
     fn new(
         qrow: WeakEntity<Qrow>,
-        snapshot: PaletteSnapshot,
+        snapshot: Arc<PaletteSnapshot>,
         initial_mode: PaletteMode,
         smooth_caret: bool,
         editor_font_family: SharedString,
@@ -229,8 +249,7 @@ impl PaletteView {
         let observer = cx.observe(&command_state, |this, state, cx| {
             let query = state.read(cx).query(cx);
             if query != this.applied_query {
-                this.rebuild_results(query);
-                cx.notify();
+                this.schedule_search(query, cx);
             }
         });
         let mut view = Self {
@@ -240,21 +259,23 @@ impl PaletteView {
             smooth_caret,
             editor_font_family,
             applied_query: SharedString::default(),
+            displayed_query: SharedString::default(),
             mode: initial_mode,
             sections: Vec::new(),
+            search_gen: Arc::new(AtomicU64::new(0)),
+            _search_task: None,
             _observer: observer,
         };
-        view.rebuild_results(initial_query);
+        view.schedule_search(initial_query, cx);
         view
     }
 
     /// Replace the snapshot when a lazy catalog cache or dbt manifest finishes
     /// loading while the palette is open.
-    fn refresh_snapshot(&mut self, snapshot: PaletteSnapshot, cx: &mut Context<Self>) {
+    fn refresh_snapshot(&mut self, snapshot: Arc<PaletteSnapshot>, cx: &mut Context<Self>) {
         self.snapshot = snapshot;
         let query = self.command_state.read(cx).query(cx);
-        self.rebuild_results(query);
-        cx.notify();
+        self.schedule_search(query, cx);
     }
 
     /// Switch mode (adding or removing the leading `>` prefix) and focus the input.
@@ -281,8 +302,7 @@ impl PaletteView {
             state.focus(window, cx);
         });
         if next != self.applied_query {
-            self.rebuild_results(next);
-            cx.notify();
+            self.schedule_search(next, cx);
         }
     }
 
@@ -295,20 +315,74 @@ impl PaletteView {
             .update(cx, |state, cx| state.focus(window, cx));
     }
 
-    fn rebuild_results(&mut self, raw_query: SharedString) {
-        self.applied_query = raw_query;
+    fn schedule_search(&mut self, raw_query: SharedString, cx: &mut Context<Self>) {
+        let generation = self.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let previous_mode = self.mode;
+        self.applied_query = raw_query.clone();
         let (mode, term) = parse_query(self.applied_query.as_ref());
         self.mode = mode;
-        self.sections = match mode {
-            PaletteMode::QuickJump => self.snapshot.search_quick_jump(term),
-            PaletteMode::Commands => self.snapshot.search_commands(term),
-        };
+
+        if mode == PaletteMode::Commands || term.is_empty() || self.snapshot.is_small() {
+            self._search_task = None;
+            self.sections = match mode {
+                PaletteMode::QuickJump => self.snapshot.search_quick_jump(term),
+                PaletteMode::Commands => self.snapshot.search_commands(term),
+            };
+            self.displayed_query = raw_query;
+            cx.notify();
+            return;
+        }
+
+        // Update placeholder/footer immediately if the user switched modes.
+        if mode != previous_mode {
+            cx.notify();
+        }
+
+        let snapshot = Arc::clone(&self.snapshot);
+        let cancel = Arc::clone(&self.search_gen);
+        let term_owned = term.to_owned();
+        let bg = cx.background_executor().spawn(async move {
+            snapshot.search_quick_jump_cancellable(&term_owned, Some((&cancel, generation)))
+        });
+
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            let Some(sections) = bg.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.search_gen.load(Ordering::Relaxed) != generation {
+                    return;
+                }
+                view.sections = sections;
+                view.displayed_query = raw_query;
+                cx.notify();
+            });
+        }));
     }
 
     fn action_at(&self, index: IndexPath) -> Option<PaletteAction> {
         self.sections
             .get(index.section)
             .and_then(|section| section.items.get(index.row))
+            .map(|item| item.action.clone())
+    }
+
+    /// Resolve the confirmed action synchronously if a background search for
+    /// the latest keystrokes is still in flight, so pressing Enter quickly
+    /// never confirms a stale row.
+    fn resolve_confirm_action(&self, index: IndexPath, cx: &App) -> Option<PaletteAction> {
+        let current = self.command_state.read(cx).query(cx);
+        if current == self.displayed_query {
+            return self.action_at(index);
+        }
+        let (mode, term) = parse_query(current.as_ref());
+        let sections = match mode {
+            PaletteMode::QuickJump => self.snapshot.search_quick_jump(term),
+            PaletteMode::Commands => self.snapshot.search_commands(term),
+        };
+        sections
+            .first()
+            .and_then(|section| section.items.first())
             .map(|item| item.action.clone())
     }
 
@@ -609,7 +683,7 @@ impl Render for PaletteView {
             })
             .on_confirm(move |index, window, cx| {
                 let action = weak_confirm
-                    .read_with(cx, |view, _| view.action_at(index))
+                    .read_with(cx, |view, cx| view.resolve_confirm_action(index, cx))
                     .ok()
                     .flatten();
                 let Some(action) = action else {
@@ -824,7 +898,7 @@ impl Qrow {
         palette.update(cx, |view, cx| view.refresh_snapshot(snapshot, cx));
     }
 
-    fn palette_snapshot(&self, cx: &App) -> PaletteSnapshot {
+    fn palette_snapshot(&self, cx: &App) -> Arc<PaletteSnapshot> {
         let active_profile = self.active_profile();
         let active_tab_id = self.tabs.get(self.active).map(|tab| tab.saved.id);
         let active_workspace_id = self.store.as_ref().map(|store| store.active_workspace_id());
@@ -888,80 +962,57 @@ impl Qrow {
             .collect();
         connections.sort_by_key(|conn| !conn.active);
 
-        let mut dbt_models = Vec::new();
-        let mut schemas = Vec::new();
-        let mut relations = Vec::new();
-        let mut columns = Vec::new();
+        let mut dbt_groups: Vec<DbtGroup> = Vec::new();
+        let mut catalog_groups: Vec<CatalogGroup> = Vec::new();
 
         for profile in &self.profiles {
             let is_active = active_profile == Some(profile.id);
+            let prof_ref = CatalogProfile {
+                id: profile.id,
+                name: profile.name.clone(),
+                active: is_active,
+            };
+
             if let Some(state) = self.dbt.state(profile.id)
                 && let Some(index) = state.index.as_ref()
             {
-                for entry in index.entries() {
-                    let label = match entry.source_name {
-                        Some(source) => format!("{}.{}", index.symbol(source), entry.name),
-                        None => entry.name.to_string(),
-                    };
-                    dbt_models.push(DbtItem {
-                        profile: profile.id,
-                        profile_name: profile.name.clone(),
-                        unique_id: entry.unique_id.to_string(),
-                        label,
-                        kind: entry.kind,
-                        resource_kind: resource_label(index, entry).to_owned(),
-                        schema: index.symbol(entry.schema).to_owned(),
-                        identifier: entry.identifier.to_string(),
-                        package: index.symbol(entry.package).to_owned(),
-                        tags: entry
-                            .tags
-                            .iter()
-                            .map(|tag| index.symbol(*tag).to_owned())
-                            .collect(),
-                        active_profile: is_active,
+                if let Some(group) = dbt_groups.iter_mut().find(|g| Arc::ptr_eq(&g.index, index)) {
+                    group.profiles.push(prof_ref.clone());
+                } else {
+                    dbt_groups.push(DbtGroup {
+                        index: Arc::clone(index),
+                        profiles: vec![prof_ref.clone()],
                     });
                 }
             }
 
             if profile.catalog.browses()
-                && let Some(catalog) = self.catalog.catalog(profile.id)
+                && let Some(catalog) = self.catalog.catalog_arc(profile.id)
             {
-                for (schema_name, schema) in &catalog.schemas {
-                    schemas.push(SchemaItem {
-                        profile: profile.id,
-                        profile_name: profile.name.clone(),
-                        schema: schema_name.clone(),
-                        active_profile: is_active,
+                if let Some(group) = catalog_groups
+                    .iter_mut()
+                    .find(|g| Arc::ptr_eq(&g.catalog, &catalog))
+                {
+                    group.profiles.push(prof_ref);
+                } else {
+                    catalog_groups.push(CatalogGroup {
+                        catalog,
+                        profiles: vec![prof_ref],
                     });
-                    if let Some(rels) = &schema.relations {
-                        for (rel_name, rel) in rels {
-                            relations.push(RelationItem {
-                                profile: profile.id,
-                                profile_name: profile.name.clone(),
-                                schema: schema_name.clone(),
-                                relation: rel_name.clone(),
-                                kind: rel.kind,
-                                active_profile: is_active,
-                            });
-                            if let Some(cols) = &rel.columns {
-                                for (ix, col) in cols.iter().enumerate() {
-                                    columns.push(ColumnItem {
-                                        profile: profile.id,
-                                        profile_name: profile.name.clone(),
-                                        schema: schema_name.clone(),
-                                        relation: rel_name.clone(),
-                                        column: col.name.clone(),
-                                        column_ix: ix,
-                                        data_type: col.data_type.clone(),
-                                        active_profile: is_active,
-                                    });
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
+
+        // Put active-profile groups and profiles first so empty Quick Jump
+        // previews and equal-score tie-breaking favor the active connection.
+        for group in &mut dbt_groups {
+            group.profiles.sort_by_key(|p| !p.active);
+        }
+        dbt_groups.sort_by_key(|g| !g.profiles.iter().any(|p| p.active));
+        for group in &mut catalog_groups {
+            group.profiles.sort_by_key(|p| !p.active);
+        }
+        catalog_groups.sort_by_key(|g| !g.profiles.iter().any(|p| p.active));
 
         let visible_tabs = self.visible_tab_indices().len();
         let has_store = self.store.is_some();
@@ -1034,17 +1085,15 @@ impl Qrow {
             });
         }
 
-        PaletteSnapshot {
+        Arc::new(PaletteSnapshot {
             multiple_connections: self.profiles.len() > 1,
             workspaces,
             tabs,
             connections,
-            dbt_models,
-            schemas,
-            relations,
-            columns,
+            dbt_groups,
+            catalog_groups,
             commands,
-        }
+        })
     }
 
     fn execute_palette_action(
@@ -1337,359 +1386,664 @@ impl PaletteSnapshot {
     }
 
     fn search_quick_jump(&self, query: &str) -> Vec<PresentedSection> {
+        self.search_quick_jump_cancellable(query, None)
+            .unwrap_or_default()
+    }
+
+    fn search_quick_jump_cancellable(
+        &self,
+        query: &str,
+        cancel: Option<(&AtomicU64, u64)>,
+    ) -> Option<Vec<PresentedSection>> {
         if query.is_empty() {
-            return self.empty_quick_jump_sections();
+            return Some(self.empty_quick_jump_sections());
         }
 
         let dotted = query.contains('.') && query.chars().any(|c| c != '.');
-        let tokens: Vec<&str> = query.split_whitespace().collect();
-        let segments: Vec<&str> = if dotted && tokens.len() == 1 {
+        let raw_tokens: Vec<&str> = query.split_whitespace().collect();
+        let tokens: Vec<Token<'_>> = raw_tokens.iter().copied().map(Token::new).collect();
+        let raw_segments: Vec<&str> = if dotted && raw_tokens.len() == 1 {
             query.split('.').collect()
         } else {
             Vec::new()
         };
+        let segments: Vec<Token<'_>> = raw_segments.iter().copied().map(Token::new).collect();
 
-        let mut ranked: Vec<(i32, u8, usize, PresentedItem)> = Vec::new();
-        let mut seq = 0usize;
-        let mut push = |score: i32, tie_priority: u8, item: PresentedItem| {
-            ranked.push((score, tie_priority, seq, item));
-            seq += 1;
-        };
+        let mut top_k: TopK<Candidate<'_>> = TopK::new(MAX_RESULTS);
 
-        // 1. Open query tabs
+        // 1. Open query tabs (priority 0)
         for tab in &self.tabs {
-            let subtitle_owned = match (&tab.profile_name, tab.active) {
-                (Some(profile), true) => Some(format!("{profile} · Active")),
-                (Some(profile), false) => Some(profile.clone()),
-                (None, true) => Some("Active".to_owned()),
-                (None, false) => None,
-            };
             let secondary = tab.profile_name.as_deref().unwrap_or("");
-            if let Some((mut score, highlights)) =
-                score_fields(&tokens, &tab.title, &[secondary, "tab"])
-            {
+            if let Some(mut score) = score_fields_only(&tokens, &tab.title, &[secondary, "tab"]) {
                 if tab.active_profile {
                     score += 120;
                 }
                 if tab.active {
                     score += 40;
                 }
-                push(
-                    score,
-                    0,
-                    PresentedItem {
-                        icon: RowIcon::Tab,
-                        label: tab.title.clone().into(),
-                        monospace: false,
-                        highlights,
-                        subtitle: subtitle_owned.map(Into::into),
-                        kind_label: Some("Tab".into()),
-                        shortcut: None,
-                        action: PaletteAction::Tab(tab.id),
-                    },
-                );
+                top_k.push(score, 0, Candidate::Tab(tab));
             }
         }
 
-        // 2. Connections
+        // 2. Connections (priority 1)
         for conn in &self.connections {
-            if let Some((mut score, highlights)) =
-                score_fields(&tokens, &conn.name, &[&conn.detail, "connection"])
+            if let Some(mut score) =
+                score_fields_only(&tokens, &conn.name, &[&conn.detail, "connection"])
             {
                 if conn.active {
                     score += 120;
                 }
-                let subtitle = if conn.active {
-                    format!("{} · Active", conn.detail)
-                } else {
-                    conn.detail.clone()
-                };
-                push(
-                    score,
-                    1,
-                    PresentedItem {
-                        icon: RowIcon::Connection(conn.database_type),
-                        label: conn.name.clone().into(),
-                        monospace: false,
-                        highlights,
-                        subtitle: Some(subtitle.into()),
-                        kind_label: Some("Connection".into()),
-                        shortcut: None,
-                        action: PaletteAction::Connection(conn.id),
-                    },
-                );
+                top_k.push(score, 1, Candidate::Connection(conn));
             }
         }
 
-        // 3. Workspaces
+        // 3. Workspaces (priority 2)
         for ws in &self.workspaces {
-            if let Some((mut score, highlights)) = score_fields(&tokens, &ws.name, &["workspace"]) {
+            if let Some(mut score) = score_fields_only(&tokens, &ws.name, &["workspace"]) {
                 if ws.active {
                     score += 40;
                 }
-                push(
-                    score,
-                    2,
-                    PresentedItem {
-                        icon: RowIcon::Workspace,
-                        label: ws.name.clone().into(),
-                        monospace: false,
-                        highlights,
-                        subtitle: ws.active.then(|| "Current".into()),
-                        kind_label: Some("Workspace".into()),
-                        shortcut: None,
-                        action: PaletteAction::Workspace(ws.id),
-                    },
-                );
+                top_k.push(score, 2, Candidate::Workspace(ws));
             }
         }
 
-        // 4. dbt resources (models, seeds, snapshots, sources)
-        for item in &self.dbt_models {
-            let matched = if segments.len() == 2 {
-                // Match dotted source names like `shop.orders` directly as well
-                // as `schema.label`, `package.label`, and `schema.identifier`.
-                let direct_dotted = item
-                    .label
-                    .split_once('.')
-                    .and_then(|(src, name)| score_dotted_pair(&segments, src, name, 1_750));
-                let qualified = score_dotted_pair(&segments, &item.schema, &item.label, 1_650)
-                    .or_else(|| score_dotted_pair(&segments, &item.package, &item.label, 1_550))
-                    .or_else(|| score_dotted_pair(&segments, &item.schema, &item.identifier, 1_500))
-                    .map(|(score, _)| {
-                        let (_, hl) =
-                            fuzzy_score(&item.label, segments[1]).unwrap_or((0, Vec::new()));
-                        (score, hl)
+        if is_cancelled(cancel) {
+            return None;
+        }
+
+        // 4. dbt resources (priority 3), grouped by shared Arc<DbtIndex>
+        for group in &self.dbt_groups {
+            let index = group.index.as_ref();
+            let prof_tok_scores: Vec<Vec<Option<i32>>> = if segments.is_empty() {
+                group
+                    .profiles
+                    .iter()
+                    .map(|p| {
+                        tokens
+                            .iter()
+                            .map(|tok| fuzzy_score_only(&p.name, tok, i32::MIN))
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            for (entry_ix, entry) in index.entries().iter().enumerate() {
+                if entry_ix & 0xff == 0 && is_cancelled(cancel) {
+                    return None;
+                }
+                let schema = index.symbol(entry.schema);
+                let package = index.symbol(entry.package);
+                let source_name = entry.source_name.map(|s| index.symbol(s));
+
+                if segments.len() == 2 {
+                    let direct = source_name.and_then(|src| {
+                        score_dotted_pair_only(&segments, src, &entry.name, 1_750, i32::MIN)
                     });
-                match (direct_dotted, qualified) {
-                    (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
+                    let qualified =
+                        score_dbt_label_dotted(&segments, schema, source_name, &entry.name, 1_650)
+                            .or_else(|| {
+                                score_dbt_label_dotted(
+                                    &segments,
+                                    package,
+                                    source_name,
+                                    &entry.name,
+                                    1_550,
+                                )
+                            })
+                            .or_else(|| {
+                                score_dotted_pair_only(
+                                    &segments,
+                                    schema,
+                                    &entry.identifier,
+                                    1_500,
+                                    i32::MIN,
+                                )
+                            });
+                    let best = match (direct, qualified) {
+                        (Some(a), Some(b)) => Some((a.max(b), a >= b)),
+                        (Some(a), None) => Some((a, true)),
+                        (None, Some(b)) => Some((b, false)),
+                        (None, None) => None,
+                    };
+                    if let Some((mut base_score, use_direct_dotted)) = best {
+                        if entry.kind == DbtKind::Model {
+                            base_score += 60;
+                        }
+                        for profile in &group.profiles {
+                            let score = base_score + if profile.active { 120 } else { 0 };
+                            top_k.push(
+                                score,
+                                3,
+                                Candidate::Dbt {
+                                    profile,
+                                    index,
+                                    entry,
+                                    use_direct_dotted,
+                                },
+                            );
+                        }
+                    }
+                } else if segments.is_empty() {
+                    let kind_bonus = if entry.kind == DbtKind::Model { 60 } else { 0 };
+                    let resource_kind = resource_label(index, entry);
+                    let kind_name = entry.kind.name();
+                    // Score entry fields once; combine per-profile name matches.
+                    score_dbt_plain_group(
+                        &tokens,
+                        group,
+                        &prof_tok_scores,
+                        index,
+                        entry,
+                        source_name,
+                        schema,
+                        package,
+                        kind_name,
+                        resource_kind,
+                        kind_bonus,
+                        &mut top_k,
+                    );
                 }
-            } else {
-                let tags = item.tags.join(" ");
-                score_fields(
-                    &tokens,
-                    &item.label,
-                    &[
-                        &item.identifier,
-                        &item.schema,
-                        &item.package,
-                        &item.profile_name,
-                        &tags,
-                        "dbt",
-                        item.kind.name(),
-                        &item.resource_kind,
-                    ],
-                )
-            };
-            if let Some((mut score, highlights)) = matched {
-                if item.active_profile {
-                    score += 120;
-                }
-                if item.kind == DbtKind::Model {
-                    score += 60;
-                }
-                let subtitle = if self.multiple_connections {
-                    format!(
-                        "{}.{} · {}",
-                        item.schema, item.identifier, item.profile_name
-                    )
-                } else {
-                    format!("{}.{}", item.schema, item.identifier)
-                };
-                push(
-                    score,
-                    3,
-                    PresentedItem {
-                        icon: RowIcon::Dbt,
-                        label: item.label.clone().into(),
-                        monospace: true,
-                        highlights,
-                        subtitle: Some(subtitle.into()),
-                        kind_label: Some(format!("dbt {}", item.resource_kind).into()),
-                        shortcut: None,
-                        action: PaletteAction::DbtResource {
-                            profile: item.profile,
-                            unique_id: item.unique_id.clone(),
-                        },
-                    },
-                );
             }
         }
 
-        // 5. Schemas
-        for item in &self.schemas {
-            let matched = if segments.len() == 2 {
-                score_dotted_pair(&segments, &item.profile_name, &item.schema, 900).map(
-                    |(score, _)| {
-                        let (_, hl) =
-                            fuzzy_score(&item.schema, segments[1]).unwrap_or((0, Vec::new()));
-                        (score, hl)
-                    },
-                )
-            } else {
-                score_fields(&tokens, &item.schema, &[&item.profile_name, "schema"])
-            };
-            if let Some((mut score, highlights)) = matched {
-                if item.active_profile {
-                    score += 120;
-                }
-                push(
-                    score,
-                    4,
-                    PresentedItem {
-                        icon: RowIcon::Schema,
-                        label: item.schema.clone().into(),
-                        monospace: true,
-                        highlights,
-                        subtitle: self
-                            .multiple_connections
-                            .then(|| item.profile_name.clone().into()),
-                        kind_label: Some("Schema".into()),
-                        shortcut: None,
-                        action: PaletteAction::Catalog(CatalogTarget::Schema {
-                            profile: item.profile,
-                            schema: item.schema.clone(),
-                        }),
-                    },
-                );
-            }
+        if is_cancelled(cancel) {
+            return None;
         }
 
-        // 6. Tables & Views
-        for item in &self.relations {
-            let matched = if segments.len() == 2 {
-                score_dotted_pair(&segments, &item.schema, &item.relation, 1_750).map(
-                    |(score, _)| {
-                        let (_, hl) =
-                            fuzzy_score(&item.relation, segments[1]).unwrap_or((0, Vec::new()));
-                        (score, hl)
-                    },
-                )
-            } else {
-                score_fields(&tokens, &item.relation, &[&item.schema, &item.profile_name])
-            };
-            if let Some((mut score, highlights)) = matched {
-                if item.active_profile {
-                    score += 120;
-                }
-                let subtitle = if self.multiple_connections {
-                    format!("{} · {}", item.schema, item.profile_name)
-                } else {
-                    item.schema.clone()
-                };
-                let (icon, kind_label) = match item.kind {
-                    RelationKind::Table => (RowIcon::Table, "Table"),
-                    RelationKind::View => (RowIcon::View, "View"),
-                };
-                push(
-                    score,
-                    5,
-                    PresentedItem {
-                        icon,
-                        label: item.relation.clone().into(),
-                        monospace: true,
-                        highlights,
-                        subtitle: Some(subtitle.into()),
-                        kind_label: Some(kind_label.into()),
-                        shortcut: None,
-                        action: PaletteAction::Catalog(CatalogTarget::Relation {
-                            profile: item.profile,
-                            schema: item.schema.clone(),
-                            relation: item.relation.clone(),
-                        }),
-                    },
-                );
-            }
-        }
-
-        // 7. Columns (supports `column`, `table.column`, `schema.table.column`, and `table.`)
-        // Keep only the top column matches before building PresentedItem strings
-        // so large catalogs (50k+ columns) stay instant.
-        let mut column_hits: Vec<(i32, usize, Vec<Range<usize>>)> = Vec::new();
-        for (ix, item) in self.columns.iter().enumerate() {
-            let matched = if segments.len() == 2 {
-                score_column_dotted_two(&segments, &item.relation, &item.column)
-            } else if segments.len() == 3 {
-                score_column_dotted_three(&segments, &item.schema, &item.relation, &item.column)
-            } else {
-                score_column_plain(&tokens, item)
-            };
-            if let Some((mut score, highlights)) = matched {
-                if item.active_profile {
-                    score += 120;
-                }
-                // Slightly prefer higher-level objects over columns on identical
-                // unqualified scores, while letting dotted `table.column` win.
-                if segments.is_empty() {
-                    score -= 150;
-                }
-                column_hits.push((score, ix, highlights));
-            }
-        }
-        if column_hits.len() > MAX_RESULTS {
-            column_hits.select_nth_unstable_by(MAX_RESULTS, |a, b| {
-                b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
-            column_hits.truncate(MAX_RESULTS);
-        }
-        for (score, ix, highlights) in column_hits {
-            let item = &self.columns[ix];
-            let label = format!("{}.{}", item.relation, item.column);
-            let subtitle = if self.multiple_connections {
-                format!(
-                    "{} · {} · {}",
-                    item.data_type, item.schema, item.profile_name
-                )
-            } else {
-                format!("{} · {}", item.data_type, item.schema)
-            };
-            push(
-                score,
-                6,
-                PresentedItem {
-                    icon: RowIcon::Column,
-                    label: label.into(),
-                    monospace: true,
-                    highlights,
-                    subtitle: Some(subtitle.into()),
-                    kind_label: Some("Column".into()),
-                    shortcut: None,
-                    action: PaletteAction::Catalog(CatalogTarget::Column {
-                        profile: item.profile,
-                        schema: item.schema.clone(),
-                        relation: item.relation.clone(),
-                        column: item.column.clone(),
-                        column_ix: Some(item.column_ix),
-                    }),
-                },
-            );
-        }
-
-        if ranked.len() > MAX_RESULTS {
-            ranked.select_nth_unstable_by(MAX_RESULTS, |a, b| {
-                b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            ranked.truncate(MAX_RESULTS);
-        }
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-
-        if ranked.is_empty() {
-            Vec::new()
+        // Precompute per-profile token scores once per catalog group.
+        let group_prof_tokens: Vec<Vec<Vec<Option<i32>>>> = if segments.is_empty() {
+            self.catalog_groups
+                .iter()
+                .map(|group| {
+                    group
+                        .profiles
+                        .iter()
+                        .map(|p| {
+                            tokens
+                                .iter()
+                                .map(|tok| fuzzy_score_only(&p.name, tok, i32::MIN))
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
         } else {
-            vec![PresentedSection {
-                heading: None,
-                items: ranked.into_iter().map(|(_, _, _, item)| item).collect(),
-            }]
+            Vec::new()
+        };
+
+        // 5. Schemas (priority 4)
+        for (group_ix, group) in self.catalog_groups.iter().enumerate() {
+            if is_cancelled(cancel) {
+                return None;
+            }
+            if segments.len() == 2 {
+                // Only inspect schemas for profiles matching segment[0].
+                let matching_profiles: Vec<(&CatalogProfile, i32)> = group
+                    .profiles
+                    .iter()
+                    .filter_map(|profile| {
+                        let p_score = if segments[0].raw.is_empty() {
+                            0
+                        } else {
+                            fuzzy_score_only(&profile.name, &segments[0], i32::MIN)?
+                        };
+                        Some((profile, p_score))
+                    })
+                    .collect();
+                if matching_profiles.is_empty() {
+                    continue;
+                }
+                for schema_name in group.catalog.schemas.keys() {
+                    let Some(s_score) = (if segments[1].raw.is_empty() {
+                        Some(3_000)
+                    } else {
+                        fuzzy_score_only(schema_name, &segments[1], i32::MIN)
+                    }) else {
+                        continue;
+                    };
+                    for &(profile, p_score) in &matching_profiles {
+                        let score =
+                            (p_score + s_score) / 2 + 900 + if profile.active { 120 } else { 0 };
+                        top_k.push(
+                            score,
+                            4,
+                            Candidate::Schema {
+                                profile,
+                                schema: schema_name,
+                            },
+                        );
+                    }
+                }
+            } else if segments.is_empty() {
+                let prof_scores = &group_prof_tokens[group_ix];
+                let schema_kw: Vec<Option<i32>> = tokens
+                    .iter()
+                    .map(|tok| fuzzy_score_only("schema", tok, i32::MIN))
+                    .collect();
+                for schema_name in group.catalog.schemas.keys() {
+                    score_schema_plain_group(
+                        &tokens,
+                        group,
+                        prof_scores,
+                        &schema_kw,
+                        schema_name,
+                        &mut top_k,
+                    );
+                }
+            }
         }
+
+        if is_cancelled(cancel) {
+            return None;
+        }
+
+        // 6. Tables & Views (priority 5) — scored before Columns so strong
+        // relation hits tighten the Top-K cutoff before scanning columns.
+        for (group_ix, group) in self.catalog_groups.iter().enumerate() {
+            let max_active = if group.profiles.iter().any(|p| p.active) {
+                120
+            } else {
+                0
+            };
+            for (schema_name, schema) in &group.catalog.schemas {
+                if is_cancelled(cancel) {
+                    return None;
+                }
+                let Some(rels) = &schema.relations else {
+                    continue;
+                };
+                if segments.len() == 2 {
+                    let Some(s_score) = (if segments[0].raw.is_empty() {
+                        Some(0)
+                    } else {
+                        fuzzy_score_only(schema_name, &segments[0], i32::MIN)
+                    }) else {
+                        continue;
+                    };
+                    for (rel_name, rel) in rels {
+                        let cutoff = top_k.cutoff_for(5);
+                        let min_r = min_second_segment_score(s_score, 1_750 + max_active, cutoff);
+                        let Some(r_score) = (if segments[1].raw.is_empty() {
+                            (3_000 >= min_r).then_some(3_000)
+                        } else {
+                            fuzzy_score_only(rel_name, &segments[1], min_r)
+                        }) else {
+                            continue;
+                        };
+                        let base = (s_score + r_score) / 2 + 1_750;
+                        for profile in &group.profiles {
+                            let score = base + if profile.active { 120 } else { 0 };
+                            top_k.push(
+                                score,
+                                5,
+                                Candidate::Relation {
+                                    profile,
+                                    schema: schema_name,
+                                    relation: rel_name,
+                                    kind: rel.kind,
+                                },
+                            );
+                        }
+                    }
+                } else if segments.is_empty() {
+                    let prof_scores = &group_prof_tokens[group_ix];
+                    if tokens.len() == 1 {
+                        let tok = &tokens[0];
+                        let schema_s = fuzzy_score_only(schema_name, tok, i32::MIN);
+                        for (rel_name, rel) in rels {
+                            let cutoff = top_k.cutoff_for(5);
+                            // Secondary match upper bound: max(schema, profile) - 2000 + active.
+                            let mut any_secondary_beats = false;
+                            if let Some(ss) = schema_s
+                                && ss - 2_000 + max_active >= cutoff
+                            {
+                                any_secondary_beats = true;
+                            }
+                            if !any_secondary_beats {
+                                for (p_ix, p) in group.profiles.iter().enumerate() {
+                                    if let Some(ps) = prof_scores[p_ix][0]
+                                        && ps - 2_000 + if p.active { 120 } else { 0 } >= cutoff
+                                    {
+                                        any_secondary_beats = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            let min_primary = if any_secondary_beats {
+                                i32::MIN
+                            } else {
+                                cutoff.saturating_sub(400 + max_active)
+                            };
+                            let rel_s = fuzzy_score_only(rel_name, tok, min_primary);
+                            for (p_ix, profile) in group.profiles.iter().enumerate() {
+                                let base = if let Some(rs) = rel_s {
+                                    Some(rs + 400)
+                                } else {
+                                    best_option(schema_s, prof_scores[p_ix][0]).map(|s| s - 2_000)
+                                };
+                                if let Some(b) = base {
+                                    let score = b + if profile.active { 120 } else { 0 };
+                                    top_k.push(
+                                        score,
+                                        5,
+                                        Candidate::Relation {
+                                            profile,
+                                            schema: schema_name,
+                                            relation: rel_name,
+                                            kind: rel.kind,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let schema_tok: Vec<Option<i32>> = tokens
+                            .iter()
+                            .map(|tok| fuzzy_score_only(schema_name, tok, i32::MIN))
+                            .collect();
+                        for (rel_name, rel) in rels {
+                            score_relation_multi_group(
+                                &tokens,
+                                group,
+                                prof_scores,
+                                &schema_tok,
+                                schema_name,
+                                rel_name,
+                                rel.kind,
+                                &mut top_k,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_cancelled(cancel) {
+            return None;
+        }
+
+        // 7. Columns (priority 6): hierarchical pre-scoring skips entire
+        // non-matching schemas/tables and prunes via Top-K cutoff.
+        for (group_ix, group) in self.catalog_groups.iter().enumerate() {
+            let max_active = if group.profiles.iter().any(|p| p.active) {
+                120
+            } else {
+                0
+            };
+            for (schema_name, schema) in &group.catalog.schemas {
+                if is_cancelled(cancel) {
+                    return None;
+                }
+                let Some(rels) = &schema.relations else {
+                    continue;
+                };
+
+                if segments.len() == 2 {
+                    for (rel_ix, (rel_name, rel)) in rels.iter().enumerate() {
+                        if rel_ix & 0x3f == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
+                        let Some(cols) = &rel.columns else {
+                            continue;
+                        };
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let Some(r_score) = (if segments[0].raw.is_empty() {
+                            Some(0)
+                        } else {
+                            fuzzy_score_only(rel_name, &segments[0], i32::MIN)
+                        }) else {
+                            continue;
+                        };
+                        for (col_ix, col) in cols.iter().enumerate() {
+                            let cutoff = top_k.cutoff_for(6);
+                            let min_c =
+                                min_second_segment_score(r_score, 1_800 + max_active, cutoff);
+                            let Some(c_score) = (if segments[1].raw.is_empty() {
+                                (3_000 >= min_c).then_some(3_000)
+                            } else {
+                                fuzzy_score_only(&col.name, &segments[1], min_c)
+                            }) else {
+                                continue;
+                            };
+                            let base = (r_score + c_score) / 2 + 1_800;
+                            for profile in &group.profiles {
+                                let score = base + if profile.active { 120 } else { 0 };
+                                top_k.push(
+                                    score,
+                                    6,
+                                    Candidate::Column {
+                                        profile,
+                                        schema: schema_name,
+                                        relation: rel_name,
+                                        column: col,
+                                        column_ix: col_ix,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                } else if segments.len() == 3 {
+                    let Some(s_score) = (if segments[0].raw.is_empty() {
+                        Some(0)
+                    } else {
+                        fuzzy_score_only(schema_name, &segments[0], i32::MIN)
+                    }) else {
+                        continue;
+                    };
+                    for (rel_ix, (rel_name, rel)) in rels.iter().enumerate() {
+                        if rel_ix & 0x3f == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
+                        let Some(cols) = &rel.columns else {
+                            continue;
+                        };
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let Some(r_score) = (if segments[1].raw.is_empty() {
+                            Some(0)
+                        } else {
+                            fuzzy_score_only(rel_name, &segments[1], i32::MIN)
+                        }) else {
+                            continue;
+                        };
+                        for (col_ix, col) in cols.iter().enumerate() {
+                            let cutoff = top_k.cutoff_for(6);
+                            let min_c = min_third_segment_score(
+                                s_score,
+                                r_score,
+                                2_200 + max_active,
+                                cutoff,
+                            );
+                            let Some(c_score) = (if segments[2].raw.is_empty() {
+                                (3_000 >= min_c).then_some(3_000)
+                            } else {
+                                fuzzy_score_only(&col.name, &segments[2], min_c)
+                            }) else {
+                                continue;
+                            };
+                            let base = (s_score + r_score + c_score) / 3 + 2_200;
+                            for profile in &group.profiles {
+                                let score = base + if profile.active { 120 } else { 0 };
+                                top_k.push(
+                                    score,
+                                    6,
+                                    Candidate::Column {
+                                        profile,
+                                        schema: schema_name,
+                                        relation: rel_name,
+                                        column: col,
+                                        column_ix: col_ix,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                } else if tokens.len() == 1 {
+                    let tok = &tokens[0];
+                    let prof_scores = &group_prof_tokens[group_ix];
+                    let schema_s = fuzzy_score_only(schema_name, tok, i32::MIN);
+                    for (rel_ix, (rel_name, rel)) in rels.iter().enumerate() {
+                        if rel_ix & 0x3f == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
+                        let Some(cols) = &rel.columns else {
+                            continue;
+                        };
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let rel_s = fuzzy_score_only(rel_name, tok, i32::MIN);
+                        // Precompute the fallback score (when col.name does not match)
+                        // for each profile once for this entire table.
+                        let mut max_fallback = i32::MIN;
+                        let mut fallbacks: [Option<i32>; 8] = [None; 8];
+                        let mut extra_fallbacks: Vec<Option<i32>> = Vec::new();
+                        let use_stack = group.profiles.len() <= fallbacks.len();
+                        for (p_ix, profile) in group.profiles.iter().enumerate() {
+                            let fb = if let Some(rs) = rel_s {
+                                Some(rs - 1_200)
+                            } else if let Some(ss) = schema_s {
+                                Some(ss - 2_200)
+                            } else {
+                                prof_scores[p_ix][0].map(|ps| ps - 2_500)
+                            };
+                            if let Some(f) = fb {
+                                let total = f - 150 + if profile.active { 120 } else { 0 };
+                                if total > max_fallback {
+                                    max_fallback = total;
+                                }
+                            }
+                            if use_stack {
+                                fallbacks[p_ix] = fb;
+                            } else {
+                                extra_fallbacks.push(fb);
+                            }
+                        }
+
+                        let mut cutoff = top_k.cutoff_for(6);
+                        let fallback_can_win = max_fallback >= cutoff;
+                        // Column-name match total = raw + 300 - 150 + active = raw + 150 + active.
+                        let mut min_col = cutoff.saturating_sub(150 + max_active);
+                        if !fallback_can_win && min_col > 10_000 {
+                            continue;
+                        }
+
+                        for (col_ix, col) in cols.iter().enumerate() {
+                            let col_s = fuzzy_score_only(&col.name, tok, min_col);
+                            if let Some(cs) = col_s {
+                                let base = cs + 300 - 150;
+                                let mut pushed = false;
+                                for profile in &group.profiles {
+                                    let score = base + if profile.active { 120 } else { 0 };
+                                    if top_k.push(
+                                        score,
+                                        6,
+                                        Candidate::Column {
+                                            profile,
+                                            schema: schema_name,
+                                            relation: rel_name,
+                                            column: col,
+                                            column_ix: col_ix,
+                                        },
+                                    ) {
+                                        pushed = true;
+                                    }
+                                }
+                                if pushed {
+                                    cutoff = top_k.cutoff_for(6);
+                                    min_col = cutoff.saturating_sub(150 + max_active);
+                                }
+                            } else if fallback_can_win && max_fallback >= cutoff {
+                                let mut pushed = false;
+                                for (p_ix, profile) in group.profiles.iter().enumerate() {
+                                    let fb = if use_stack {
+                                        fallbacks[p_ix]
+                                    } else {
+                                        extra_fallbacks[p_ix]
+                                    };
+                                    if let Some(f) = fb {
+                                        let score = f - 150 + if profile.active { 120 } else { 0 };
+                                        if top_k.push(
+                                            score,
+                                            6,
+                                            Candidate::Column {
+                                                profile,
+                                                schema: schema_name,
+                                                relation: rel_name,
+                                                column: col,
+                                                column_ix: col_ix,
+                                            },
+                                        ) {
+                                            pushed = true;
+                                        }
+                                    }
+                                }
+                                if pushed {
+                                    cutoff = top_k.cutoff_for(6);
+                                    min_col = cutoff.saturating_sub(150 + max_active);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let prof_scores = &group_prof_tokens[group_ix];
+                    let schema_tok: Vec<Option<i32>> = tokens
+                        .iter()
+                        .map(|tok| fuzzy_score_only(schema_name, tok, i32::MIN))
+                        .collect();
+                    for (rel_ix, (rel_name, rel)) in rels.iter().enumerate() {
+                        if rel_ix & 0x3f == 0 && is_cancelled(cancel) {
+                            return None;
+                        }
+                        let Some(cols) = &rel.columns else {
+                            continue;
+                        };
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let rel_tok: Vec<Option<i32>> = tokens
+                            .iter()
+                            .map(|tok| fuzzy_score_only(rel_name, tok, i32::MIN))
+                            .collect();
+                        score_columns_multi_group(
+                            &tokens,
+                            group,
+                            prof_scores,
+                            &schema_tok,
+                            &rel_tok,
+                            schema_name,
+                            rel_name,
+                            cols,
+                            &mut top_k,
+                        );
+                    }
+                }
+            }
+        }
+
+        if is_cancelled(cancel) {
+            return None;
+        }
+
+        let winners = top_k.into_sorted_vec();
+        if winners.is_empty() {
+            return Some(Vec::new());
+        }
+        let items: Vec<PresentedItem> = winners
+            .into_iter()
+            .map(|candidate| {
+                candidate.present(self.multiple_connections, &raw_tokens, &raw_segments)
+            })
+            .collect();
+        Some(vec![PresentedSection {
+            heading: None,
+            items,
+        }])
     }
 
     fn empty_quick_jump_sections(&self) -> Vec<PresentedSection> {
@@ -1773,113 +2127,134 @@ impl PaletteSnapshot {
             });
         }
 
-        if !self.dbt_models.is_empty() {
-            let mut indices: Vec<usize> = (0..self.dbt_models.len()).collect();
-            indices.sort_by_key(|&ix| {
-                let item = &self.dbt_models[ix];
-                (!item.active_profile, item.kind != DbtKind::Model, ix)
-            });
-            let items = indices
-                .into_iter()
-                .take(EMPTY_DBT_LIMIT)
-                .map(|ix| {
-                    let item = &self.dbt_models[ix];
-                    let subtitle = if self.multiple_connections {
-                        format!(
-                            "{}.{} · {}",
-                            item.schema, item.identifier, item.profile_name
-                        )
-                    } else {
-                        format!("{}.{}", item.schema, item.identifier)
-                    };
-                    PresentedItem {
-                        icon: RowIcon::Dbt,
-                        label: item.label.clone().into(),
-                        monospace: true,
-                        highlights: Vec::new(),
-                        subtitle: Some(subtitle.into()),
-                        kind_label: (item.kind != DbtKind::Model).then(|| item.kind.name().into()),
-                        shortcut: None,
-                        action: PaletteAction::DbtResource {
-                            profile: item.profile,
-                            unique_id: item.unique_id.clone(),
-                        },
+        // O(EMPTY_DBT_LIMIT): groups and profiles are pre-ordered active-first;
+        // prefer models first, then other dbt resource kinds.
+        let mut dbt_items = Vec::with_capacity(EMPTY_DBT_LIMIT);
+        for want_model in [true, false] {
+            for group in &self.dbt_groups {
+                if dbt_items.len() >= EMPTY_DBT_LIMIT {
+                    break;
+                }
+                let index = group.index.as_ref();
+                for profile in &group.profiles {
+                    if dbt_items.len() >= EMPTY_DBT_LIMIT {
+                        break;
                     }
-                })
-                .collect();
+                    for entry in index.entries() {
+                        if (entry.kind == DbtKind::Model) != want_model {
+                            continue;
+                        }
+                        let label = dbt_display_label(index, entry);
+                        let schema = index.symbol(entry.schema);
+                        let subtitle = if self.multiple_connections {
+                            format!("{schema}.{} · {}", entry.identifier, profile.name)
+                        } else {
+                            format!("{schema}.{}", entry.identifier)
+                        };
+                        dbt_items.push(PresentedItem {
+                            icon: RowIcon::Dbt,
+                            label: label.into(),
+                            monospace: true,
+                            highlights: Vec::new(),
+                            subtitle: Some(subtitle.into()),
+                            kind_label: (entry.kind != DbtKind::Model)
+                                .then(|| entry.kind.name().into()),
+                            shortcut: None,
+                            action: PaletteAction::DbtResource {
+                                profile: profile.id,
+                                unique_id: entry.unique_id.to_string(),
+                            },
+                        });
+                        if dbt_items.len() >= EMPTY_DBT_LIMIT {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !dbt_items.is_empty() {
             sections.push(PresentedSection {
                 heading: Some("dbt Models"),
-                items,
+                items: dbt_items,
             });
         }
 
-        if !self.relations.is_empty() {
-            let mut indices: Vec<usize> = (0..self.relations.len()).collect();
-            indices.sort_by_key(|&ix| (!self.relations[ix].active_profile, ix));
-            let items = indices
-                .into_iter()
-                .take(EMPTY_RELATION_LIMIT)
-                .map(|ix| {
-                    let item = &self.relations[ix];
-                    let subtitle = if self.multiple_connections {
-                        format!("{} · {}", item.schema, item.profile_name)
-                    } else {
-                        item.schema.clone()
+        // O(EMPTY_RELATION_LIMIT): take first relations from active-first groups.
+        let mut rel_items = Vec::with_capacity(EMPTY_RELATION_LIMIT);
+        'rels: for group in &self.catalog_groups {
+            for profile in &group.profiles {
+                for (schema_name, schema) in &group.catalog.schemas {
+                    let Some(rels) = &schema.relations else {
+                        continue;
                     };
-                    let (icon, kind_label) = match item.kind {
-                        RelationKind::Table => (RowIcon::Table, None),
-                        RelationKind::View => (RowIcon::View, Some("View".into())),
-                    };
-                    PresentedItem {
-                        icon,
-                        label: item.relation.clone().into(),
-                        monospace: true,
-                        highlights: Vec::new(),
-                        subtitle: Some(subtitle.into()),
-                        kind_label,
-                        shortcut: None,
-                        action: PaletteAction::Catalog(CatalogTarget::Relation {
-                            profile: item.profile,
-                            schema: item.schema.clone(),
-                            relation: item.relation.clone(),
-                        }),
+                    for (rel_name, rel) in rels {
+                        let subtitle = if self.multiple_connections {
+                            format!("{schema_name} · {}", profile.name)
+                        } else {
+                            schema_name.clone()
+                        };
+                        let (icon, kind_label) = match rel.kind {
+                            RelationKind::Table => (RowIcon::Table, None),
+                            RelationKind::View => (RowIcon::View, Some("View".into())),
+                        };
+                        rel_items.push(PresentedItem {
+                            icon,
+                            label: rel_name.clone().into(),
+                            monospace: true,
+                            highlights: Vec::new(),
+                            subtitle: Some(subtitle.into()),
+                            kind_label,
+                            shortcut: None,
+                            action: PaletteAction::Catalog(CatalogTarget::Relation {
+                                profile: profile.id,
+                                schema: schema_name.clone(),
+                                relation: rel_name.clone(),
+                            }),
+                        });
+                        if rel_items.len() >= EMPTY_RELATION_LIMIT {
+                            break 'rels;
+                        }
                     }
-                })
-                .collect();
+                }
+            }
+        }
+        if !rel_items.is_empty() {
             sections.push(PresentedSection {
                 heading: Some("Tables & Views"),
-                items,
+                items: rel_items,
             });
         }
 
-        if !self.schemas.is_empty() {
-            let mut indices: Vec<usize> = (0..self.schemas.len()).collect();
-            indices.sort_by_key(|&ix| (!self.schemas[ix].active_profile, ix));
-            let items = indices
-                .into_iter()
-                .take(EMPTY_SCHEMA_LIMIT)
-                .map(|ix| {
-                    let item = &self.schemas[ix];
-                    PresentedItem {
+        // O(EMPTY_SCHEMA_LIMIT): take first schemas from active-first groups.
+        let mut schema_items = Vec::with_capacity(EMPTY_SCHEMA_LIMIT);
+        'schemas: for group in &self.catalog_groups {
+            for profile in &group.profiles {
+                for schema_name in group.catalog.schemas.keys() {
+                    schema_items.push(PresentedItem {
                         icon: RowIcon::Schema,
-                        label: item.schema.clone().into(),
+                        label: schema_name.clone().into(),
                         monospace: true,
                         highlights: Vec::new(),
                         subtitle: self
                             .multiple_connections
-                            .then(|| item.profile_name.clone().into()),
+                            .then(|| profile.name.clone().into()),
                         kind_label: None,
                         shortcut: None,
                         action: PaletteAction::Catalog(CatalogTarget::Schema {
-                            profile: item.profile,
-                            schema: item.schema.clone(),
+                            profile: profile.id,
+                            schema: schema_name.clone(),
                         }),
+                    });
+                    if schema_items.len() >= EMPTY_SCHEMA_LIMIT {
+                        break 'schemas;
                     }
-                })
-                .collect();
+                }
+            }
+        }
+        if !schema_items.is_empty() {
             sections.push(PresentedSection {
                 heading: Some("Schemas"),
-                items,
+                items: schema_items,
             });
         }
 
@@ -1887,9 +2262,790 @@ impl PaletteSnapshot {
     }
 }
 
-/// Match `tokens` across a primary label and secondary metadata fields.
-/// Every token must match at least one field; highlights are returned for the
-/// primary label.
+fn is_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(generation, expected)| generation.load(Ordering::Relaxed) != expected)
+}
+
+fn best_option(a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Minimum second-segment score required so `(first + second) / 2 + bonus >= cutoff`.
+fn min_second_segment_score(first: i32, bonus: i32, cutoff: i32) -> i32 {
+    if cutoff == i32::MIN {
+        return i32::MIN;
+    }
+    let need = cutoff.saturating_sub(bonus);
+    need.saturating_mul(2).saturating_sub(first)
+}
+
+/// Minimum third-segment score required so `(first + second + third) / 3 + bonus >= cutoff`.
+fn min_third_segment_score(first: i32, second: i32, bonus: i32, cutoff: i32) -> i32 {
+    if cutoff == i32::MIN {
+        return i32::MIN;
+    }
+    let need = cutoff.saturating_sub(bonus);
+    need.saturating_mul(3)
+        .saturating_sub(first)
+        .saturating_sub(second)
+}
+
+fn dbt_display_label(index: &DbtIndex, entry: &DbtEntry) -> String {
+    match entry.source_name {
+        Some(source) => format!("{}.{}", index.symbol(source), entry.name),
+        None => entry.name.to_string(),
+    }
+}
+
+/// Borrowed candidate stored in the bounded Top-K heap so Quick Jump allocates
+/// zero `PresentedItem` strings or highlight vectors until the final winners.
+enum Candidate<'a> {
+    Tab(&'a TabItem),
+    Connection(&'a ConnectionItem),
+    Workspace(&'a WorkspaceItem),
+    Dbt {
+        profile: &'a CatalogProfile,
+        index: &'a DbtIndex,
+        entry: &'a DbtEntry,
+        use_direct_dotted: bool,
+    },
+    Schema {
+        profile: &'a CatalogProfile,
+        schema: &'a str,
+    },
+    Relation {
+        profile: &'a CatalogProfile,
+        schema: &'a str,
+        relation: &'a str,
+        kind: RelationKind,
+    },
+    Column {
+        profile: &'a CatalogProfile,
+        schema: &'a str,
+        relation: &'a str,
+        column: &'a CatalogColumn,
+        column_ix: usize,
+    },
+}
+
+impl Candidate<'_> {
+    fn present(
+        self,
+        multiple_connections: bool,
+        tokens: &[&str],
+        segments: &[&str],
+    ) -> PresentedItem {
+        match self {
+            Candidate::Tab(tab) => {
+                let highlights = primary_highlights(tokens, &tab.title);
+                let subtitle = match (&tab.profile_name, tab.active) {
+                    (Some(profile), true) => Some(format!("{profile} · Active").into()),
+                    (Some(profile), false) => Some(profile.clone().into()),
+                    (None, true) => Some("Active".into()),
+                    (None, false) => None,
+                };
+                PresentedItem {
+                    icon: RowIcon::Tab,
+                    label: tab.title.clone().into(),
+                    monospace: false,
+                    highlights,
+                    subtitle,
+                    kind_label: Some("Tab".into()),
+                    shortcut: None,
+                    action: PaletteAction::Tab(tab.id),
+                }
+            }
+            Candidate::Connection(conn) => {
+                let highlights = primary_highlights(tokens, &conn.name);
+                let subtitle = if conn.active {
+                    format!("{} · Active", conn.detail)
+                } else {
+                    conn.detail.clone()
+                };
+                PresentedItem {
+                    icon: RowIcon::Connection(conn.database_type),
+                    label: conn.name.clone().into(),
+                    monospace: false,
+                    highlights,
+                    subtitle: Some(subtitle.into()),
+                    kind_label: Some("Connection".into()),
+                    shortcut: None,
+                    action: PaletteAction::Connection(conn.id),
+                }
+            }
+            Candidate::Workspace(ws) => {
+                let highlights = primary_highlights(tokens, &ws.name);
+                PresentedItem {
+                    icon: RowIcon::Workspace,
+                    label: ws.name.clone().into(),
+                    monospace: false,
+                    highlights,
+                    subtitle: ws.active.then(|| "Current".into()),
+                    kind_label: Some("Workspace".into()),
+                    shortcut: None,
+                    action: PaletteAction::Workspace(ws.id),
+                }
+            }
+            Candidate::Dbt {
+                profile,
+                index,
+                entry,
+                use_direct_dotted,
+            } => {
+                let label = dbt_display_label(index, entry);
+                let highlights = if segments.len() == 2 {
+                    if use_direct_dotted {
+                        entry
+                            .source_name
+                            .map(|src| {
+                                dotted_pair_highlights(segments, index.symbol(src), &entry.name)
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        fuzzy_score(&label, segments[1])
+                            .map(|(_, hl)| hl)
+                            .unwrap_or_default()
+                    }
+                } else {
+                    primary_highlights(tokens, &label)
+                };
+                let schema = index.symbol(entry.schema);
+                let subtitle = if multiple_connections {
+                    format!("{schema}.{} · {}", entry.identifier, profile.name)
+                } else {
+                    format!("{schema}.{}", entry.identifier)
+                };
+                PresentedItem {
+                    icon: RowIcon::Dbt,
+                    label: label.into(),
+                    monospace: true,
+                    highlights,
+                    subtitle: Some(subtitle.into()),
+                    kind_label: Some(format!("dbt {}", resource_label(index, entry)).into()),
+                    shortcut: None,
+                    action: PaletteAction::DbtResource {
+                        profile: profile.id,
+                        unique_id: entry.unique_id.to_string(),
+                    },
+                }
+            }
+            Candidate::Schema { profile, schema } => {
+                let highlights = if segments.len() == 2 {
+                    fuzzy_score(schema, segments[1])
+                        .map(|(_, hl)| hl)
+                        .unwrap_or_default()
+                } else {
+                    primary_highlights(tokens, schema)
+                };
+                PresentedItem {
+                    icon: RowIcon::Schema,
+                    label: schema.to_owned().into(),
+                    monospace: true,
+                    highlights,
+                    subtitle: multiple_connections.then(|| profile.name.clone().into()),
+                    kind_label: Some("Schema".into()),
+                    shortcut: None,
+                    action: PaletteAction::Catalog(CatalogTarget::Schema {
+                        profile: profile.id,
+                        schema: schema.to_owned(),
+                    }),
+                }
+            }
+            Candidate::Relation {
+                profile,
+                schema,
+                relation,
+                kind,
+            } => {
+                let highlights = if segments.len() == 2 {
+                    fuzzy_score(relation, segments[1])
+                        .map(|(_, hl)| hl)
+                        .unwrap_or_default()
+                } else {
+                    primary_highlights(tokens, relation)
+                };
+                let subtitle = if multiple_connections {
+                    format!("{schema} · {}", profile.name)
+                } else {
+                    schema.to_owned()
+                };
+                let (icon, kind_label) = match kind {
+                    RelationKind::Table => (RowIcon::Table, "Table"),
+                    RelationKind::View => (RowIcon::View, "View"),
+                };
+                PresentedItem {
+                    icon,
+                    label: relation.to_owned().into(),
+                    monospace: true,
+                    highlights,
+                    subtitle: Some(subtitle.into()),
+                    kind_label: Some(kind_label.into()),
+                    shortcut: None,
+                    action: PaletteAction::Catalog(CatalogTarget::Relation {
+                        profile: profile.id,
+                        schema: schema.to_owned(),
+                        relation: relation.to_owned(),
+                    }),
+                }
+            }
+            Candidate::Column {
+                profile,
+                schema,
+                relation,
+                column,
+                column_ix,
+            } => {
+                let highlights = if segments.len() == 2 {
+                    dotted_pair_highlights(segments, relation, &column.name)
+                } else if segments.len() == 3 {
+                    dotted_pair_highlights(&segments[1..3], relation, &column.name)
+                } else {
+                    column_plain_highlights(tokens, relation, &column.name)
+                };
+                let label = format!("{relation}.{}", column.name);
+                let subtitle = if multiple_connections {
+                    format!("{} · {schema} · {}", column.data_type, profile.name)
+                } else {
+                    format!("{} · {schema}", column.data_type)
+                };
+                PresentedItem {
+                    icon: RowIcon::Column,
+                    label: label.into(),
+                    monospace: true,
+                    highlights,
+                    subtitle: Some(subtitle.into()),
+                    kind_label: Some("Column".into()),
+                    shortcut: None,
+                    action: PaletteAction::Catalog(CatalogTarget::Column {
+                        profile: profile.id,
+                        schema: schema.to_owned(),
+                        relation: relation.to_owned(),
+                        column: column.name.clone(),
+                        column_ix: Some(column_ix),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+struct Ranked<T> {
+    score: i32,
+    tie_priority: u8,
+    seq: usize,
+    item: T,
+}
+
+impl<T> PartialEq for Ranked<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score
+            && self.tie_priority == other.tie_priority
+            && self.seq == other.seq
+    }
+}
+
+impl<T> Eq for Ranked<T> {}
+
+impl<T> PartialOrd for Ranked<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for Ranked<T> {
+    /// Better items compare greater so `Reverse<Ranked<T>>` in a `BinaryHeap`
+    /// surfaces the worst retained item at `peek()`.
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.score
+            .cmp(&other.score)
+            .then_with(|| other.tie_priority.cmp(&self.tie_priority))
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct TopK<T> {
+    limit: usize,
+    seq: usize,
+    heap: BinaryHeap<Reverse<Ranked<T>>>,
+}
+
+impl<T> TopK<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            seq: 0,
+            heap: BinaryHeap::with_capacity(limit + 1),
+        }
+    }
+
+    fn cutoff_for(&self, tie_priority: u8) -> i32 {
+        if self.heap.len() < self.limit {
+            return i32::MIN;
+        }
+        let worst = &self.heap.peek().expect("non-empty").0;
+        if worst.tie_priority <= tie_priority {
+            worst.score.saturating_add(1)
+        } else {
+            worst.score
+        }
+    }
+
+    fn push(&mut self, score: i32, tie_priority: u8, item: T) -> bool {
+        if score < self.cutoff_for(tie_priority) {
+            return false;
+        }
+        let seq = self.seq;
+        self.seq += 1;
+        let entry = Ranked {
+            score,
+            tie_priority,
+            seq,
+            item,
+        };
+        if self.heap.len() < self.limit {
+            self.heap.push(Reverse(entry));
+            true
+        } else if entry > self.heap.peek().expect("non-empty").0 {
+            self.heap.pop();
+            self.heap.push(Reverse(entry));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<T> {
+        let mut items: Vec<Ranked<T>> = self.heap.into_iter().map(|Reverse(r)| r).collect();
+        items.sort_by(|a, b| b.cmp(a));
+        items.into_iter().map(|r| r.item).collect()
+    }
+}
+
+/// Pre-lowercased query token for zero-allocation ASCII scoring.
+struct Token<'a> {
+    raw: &'a str,
+    ascii_lower: Option<Vec<u8>>,
+}
+
+impl<'a> Token<'a> {
+    fn new(raw: &'a str) -> Self {
+        let ascii_lower = raw
+            .is_ascii()
+            .then(|| raw.bytes().map(|b| b.to_ascii_lowercase()).collect());
+        Self { raw, ascii_lower }
+    }
+}
+
+fn score_dbt_label_only(
+    source_name: Option<&str>,
+    name: &str,
+    token: &Token<'_>,
+    min_score: i32,
+) -> Option<i32> {
+    let Some(src) = source_name else {
+        return fuzzy_score_only(name, token, min_score);
+    };
+    let len = src.len() + 1 + name.len();
+    if len <= 128 && src.is_ascii() && name.is_ascii() {
+        let mut buf = [0u8; 128];
+        buf[..src.len()].copy_from_slice(src.as_bytes());
+        buf[src.len()] = b'.';
+        buf[src.len() + 1..len].copy_from_slice(name.as_bytes());
+        // Safety: `src`, `'.'`, and `name` are all valid ASCII/UTF-8.
+        let combined = std::str::from_utf8(&buf[..len]).expect("ASCII");
+        return fuzzy_score_only(combined, token, min_score);
+    }
+    let owned = format!("{src}.{name}");
+    fuzzy_score_only(&owned, token, min_score)
+}
+
+fn score_dbt_label_dotted(
+    segments: &[Token<'_>],
+    parent: &str,
+    source_name: Option<&str>,
+    name: &str,
+    bonus: i32,
+) -> Option<i32> {
+    let Some(src) = source_name else {
+        return score_dotted_pair_only(segments, parent, name, bonus, i32::MIN);
+    };
+    let len = src.len() + 1 + name.len();
+    if len <= 128 && src.is_ascii() && name.is_ascii() {
+        let mut buf = [0u8; 128];
+        buf[..src.len()].copy_from_slice(src.as_bytes());
+        buf[src.len()] = b'.';
+        buf[src.len() + 1..len].copy_from_slice(name.as_bytes());
+        let combined = std::str::from_utf8(&buf[..len]).expect("ASCII");
+        return score_dotted_pair_only(segments, parent, combined, bonus, i32::MIN);
+    }
+    let owned = format!("{src}.{name}");
+    score_dotted_pair_only(segments, parent, &owned, bonus, i32::MIN)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_dbt_plain_group<'a>(
+    tokens: &[Token<'_>],
+    group: &'a DbtGroup,
+    prof_tok_scores: &[Vec<Option<i32>>],
+    index: &'a DbtIndex,
+    entry: &'a DbtEntry,
+    source_name: Option<&str>,
+    schema: &str,
+    package: &str,
+    kind_name: &str,
+    resource_kind: &str,
+    kind_bonus: i32,
+    top_k: &mut TopK<Candidate<'a>>,
+) {
+    // Score each token against the entry's shared fields once.
+    let mut primary_scores: [Option<i32>; 8] = [None; 8];
+    let mut secondary_scores: [Option<i32>; 8] = [None; 8];
+    let use_stack = tokens.len() <= 8;
+    let mut extra_primary: Vec<Option<i32>> = Vec::new();
+    let mut extra_secondary: Vec<Option<i32>> = Vec::new();
+
+    for (t_ix, tok) in tokens.iter().enumerate() {
+        let p = score_dbt_label_only(source_name, &entry.name, tok, i32::MIN);
+        let s = if p.is_some() {
+            None
+        } else {
+            let mut best: Option<i32> = None;
+            for field in [
+                entry.identifier.as_ref(),
+                schema,
+                package,
+                "dbt",
+                kind_name,
+                resource_kind,
+            ] {
+                if !field.is_empty()
+                    && let Some(sc) = fuzzy_score_only(field, tok, i32::MIN)
+                {
+                    best = best_option(best, Some(sc));
+                }
+            }
+            for &tag in &entry.tags {
+                let tag_str = index.symbol(tag);
+                if !tag_str.is_empty()
+                    && let Some(sc) = fuzzy_score_only(tag_str, tok, i32::MIN)
+                {
+                    best = best_option(best, Some(sc));
+                }
+            }
+            best
+        };
+        if use_stack {
+            primary_scores[t_ix] = p;
+            secondary_scores[t_ix] = s;
+        } else {
+            extra_primary.push(p);
+            extra_secondary.push(s);
+        }
+    }
+
+    for (p_ix, profile) in group.profiles.iter().enumerate() {
+        let mut total = 0i32;
+        let mut matched_primary = false;
+        let mut ok = true;
+        for t_ix in 0..tokens.len() {
+            let p = if use_stack {
+                primary_scores[t_ix]
+            } else {
+                extra_primary[t_ix]
+            };
+            if let Some(sc) = p {
+                total += sc;
+                matched_primary = true;
+            } else {
+                let s = if use_stack {
+                    secondary_scores[t_ix]
+                } else {
+                    extra_secondary[t_ix]
+                };
+                let Some(best) = best_option(s, prof_tok_scores[p_ix][t_ix]) else {
+                    ok = false;
+                    break;
+                };
+                total += best - 2_000;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if matched_primary {
+            total += 400;
+        }
+        total += kind_bonus + if profile.active { 120 } else { 0 };
+        top_k.push(
+            total,
+            3,
+            Candidate::Dbt {
+                profile,
+                index,
+                entry,
+                use_direct_dotted: false,
+            },
+        );
+    }
+}
+
+fn score_schema_plain_group<'a>(
+    tokens: &[Token<'_>],
+    group: &'a CatalogGroup,
+    prof_scores: &[Vec<Option<i32>>],
+    schema_kw: &[Option<i32>],
+    schema_name: &'a str,
+    top_k: &mut TopK<Candidate<'a>>,
+) {
+    let mut prim_stack: [Option<i32>; 8] = [None; 8];
+    let use_stack = tokens.len() <= 8;
+    let mut prim_extra: Vec<Option<i32>> = Vec::new();
+    for (t_ix, tok) in tokens.iter().enumerate() {
+        let sc = fuzzy_score_only(schema_name, tok, i32::MIN);
+        if use_stack {
+            prim_stack[t_ix] = sc;
+        } else {
+            prim_extra.push(sc);
+        }
+    }
+    for (p_ix, profile) in group.profiles.iter().enumerate() {
+        let mut total = 0i32;
+        let mut matched_primary = false;
+        let mut ok = true;
+        for t_ix in 0..tokens.len() {
+            let p = if use_stack {
+                prim_stack[t_ix]
+            } else {
+                prim_extra[t_ix]
+            };
+            if let Some(sc) = p {
+                total += sc;
+                matched_primary = true;
+            } else {
+                let Some(best) = best_option(prof_scores[p_ix][t_ix], schema_kw[t_ix]) else {
+                    ok = false;
+                    break;
+                };
+                total += best - 2_000;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if matched_primary {
+            total += 400;
+        }
+        total += if profile.active { 120 } else { 0 };
+        top_k.push(
+            total,
+            4,
+            Candidate::Schema {
+                profile,
+                schema: schema_name,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_relation_multi_group<'a>(
+    tokens: &[Token<'_>],
+    group: &'a CatalogGroup,
+    prof_scores: &[Vec<Option<i32>>],
+    schema_tok: &[Option<i32>],
+    schema_name: &'a str,
+    rel_name: &'a str,
+    kind: RelationKind,
+    top_k: &mut TopK<Candidate<'a>>,
+) {
+    let mut prim_stack: [Option<i32>; 8] = [None; 8];
+    let use_stack = tokens.len() <= 8;
+    let mut prim_extra: Vec<Option<i32>> = Vec::new();
+    for (t_ix, tok) in tokens.iter().enumerate() {
+        let sc = fuzzy_score_only(rel_name, tok, i32::MIN);
+        if use_stack {
+            prim_stack[t_ix] = sc;
+        } else {
+            prim_extra.push(sc);
+        }
+    }
+    for (p_ix, profile) in group.profiles.iter().enumerate() {
+        let mut total = 0i32;
+        let mut matched_primary = false;
+        let mut ok = true;
+        for t_ix in 0..tokens.len() {
+            let p = if use_stack {
+                prim_stack[t_ix]
+            } else {
+                prim_extra[t_ix]
+            };
+            if let Some(sc) = p {
+                total += sc;
+                matched_primary = true;
+            } else {
+                let Some(best) = best_option(schema_tok[t_ix], prof_scores[p_ix][t_ix]) else {
+                    ok = false;
+                    break;
+                };
+                total += best - 2_000;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if matched_primary {
+            total += 400;
+        }
+        total += if profile.active { 120 } else { 0 };
+        top_k.push(
+            total,
+            5,
+            Candidate::Relation {
+                profile,
+                schema: schema_name,
+                relation: rel_name,
+                kind,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_columns_multi_group<'a>(
+    tokens: &[Token<'_>],
+    group: &'a CatalogGroup,
+    prof_scores: &[Vec<Option<i32>>],
+    schema_tok: &[Option<i32>],
+    rel_tok: &[Option<i32>],
+    schema_name: &'a str,
+    rel_name: &'a str,
+    cols: &'a [CatalogColumn],
+    top_k: &mut TopK<Candidate<'a>>,
+) {
+    // Identify tokens that failed to match any profile/schema/relation so we
+    // can test those required tokens against `col.name` first and reject fast.
+    let mut required_for_all: [bool; 8] = [false; 8];
+    let use_stack = tokens.len() <= 8;
+    for t_ix in 0..tokens.len().min(8) {
+        if rel_tok[t_ix].is_none()
+            && schema_tok[t_ix].is_none()
+            && prof_scores.iter().all(|ps| ps[t_ix].is_none())
+        {
+            required_for_all[t_ix] = true;
+        }
+    }
+
+    for (col_ix, col) in cols.iter().enumerate() {
+        let mut col_stack: [Option<i32>; 8] = [None; 8];
+        let mut col_extra: Vec<Option<i32>> = Vec::new();
+        let mut rejected = false;
+
+        if use_stack {
+            // Check required tokens first for fast rejection.
+            for t_ix in 0..tokens.len() {
+                if required_for_all[t_ix] {
+                    let sc = fuzzy_score_only(&col.name, &tokens[t_ix], i32::MIN);
+                    if sc.is_none() {
+                        rejected = true;
+                        break;
+                    }
+                    col_stack[t_ix] = sc;
+                }
+            }
+            if rejected {
+                continue;
+            }
+            for t_ix in 0..tokens.len() {
+                if !required_for_all[t_ix] {
+                    col_stack[t_ix] = fuzzy_score_only(&col.name, &tokens[t_ix], i32::MIN);
+                }
+            }
+        } else {
+            for tok in tokens {
+                col_extra.push(fuzzy_score_only(&col.name, tok, i32::MIN));
+            }
+        }
+
+        for (p_ix, profile) in group.profiles.iter().enumerate() {
+            let mut total = 0i32;
+            let mut matched_column = false;
+            let mut ok = true;
+            for t_ix in 0..tokens.len() {
+                let c = if use_stack {
+                    col_stack[t_ix]
+                } else {
+                    col_extra[t_ix]
+                };
+                if let Some(sc) = c {
+                    total += sc;
+                    matched_column = true;
+                } else if let Some(rs) = rel_tok[t_ix] {
+                    total += rs - 1_200;
+                } else if let Some(ss) = schema_tok[t_ix] {
+                    total += ss - 2_200;
+                } else if let Some(ps) = prof_scores[p_ix][t_ix] {
+                    total += ps - 2_500;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if matched_column {
+                total += 300;
+            }
+            total = total - 150 + if profile.active { 120 } else { 0 };
+            top_k.push(
+                total,
+                6,
+                Candidate::Column {
+                    profile,
+                    schema: schema_name,
+                    relation: rel_name,
+                    column: col,
+                    column_ix: col_ix,
+                },
+            );
+        }
+    }
+}
+
+/// Match `tokens` across a primary label and secondary metadata fields,
+/// returning only the integer score (zero allocations).
+fn score_fields_only(tokens: &[Token<'_>], primary: &str, secondary: &[&str]) -> Option<i32> {
+    if tokens.is_empty() {
+        return Some(0);
+    }
+    let mut total = 0i32;
+    let mut matched_primary = false;
+    for tok in tokens {
+        if let Some(score) = fuzzy_score_only(primary, tok, i32::MIN) {
+            total += score;
+            matched_primary = true;
+        } else {
+            let best_secondary = secondary
+                .iter()
+                .filter(|field| !field.is_empty())
+                .filter_map(|field| fuzzy_score_only(field, tok, i32::MIN))
+                .max()?;
+            total += best_secondary - 2_000;
+        }
+    }
+    if matched_primary {
+        total += 400;
+    }
+    Some(total)
+}
+
+/// Match `tokens` across a primary label and secondary metadata fields,
+/// returning score and primary-label highlights (used by Command Palette).
 fn score_fields(
     tokens: &[&str],
     primary: &str,
@@ -1922,110 +3078,235 @@ fn score_fields(
     Some((total, merge_ranges(highlights)))
 }
 
-/// Match a 2-segment dotted query (`a.b` or `a.`) against `(parent, child)`.
-fn score_dotted_pair(
-    segments: &[&str],
+fn score_dotted_pair_only(
+    segments: &[Token<'_>],
     parent: &str,
     child: &str,
     bonus: i32,
-) -> Option<(i32, Vec<Range<usize>>)> {
-    let (a, b) = (segments[0], segments[1]);
-    if a.is_empty() && b.is_empty() {
+    min_score: i32,
+) -> Option<i32> {
+    let (a, b) = (&segments[0], &segments[1]);
+    if a.raw.is_empty() && b.raw.is_empty() {
         return None;
     }
-    let (parent_score, parent_hl) = if a.is_empty() {
-        (0, Vec::new())
-    } else {
-        fuzzy_score(parent, a)?
-    };
-    let (child_score, child_hl) = if b.is_empty() {
-        // Trailing dot like `orders.` lists all children of matching parents.
-        (3_000, Vec::new())
-    } else {
-        fuzzy_score(child, b)?
-    };
-    let mut combined = parent_hl;
-    let offset = parent.len() + 1; // +1 for `.`
-    for range in child_hl {
-        combined.push((range.start + offset)..(range.end + offset));
-    }
-    Some((
-        (parent_score + child_score) / 2 + bonus,
-        merge_ranges(combined),
-    ))
-}
-
-fn score_column_dotted_two(
-    segments: &[&str],
-    relation: &str,
-    column: &str,
-) -> Option<(i32, Vec<Range<usize>>)> {
-    score_dotted_pair(segments, relation, column, 1_800)
-}
-
-fn score_column_dotted_three(
-    segments: &[&str],
-    schema: &str,
-    relation: &str,
-    column: &str,
-) -> Option<(i32, Vec<Range<usize>>)> {
-    let (a, b, c) = (segments[0], segments[1], segments[2]);
-    let s_score = if a.is_empty() {
+    let parent_score = if a.raw.is_empty() {
         0
     } else {
-        fuzzy_score(schema, a)?.0
+        fuzzy_score_only(parent, a, i32::MIN)?
     };
-    let (r_score, r_hl) = if b.is_empty() {
-        (0, Vec::new())
+    let min_child = min_second_segment_score(parent_score, bonus, min_score);
+    let child_score = if b.raw.is_empty() {
+        if 3_000 < min_child {
+            return None;
+        }
+        3_000
     } else {
-        fuzzy_score(relation, b)?
+        fuzzy_score_only(child, b, min_child)?
     };
-    let (c_score, c_hl) = if c.is_empty() {
-        (3_000, Vec::new())
-    } else {
-        fuzzy_score(column, c)?
-    };
-    let mut combined = r_hl;
-    let offset = relation.len() + 1;
-    for range in c_hl {
-        combined.push((range.start + offset)..(range.end + offset));
-    }
-    Some((
-        (s_score + r_score + c_score) / 3 + 2_200,
-        merge_ranges(combined),
-    ))
+    Some((parent_score + child_score) / 2 + bonus)
 }
 
-fn score_column_plain(tokens: &[&str], item: &ColumnItem) -> Option<(i32, Vec<Range<usize>>)> {
-    if tokens.is_empty() {
-        return None;
-    }
-    let offset = item.relation.len() + 1;
-    let mut total = 0i32;
+fn primary_highlights(tokens: &[&str], primary: &str) -> Vec<Range<usize>> {
     let mut highlights = Vec::new();
-    let mut matched_column = false;
     for &token in tokens {
-        if let Some((score, ranges)) = fuzzy_score(&item.column, token) {
-            total += score;
-            matched_column = true;
+        if let Some((_, ranges)) = fuzzy_score(primary, token) {
+            highlights.extend(ranges);
+        }
+    }
+    merge_ranges(highlights)
+}
+
+fn dotted_pair_highlights(segments: &[&str], parent: &str, child: &str) -> Vec<Range<usize>> {
+    let mut combined = if segments[0].is_empty() {
+        Vec::new()
+    } else {
+        fuzzy_score(parent, segments[0])
+            .map(|(_, hl)| hl)
+            .unwrap_or_default()
+    };
+    let offset = parent.len() + 1;
+    if !segments[1].is_empty()
+        && let Some((_, child_hl)) = fuzzy_score(child, segments[1])
+    {
+        for range in child_hl {
+            combined.push((range.start + offset)..(range.end + offset));
+        }
+    }
+    merge_ranges(combined)
+}
+
+fn column_plain_highlights(tokens: &[&str], relation: &str, column: &str) -> Vec<Range<usize>> {
+    let offset = relation.len() + 1;
+    let mut highlights = Vec::new();
+    for &token in tokens {
+        if let Some((_, ranges)) = fuzzy_score(column, token) {
             for range in ranges {
                 highlights.push((range.start + offset)..(range.end + offset));
             }
-        } else if let Some((score, ranges)) = fuzzy_score(&item.relation, token) {
-            total += score - 1_200;
+        } else if let Some((_, ranges)) = fuzzy_score(relation, token) {
             highlights.extend(ranges);
-        } else if let Some((score, _)) = fuzzy_score(&item.schema, token) {
-            total += score - 2_200;
-        } else if let Some((score, _)) = fuzzy_score(&item.profile_name, token) {
-            total += score - 2_500;
-        } else {
-            return None;
         }
     }
-    if matched_column {
-        total += 300;
+    merge_ranges(highlights)
+}
+
+/// Allocation-free fuzzy scorer with branch-and-bound `min_score` pruning.
+///
+/// Produces the exact same score as [`fuzzy_score`] whenever the true score is
+/// `>= min_score`, and may return `None` early when the upper bound is below
+/// `min_score`.
+fn fuzzy_score_only(text: &str, token: &Token<'_>, min_score: i32) -> Option<i32> {
+    if token.raw.is_empty() {
+        return (0 >= min_score).then_some(0);
     }
-    Some((total, merge_ranges(highlights)))
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(needle_lower) = token.ascii_lower.as_deref()
+        && text.is_ascii()
+    {
+        return fuzzy_score_only_ascii(text.as_bytes(), needle_lower, min_score);
+    }
+    fuzzy_score_unicode(text, token.raw)
+        .map(|(score, _)| score)
+        .filter(|&score| score >= min_score)
+}
+
+fn fuzzy_score_only_ascii(text: &[u8], needle_lower: &[u8], min_score: i32) -> Option<i32> {
+    let nlen = needle_lower.len();
+    let tlen = text.len();
+    if tlen < nlen || min_score > 10_000 {
+        return None;
+    }
+
+    let first = needle_lower[0];
+    let len_penalty = (tlen.saturating_sub(nlen).min(120) as i32) * 8;
+
+    // 1. Exact or prefix match (checked first: O(1) byte reject, O(nlen) match).
+    if text[0].to_ascii_lowercase() == first
+        && (nlen == 1
+            || text[1..nlen]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b))
+    {
+        let base = if tlen == nlen { 10_000 } else { 8_200 };
+        let score = base - len_penalty;
+        return (score >= min_score).then_some(score);
+    }
+
+    // Prune immediately when no contiguous or subsequence match can beat cutoff.
+    if 6_800 - len_penalty < min_score {
+        return None;
+    }
+
+    // Fast O(N) subsequence rejection before contiguous / boundary scans.
+    let mut ni = 0usize;
+    let mut target = first;
+    for &b in text {
+        if b.to_ascii_lowercase() == target {
+            ni += 1;
+            if ni == nlen {
+                break;
+            }
+            target = needle_lower[ni];
+        }
+    }
+    if ni < nlen {
+        return None;
+    }
+
+    // 2. Contiguous match: prefer a word/segment boundary occurrence if any.
+    let need_boundary = 5_200 - len_penalty < min_score;
+    let mut best_contiguous: Option<(usize, bool)> = None;
+    for start in 1..=tlen - nlen {
+        if text[start].to_ascii_lowercase() == first
+            && (nlen == 1
+                || text[start + 1..start + nlen]
+                    .iter()
+                    .zip(&needle_lower[1..])
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b))
+        {
+            let boundary = is_ascii_boundary(text, start);
+            if boundary {
+                best_contiguous = Some((start, true));
+                break;
+            }
+            if best_contiguous.is_none() {
+                best_contiguous = Some((start, false));
+            }
+        }
+    }
+    if let Some((start, boundary)) = best_contiguous {
+        if need_boundary && !boundary {
+            return None;
+        }
+        let base = if boundary { 6_800 } else { 5_200 };
+        let start_penalty = (start.min(80) as i32) * 12;
+        let score = base - start_penalty - len_penalty;
+        return (score >= min_score).then_some(score);
+    }
+
+    // Upper bound on subsequence score: base + 90*nlen + 110*(nlen - 1).
+    let subseq_upper = 3_400 - len_penalty + (nlen as i32) * 200;
+    if subseq_upper < min_score {
+        return None;
+    }
+
+    // 3. Ordered subsequence in registers (zero allocations).
+    let mut score = 3_400i32 - len_penalty;
+    let mut cursor = 0usize;
+    let mut prev: Option<usize> = None;
+    for (mi, &want_lo) in needle_lower.iter().enumerate() {
+        let mut found = None;
+        let mut fallback = None;
+        for (ix, &b) in text.iter().enumerate().skip(cursor) {
+            if b.to_ascii_lowercase() == want_lo {
+                if fallback.is_none() {
+                    fallback = Some(ix);
+                }
+                if ix == cursor || is_ascii_boundary(text, ix) {
+                    found = Some(ix);
+                    break;
+                }
+            }
+        }
+        let picked = match found {
+            Some(ix) if has_ascii_subsequence_lower(&text[ix + 1..], &needle_lower[mi + 1..]) => ix,
+            _ => fallback?,
+        };
+        if is_ascii_boundary(text, picked) {
+            score += 90;
+        }
+        if let Some(p) = prev {
+            if picked == p + 1 {
+                score += 110;
+            } else {
+                score -= ((picked - p - 1).min(40) as i32) * 15;
+            }
+        } else {
+            score -= (picked.min(40) as i32) * 10;
+        }
+        prev = Some(picked);
+        cursor = picked + 1;
+    }
+    (score >= min_score).then_some(score)
+}
+
+fn has_ascii_subsequence_lower(text: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let mut ni = 0;
+    for &b in text {
+        if b.to_ascii_lowercase() == needle_lower[ni] {
+            ni += 1;
+            if ni == needle_lower.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Fast, case-insensitive fuzzy match with byte-range highlights.
@@ -2308,7 +3589,87 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{Catalog, CatalogColumn, RelationEntry};
+    use crate::model::CatalogSettings;
     use ::core::prelude::v1::test;
+    use std::collections::BTreeMap;
+
+    fn sample_dbt_index() -> Arc<DbtIndex> {
+        let manifest = r#"{
+            "metadata": { "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json" },
+            "nodes": {
+                "model.jaffle.stg_orders": {
+                    "resource_type": "model",
+                    "unique_id": "model.jaffle.stg_orders",
+                    "name": "stg_orders",
+                    "package_name": "jaffle",
+                    "schema": "analytics",
+                    "alias": "orders",
+                    "config": { "materialized": "table" },
+                    "tags": ["finance"],
+                    "original_file_path": "models/stg_orders.sql",
+                    "columns": {}
+                }
+            },
+            "sources": {
+                "source.warehouse.shop.orders": {
+                    "resource_type": "source",
+                    "unique_id": "source.warehouse.shop.orders",
+                    "name": "orders",
+                    "source_name": "shop",
+                    "package_name": "warehouse",
+                    "schema": "landing",
+                    "identifier": "raw_orders",
+                    "original_file_path": "models/sources.yml",
+                    "columns": {}
+                }
+            }
+        }"#;
+        Arc::new(crate::dbt::parse(manifest.as_bytes()).expect("valid sample manifest"))
+    }
+
+    fn sample_catalog(profile: Uuid) -> Arc<Catalog> {
+        let mut catalog = Catalog::empty(profile, None);
+        catalog.apply_schemas(vec!["analytics".into()], &CatalogSettings::default(), 1);
+        catalog.apply_relations(
+            "analytics",
+            None,
+            vec![
+                RelationEntry {
+                    name: "orders".into(),
+                    kind: RelationKind::Table,
+                    comment: None,
+                },
+                RelationEntry {
+                    name: "order_totals".into(),
+                    kind: RelationKind::View,
+                    comment: None,
+                },
+            ],
+            1,
+        );
+        catalog.apply_columns(
+            "analytics",
+            None,
+            BTreeMap::from([(
+                "orders".into(),
+                vec![
+                    CatalogColumn {
+                        name: "customer_id".into(),
+                        data_type: "BIGINT".into(),
+                        comment: None,
+                    },
+                    CatalogColumn {
+                        name: "order_total".into(),
+                        data_type: "NUMERIC".into(),
+                        comment: None,
+                    },
+                ],
+            )]),
+            1,
+        );
+        Arc::new(catalog)
+    }
 
     fn sample_snapshot() -> PaletteSnapshot {
         let p1 = Uuid::new_v4();
@@ -2317,6 +3678,11 @@ mod tests {
         let t2 = Uuid::new_v4();
         let w1 = Uuid::new_v4();
         let w2 = Uuid::new_v4();
+        let prof1 = CatalogProfile {
+            id: p1,
+            name: "Rivendell".into(),
+            active: true,
+        };
         PaletteSnapshot {
             multiple_connections: true,
             workspaces: vec![
@@ -2363,80 +3729,14 @@ mod tests {
                     active: false,
                 },
             ],
-            dbt_models: vec![
-                DbtItem {
-                    profile: p1,
-                    profile_name: "Rivendell".into(),
-                    unique_id: "model.jaffle.stg_orders".into(),
-                    label: "stg_orders".into(),
-                    kind: DbtKind::Model,
-                    resource_kind: "table".into(),
-                    schema: "analytics".into(),
-                    identifier: "orders".into(),
-                    package: "jaffle".into(),
-                    tags: vec!["finance".into()],
-                    active_profile: true,
-                },
-                DbtItem {
-                    profile: p1,
-                    profile_name: "Rivendell".into(),
-                    unique_id: "source.warehouse.shop.orders".into(),
-                    label: "shop.orders".into(),
-                    kind: DbtKind::Source,
-                    resource_kind: "source".into(),
-                    schema: "landing".into(),
-                    identifier: "raw_orders".into(),
-                    package: "warehouse".into(),
-                    tags: Vec::new(),
-                    active_profile: true,
-                },
-            ],
-            schemas: vec![SchemaItem {
-                profile: p1,
-                profile_name: "Rivendell".into(),
-                schema: "analytics".into(),
-                active_profile: true,
+            dbt_groups: vec![DbtGroup {
+                index: sample_dbt_index(),
+                profiles: vec![prof1.clone()],
             }],
-            relations: vec![
-                RelationItem {
-                    profile: p1,
-                    profile_name: "Rivendell".into(),
-                    schema: "analytics".into(),
-                    relation: "orders".into(),
-                    kind: RelationKind::Table,
-                    active_profile: true,
-                },
-                RelationItem {
-                    profile: p1,
-                    profile_name: "Rivendell".into(),
-                    schema: "analytics".into(),
-                    relation: "order_totals".into(),
-                    kind: RelationKind::View,
-                    active_profile: true,
-                },
-            ],
-            columns: vec![
-                ColumnItem {
-                    profile: p1,
-                    profile_name: "Rivendell".into(),
-                    schema: "analytics".into(),
-                    relation: "orders".into(),
-                    column: "customer_id".into(),
-                    column_ix: 0,
-                    data_type: "BIGINT".into(),
-                    active_profile: true,
-                },
-                ColumnItem {
-                    profile: p1,
-                    profile_name: "Rivendell".into(),
-                    schema: "analytics".into(),
-                    relation: "orders".into(),
-                    column: "order_total".into(),
-                    column_ix: 1,
-                    data_type: "NUMERIC".into(),
-                    active_profile: true,
-                },
-            ],
+            catalog_groups: vec![CatalogGroup {
+                catalog: sample_catalog(p1),
+                profiles: vec![prof1],
+            }],
             commands: vec![
                 CommandEntry {
                     id: "run_query",
@@ -2495,6 +3795,31 @@ mod tests {
         assert!(substring > subseq);
         assert!(substring > loose_subseq);
         assert!(fuzzy_score("bookings", "xyz").is_none());
+    }
+
+    #[test]
+    fn fuzzy_score_only_matches_fuzzy_score_and_respects_min_score() {
+        let cases = [
+            ("orders", "orders"),
+            ("orders_v2", "orders"),
+            ("stg_orders", "orders"),
+            ("myorders", "orders"),
+            ("customer_id", "cid"),
+            ("order_totals", "orders"),
+            ("CamelCaseName", "ccn"),
+            ("bookings", "xyz"),
+            ("Отчёт по заказам", "заказ"),
+        ];
+        for (text, needle) in cases {
+            let tok = Token::new(needle);
+            let full = fuzzy_score(text, needle).map(|(s, _)| s);
+            let fast = fuzzy_score_only(text, &tok, i32::MIN);
+            assert_eq!(fast, full, "mismatch for text={text:?} needle={needle:?}");
+            if let Some(score) = full {
+                assert_eq!(fuzzy_score_only(text, &tok, score), Some(score));
+                assert_eq!(fuzzy_score_only(text, &tok, score + 1), None);
+            }
+        }
     }
 
     #[test]
@@ -2608,27 +3933,82 @@ mod tests {
     }
 
     #[test]
-    fn large_column_catalog_search_caps_results_cleanly() {
-        let p = Uuid::new_v4();
-        let columns: Vec<ColumnItem> = (0..10_000)
-            .map(|ix| ColumnItem {
-                profile: p,
-                profile_name: "Prod".into(),
-                schema: "analytics".into(),
-                relation: format!("events_{}", ix / 50),
-                column: format!("metric_col_{}", ix % 50),
-                column_ix: ix % 50,
+    fn large_shared_catalog_search_caps_results_and_supports_cancellation() {
+        let shared = Uuid::new_v4();
+        let mut catalog = Catalog::empty(shared, None);
+        let schema_names: Vec<String> = (0..20).map(|s| format!("schema_{s:02}")).collect();
+        catalog.apply_schemas(schema_names.clone(), &CatalogSettings::default(), 1);
+        let cols: Vec<CatalogColumn> = (0..50)
+            .map(|c| CatalogColumn {
+                name: format!("metric_col_{c}"),
                 data_type: "BIGINT".into(),
-                active_profile: true,
+                comment: None,
             })
             .collect();
+        for (s_ix, schema) in schema_names.iter().enumerate() {
+            let rels: Vec<RelationEntry> = (0..50)
+                .map(|r| RelationEntry {
+                    name: format!("events_{}", s_ix * 50 + r),
+                    kind: RelationKind::Table,
+                    comment: None,
+                })
+                .collect();
+            catalog.apply_relations(schema, None, rels, 1);
+            let mut col_map = BTreeMap::new();
+            for r in 0..50 {
+                col_map.insert(format!("events_{}", s_ix * 50 + r), cols.clone());
+            }
+            catalog.apply_columns(schema, None, col_map, 1);
+        }
+        // 20 schemas * 50 tables * 50 columns = 50,000 columns shared by 4 profiles
+        // (200,000 logical column targets).
         let snap = PaletteSnapshot {
-            columns,
+            multiple_connections: true,
+            catalog_groups: vec![CatalogGroup {
+                catalog: Arc::new(catalog),
+                profiles: vec![
+                    CatalogProfile {
+                        id: Uuid::new_v4(),
+                        name: "kyuubi-analytics-s".into(),
+                        active: true,
+                    },
+                    CatalogProfile {
+                        id: Uuid::new_v4(),
+                        name: "kyuubi-analytics-m".into(),
+                        active: false,
+                    },
+                    CatalogProfile {
+                        id: Uuid::new_v4(),
+                        name: "kyuubi-analytics-xl".into(),
+                        active: false,
+                    },
+                    CatalogProfile {
+                        id: Uuid::new_v4(),
+                        name: "kyuubi-analytics-xs".into(),
+                        active: false,
+                    },
+                ],
+            }],
             ..PaletteSnapshot::default()
         };
+        assert!(!snap.is_small());
+
+        // Single-letter query matching all profile names still caps cleanly.
+        let one_char = snap.search_quick_jump("t");
+        assert_eq!(one_char.len(), 1);
+        assert_eq!(one_char[0].items.len(), MAX_RESULTS);
+
+        // Dotted column query skips non-matching tables and ranks exact match first.
         let found = snap.search_quick_jump("events_42.metric_col_7");
         assert_eq!(found.len(), 1);
         assert!(found[0].items.len() <= MAX_RESULTS);
         assert_eq!(found[0].items[0].label.as_ref(), "events_42.metric_col_7");
+
+        // Stale cancellation token aborts immediately.
+        let generation = AtomicU64::new(2);
+        assert!(
+            snap.search_quick_jump_cancellable("events", Some((&generation, 1)))
+                .is_none()
+        );
     }
 }
