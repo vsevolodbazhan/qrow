@@ -1517,7 +1517,11 @@ impl Qrow {
 
         if let Some((action, _)) = cmd.targets().into_iter().next() {
             if after_layout {
-                window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
+                // A next-frame callback runs before that frame draws, so the
+                // command waits one more frame, until the table has drawn.
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
+                });
             } else {
                 window.dispatch_action(action, cx);
             }
