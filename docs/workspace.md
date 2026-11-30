@@ -273,6 +273,43 @@ Known limitations:
 - A Settings search can hide the Shortcuts page and its filters. Clear the
   search to show them again.
 
+## Command Palette and Quick Jump
+
+Press **⌘K** (**Ctrl+K** on Linux and Windows) or select **View → Quick jump…**
+to open Quick Jump. Quick Jump searches in-memory data offline without network
+requests:
+
+- Schemas, tables, views, and columns from cached connection catalogs. Enter a
+  dotted name such as `table.column` or `schema.table.column` to match columns
+  and relations directly. Enter `table.` with a trailing dot to list columns of
+  a matching table.
+- dbt resources from loaded manifests.
+- Open query tabs across all connections in the active workspace.
+- Connections and workspaces.
+
+Selecting a schema, table, view, or column opens the Connections sidebar if it
+is hidden, expands the parent nodes, selects the row, and scrolls it into view.
+Selecting a dbt resource opens the **Show dbt details** sheet. Selecting a tab,
+connection, or workspace switches to it.
+
+Press **⇧⌘P** (**Ctrl+Shift+P** on Linux and Windows) or select **View →
+Command palette…** to open the Command Palette. It searches available Qrow
+commands and shows each command's current shortcut from **Settings →
+Shortcuts**.
+
+Both modes share one modal. Type `>` at the start of the search field to switch
+from Quick Jump to Commands. Delete `>` or click the mode button in the footer
+to switch back. Use **↑** and **↓** to move selection, **Enter** to open or run
+the selected row, and **Escape** to close the modal. You can change the
+shortcuts of **Quick Jump** and **Command Palette** in **Settings →
+Shortcuts**.
+
+Known limitations:
+
+- Quick Jump searches cached metadata and loaded dbt manifests only. Schemas,
+  relations, or columns that Qrow has not cached yet do not appear until a
+  metadata refresh loads them.
+
 ## Saved state
 
 Qrow stores application settings and workspaces in the data directory. Its

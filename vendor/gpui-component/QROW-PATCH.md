@@ -210,3 +210,10 @@ with the other GPUI crates as one set.
   it had the focus. Qrow sets the danger color on fields with an error. The
   test in `input.rs` checks the setting; painted colors need a check on
   screen.
+- `src/command/command.rs` and `src/command/state.rs`: `Command::clear_on_cancel(false)`
+  lets Escape propagate to the hosting dialog immediately instead of clearing a
+  non-empty query on the first press. `Command::smooth_caret(bool)` passes the
+  caret motion setting to the embedded search input. Each `ListBoxOption` row
+  sets `aria_label` from its item label so assistive technology and UI tests
+  can read option names. Qrow uses these for the Command Palette and Quick Jump
+  dialog.

@@ -564,10 +564,10 @@ impl CommandState {
         }
     }
 
-    /// Escape clears a non-empty query first, and only then leaves the palette
-    /// — the dialog that hosts it closes on the second press.
+    /// Escape clears a non-empty query first when `clear_on_cancel` is enabled,
+    /// and otherwise leaves the palette so a hosting dialog closes immediately.
     fn on_action_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model.searchable && !self.query(cx).is_empty() {
+        if self.options.clear_on_cancel && self.model.searchable && !self.query(cx).is_empty() {
             self.set_query("", window, cx);
             return;
         }
@@ -746,6 +746,9 @@ impl CommandState {
             .test_support()
             .role(Role::ListBoxOption)
             .aria_selected(selected)
+            .when_some(item.label_text().cloned(), |this, label| {
+                this.aria_label(label)
+            })
             .when(disabled, |this| this.text_color(muted_foreground))
             .when(!disabled, |this| {
                 this.cursor_default()
@@ -852,6 +855,7 @@ impl Render for CommandState {
                                         .text_color(cx.theme().muted_foreground),
                                 )
                                 .appearance(false)
+                                .smooth_caret(self.options.smooth_caret)
                                 .p_0(),
                         ),
                 )

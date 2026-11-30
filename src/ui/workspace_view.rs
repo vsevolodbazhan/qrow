@@ -110,6 +110,12 @@ impl Qrow {
                         let menu = menu
                             .action_context(view_focus.clone())
                             .item(
+                                PopupMenuItem::new("Command palette…")
+                                    .action(Box::new(OpenCommandPalette)),
+                            )
+                            .item(PopupMenuItem::new("Quick jump…").action(Box::new(OpenQuickJump)))
+                            .separator()
+                            .item(
                                 PopupMenuItem::new("Connections").action(Box::new(ShowConnections)),
                             )
                             .item(PopupMenuItem::new("Sign-Ins").action(Box::new(ShowSignIns)))
@@ -1331,6 +1337,8 @@ impl Qrow {
             .on_action(cx.listener(Self::export_workspace_action))
             .on_action(cx.listener(Self::backup_workspace_action))
             .on_action(cx.listener(Self::reveal_workspace_folder_action))
+            .on_action(cx.listener(Self::open_quick_jump))
+            .on_action(cx.listener(Self::open_command_palette))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 if let Some((start, initial, _)) = this.assistant_state.resizing {
                     if e.pressed_button != Some(MouseButton::Left) {

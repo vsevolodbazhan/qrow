@@ -17,6 +17,7 @@ mod format_sql;
 mod log_row;
 mod motion;
 mod output;
+mod palette;
 mod profile_view;
 mod result_tabs;
 mod result_toolbar;
@@ -140,7 +141,9 @@ actions!(
         ExportWorkspace,
         BackupWorkspace,
         RevealWorkspaceFolder,
-        SubmitWorkspaceName
+        SubmitWorkspaceName,
+        OpenQuickJump,
+        OpenCommandPalette
     ]
 );
 #[derive(Action, Clone, PartialEq, Eq)]
@@ -229,6 +232,9 @@ fn set_menus(cx: &mut App, assistant_enabled: bool) {
         },
     ];
     let mut view = vec![
+        MenuItem::action("Command palette…", OpenCommandPalette),
+        MenuItem::action("Quick jump…", OpenQuickJump),
+        MenuItem::separator(),
         MenuItem::action("Connections", ShowConnections),
         MenuItem::action("Sign-Ins", ShowSignIns),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
@@ -958,6 +964,8 @@ pub struct Qrow {
     /// The schema tree row that opened the dbt details sheet. Closing the
     /// sheet returns the focus to it.
     dbt_details_origin: Option<SharedString>,
+    /// The open Command Palette / Quick Jump modal, if any.
+    palette: Option<Entity<palette::PaletteView>>,
     /// The height of the status bar in the last frame. Side sheets end
     /// above it.
     status_bar_height: std::rc::Rc<std::cell::Cell<Pixels>>,
@@ -1346,6 +1354,7 @@ impl Qrow {
             dbt,
             dbt_details: None,
             dbt_details_origin: None,
+            palette: None,
             status_bar_height: Default::default(),
             workspace_body_size: Default::default(),
             _demo_manifest: demo_manifest,
@@ -2026,14 +2035,19 @@ impl Qrow {
     /// save, or catalog tool call), or `None` when idle.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
         let mut changed = self.drain_workers(cx);
-        if self.drain_catalogs(cx) {
+        let catalog_changed = self.drain_catalogs(cx);
+        if catalog_changed {
             changed = true;
             if self.completion.is_some() {
                 self.update_completion(sql_completion::Trigger::Metadata, cx);
             }
         }
         self.sync_dbt();
-        changed |= self.drain_dbt(cx);
+        let dbt_changed = self.drain_dbt(cx);
+        changed |= dbt_changed;
+        if (catalog_changed || dbt_changed) && self.palette.is_some() {
+            self.refresh_open_palette(cx);
+        }
         self.activity
             .update(cx, |activity, cx| activity.sync_labels(window, cx));
         changed |= self.tick_sign_ins(window, cx);
@@ -2757,6 +2771,7 @@ impl Qrow {
             || self.workspace_name_form.is_some()
             || self.export_workspace_form.is_some()
             || self.workspace_switch_warning_open
+            || self.palette.is_some()
     }
     fn select_tab(&mut self, action: &SelectTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open() {

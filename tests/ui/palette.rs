@@ -1,0 +1,559 @@
+//! Command Palette (`⇧⌘P` / `Ctrl+Shift+P`) and Quick Jump (`⌘K` / `Ctrl+K`).
+
+use crate::dbt_manifest::{self, Shape};
+use crate::support::{
+    MemoryCredentials, TestApp, elements, label, offline_profile, selected_tree_rows, shows,
+};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{Keystroke, Role, TestAppContext};
+use qrow::{
+    catalog::{Catalog, CatalogColumn, RelationEntry, RelationKind},
+    model::{CatalogSettings, DbtProject, DbtRefresh, Profile, SavedTab, Workspace},
+    storage,
+};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use tempfile::TempDir;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn column(name: &str, data_type: &str) -> CatalogColumn {
+    CatalogColumn {
+        name: name.into(),
+        data_type: data_type.into(),
+        comment: None,
+    }
+}
+
+fn save_sample_catalog(directory: &TempDir, profile: &Profile) {
+    let mut catalog = Catalog::new(profile);
+    catalog.apply_schemas(
+        vec!["avia".into(), "billing".into()],
+        &CatalogSettings::default(),
+        1,
+    );
+    catalog.apply_relations(
+        "avia",
+        None,
+        vec![
+            RelationEntry {
+                name: "bookings".into(),
+                kind: RelationKind::Table,
+                comment: None,
+            },
+            RelationEntry {
+                name: "active_bookings".into(),
+                kind: RelationKind::View,
+                comment: None,
+            },
+        ],
+        1,
+    );
+    catalog.apply_columns(
+        "avia",
+        Some("bookings"),
+        BTreeMap::from([(
+            "bookings".into(),
+            vec![
+                column("booking_id", "BIGINT"),
+                column("gate_number", "STRING"),
+            ],
+        )]),
+        1,
+    );
+    catalog.apply_relations(
+        "billing",
+        None,
+        vec![RelationEntry {
+            name: "invoices".into(),
+            kind: RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    let path = storage::catalog_cache_path(directory.path(), profile.id);
+    storage::save_catalog(&path, &catalog).unwrap();
+}
+
+fn selected_palette_options(window: &gpui_kit::Window) -> Vec<String> {
+    elements(window)
+        .into_iter()
+        .filter(|el| el.role() == Some(Role::ListBoxOption) && el.selected() == Some(true))
+        .filter_map(|el| el.label().map(str::to_owned))
+        .collect()
+}
+
+fn palette_options(window: &gpui_kit::Window) -> Vec<String> {
+    elements(window)
+        .into_iter()
+        .filter(|el| el.role() == Some(Role::ListBoxOption))
+        .filter_map(|el| el.label().map(str::to_owned))
+        .collect()
+}
+
+fn type_in_palette(app: &TestApp, cx: &mut TestAppContext, text: &str) {
+    app.update(cx, |window, cx| {
+        window.input(text, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn quick_jump_searches_and_navigates_to_column_table_schema_tab_and_connection(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let rivendell = offline_profile("Rivendell");
+    let warehouse = offline_profile("Warehouse");
+    save_sample_catalog(&dir, &rivendell);
+
+    let rivendell_id = rivendell.id;
+    let warehouse_id = warehouse.id;
+    let tab_rivendell = SavedTab {
+        title: "Daily Revenue".into(),
+        ..SavedTab::new(1, Some(rivendell_id))
+    };
+    let tab_cyrillic = SavedTab {
+        title: "Отчёт по заказам".into(),
+        ..SavedTab::new(2, Some(warehouse_id))
+    };
+
+    let workspace = Workspace {
+        tabs: vec![tab_rivendell, tab_cyrillic],
+        profiles: vec![rivendell, warehouse],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    // Hide the Connections sidebar first so we verify Quick Jump reopens it.
+    app.press(cx, "secondary-b");
+    app.wait_gone(cx, "sidebar-title");
+
+    // Open Quick Jump with ⌘K / Ctrl+K and jump to a column via `table.column`.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "bookings.gate");
+    app.wait_until(
+        cx,
+        "column bookings.gate_number listed",
+        TIMEOUT,
+        |window, _| {
+            selected_palette_options(window)
+                .iter()
+                .any(|text| text.contains("bookings.gate_number"))
+        },
+    );
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_for(cx, "sidebar-title");
+    app.wait_until(
+        cx,
+        "column gate_number selected in tree",
+        TIMEOUT,
+        |window, _| {
+            selected_tree_rows(window)
+                .iter()
+                .any(|row| row.contains("gate_number"))
+        },
+    );
+
+    // Jump to a view in the catalog tree.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "active_bookings");
+    app.wait_until(cx, "view active_bookings listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("active_bookings"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(
+        cx,
+        "view active_bookings selected in tree",
+        TIMEOUT,
+        |window, _| {
+            selected_tree_rows(window)
+                .iter()
+                .any(|row| row.contains("active_bookings"))
+        },
+    );
+
+    // Jump to a schema in the catalog tree.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "billing");
+    app.wait_until(cx, "schema billing listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("billing"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(
+        cx,
+        "schema billing selected in tree",
+        TIMEOUT,
+        |window, _| {
+            selected_tree_rows(window)
+                .iter()
+                .any(|row| row.contains("billing"))
+        },
+    );
+
+    // Jump to an open Cyrillic query tab on another connection.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "Отчёт");
+    app.wait_until(cx, "Cyrillic tab listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("Отчёт по заказам"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(
+        cx,
+        "active tab switched to Warehouse tab",
+        TIMEOUT,
+        |_, _| {
+            let saved = app.saved();
+            saved.tabs[saved.active_tab].title == "Отчёт по заказам"
+        },
+    );
+
+    // Jump back to connection Rivendell.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "Rivendell");
+    app.wait_until(cx, "Rivendell connection listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("Rivendell"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(
+        cx,
+        "active connection switched to Rivendell",
+        TIMEOUT,
+        |_, _| {
+            let saved = app.saved();
+            saved.tabs[saved.active_tab].profile == Some(rivendell_id)
+        },
+    );
+
+    // Escape closes the palette immediately even when the query is non-empty.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "bookings");
+    app.press(cx, "escape");
+    app.wait_gone(cx, "command-palette");
+}
+
+#[gpui_kit::test]
+fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_bytes = dbt_manifest::generate(&Shape {
+        models: 4,
+        sources: 1,
+        macros: 0,
+        columns: 2,
+        compiled: false,
+        fusion: false,
+    });
+    let target_dir = dir.path().join("lake/target");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let manifest_path: PathBuf = target_dir.join("manifest.json");
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let mut profile = offline_profile("Rivendell");
+    profile.dbt = Some(DbtProject {
+        manifest: manifest_path.to_string_lossy().into_owned(),
+        refresh: DbtRefresh::Automatic,
+        schema_mapping: Vec::new(),
+    });
+    let profile_id = profile.id;
+    let workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(profile_id))],
+        profiles: vec![profile],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    let model_name = dbt_manifest::model_name(1);
+    let model_id = dbt_manifest::model_id(1);
+
+    // Wait for the background dbt manifest parser to index the model.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, &model_name);
+    app.wait_until(
+        cx,
+        "dbt model listed in Quick Jump",
+        TIMEOUT,
+        |window, _| {
+            selected_palette_options(window)
+                .iter()
+                .any(|text| text.contains(&model_name))
+        },
+    );
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+
+    // Selecting the dbt model opens the Show dbt details sheet.
+    app.wait_until(cx, "dbt details sheet opened", TIMEOUT, |window, _| {
+        label(window, "dbt-details-Unique ID").as_deref() == Some(model_id.as_str())
+    });
+}
+
+#[gpui_kit::test]
+fn quick_jump_switches_workspaces(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::launch_store(cx, dir, MemoryCredentials::default());
+
+    let registry_json = |app: &TestApp| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(storage::registry_path(app.data_dir())).unwrap())
+            .unwrap()
+    };
+    let default_id = registry_json(&app)["active_workspace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Create and switch to a second workspace "Analytics".
+    app.dispatch(cx, qrow::ui::NewWorkspace);
+    app.wait_for(cx, "workspace-name-input");
+    app.fill(cx, "workspace-name-input", "Analytics");
+    app.click(cx, "submit-workspace-name");
+    app.wait_until(cx, "switched to Analytics", TIMEOUT, |_, _| {
+        registry_json(&app)["active_workspace"].as_str() != Some(default_id.as_str())
+    });
+
+    // Jump back to the "Default" workspace via Quick Jump.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "Default");
+    app.wait_until(cx, "Default workspace listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("Default"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(cx, "switched back to Default", TIMEOUT, |_, _| {
+        registry_json(&app)["active_workspace"].as_str() == Some(default_id.as_str())
+    });
+}
+
+#[gpui_kit::test]
+fn command_palette_shows_custom_shortcuts_navigates_and_executes_commands(cx: &mut TestAppContext) {
+    let profile = offline_profile("Commands");
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(profile.id))],
+        profiles: vec![profile],
+        ..Workspace::default()
+    };
+    workspace
+        .settings
+        .shortcuts
+        .insert("toggle_results".into(), Some("secondary-alt-j".into()));
+    let app = TestApp::launch(cx, workspace);
+
+    let expected_shortcut = Kbd::format(&Keystroke::parse("secondary-alt-j").unwrap());
+
+    // Open Command Palette with ⇧⌘P / Ctrl+Shift+P.
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "toggle results");
+    app.wait_until(
+        cx,
+        "Toggle Results with custom shortcut",
+        TIMEOUT,
+        |window, _| shows(window, "Toggle Results") && shows(window, &expected_shortcut),
+    );
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(
+        cx,
+        "results minimized via Command Palette",
+        TIMEOUT,
+        |_, _| app.saved().settings.results_minimized,
+    );
+
+    // Test editor-scoped command execution after focus restoration.
+    app.type_sql(cx, "SELECT 1");
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "toggle comment");
+    app.wait_until(cx, "Toggle Comment selected", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("Toggle Comment"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(cx, "SQL line commented", TIMEOUT, |_, _| {
+        app.saved().tabs[0].sql.trim() == "-- SELECT 1"
+    });
+
+    // Keyboard navigation with ↓ / ↑ / Enter.
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "tab");
+    app.wait_until(cx, "multiple tab commands listed", TIMEOUT, |window, _| {
+        palette_options(window).len() >= 2
+    });
+    let first = app.update(cx, |window, _| selected_palette_options(window));
+    app.press(cx, "down");
+    app.wait_until(cx, "selection moved down", TIMEOUT, |window, _| {
+        selected_palette_options(window) != first
+    });
+    app.press(cx, "up");
+    app.wait_until(cx, "selection moved back up", TIMEOUT, |window, _| {
+        selected_palette_options(window) == first
+    });
+    app.press(cx, "escape");
+    app.wait_gone(cx, "command-palette");
+}
+
+#[gpui_kit::test]
+fn switching_modes_inside_modal_and_custom_palette_shortcuts(cx: &mut TestAppContext) {
+    let profile = offline_profile("Modes");
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab {
+            title: "Sales Query".into(),
+            ..SavedTab::new(1, Some(profile.id))
+        }],
+        profiles: vec![profile],
+        ..Workspace::default()
+    };
+    workspace
+        .settings
+        .shortcuts
+        .insert("quick_jump".into(), Some("secondary-alt-k".into()));
+    workspace
+        .settings
+        .shortcuts
+        .insert("command_palette".into(), Some("secondary-alt-p".into()));
+    let app = TestApp::launch(cx, workspace);
+
+    // Default shortcuts no longer open the palette once customized.
+    app.press(cx, "secondary-k");
+    app.pass_time(cx, Duration::from_millis(100));
+    app.wait_gone(cx, "command-palette");
+
+    // Custom Quick Jump shortcut opens Quick Jump.
+    app.press(cx, "secondary-alt-k");
+    app.wait_for(cx, "command-palette");
+    app.wait_until(
+        cx,
+        "Quick Jump shows Sales Query tab",
+        TIMEOUT,
+        |window, _| shows(window, "Sales Query"),
+    );
+
+    // Typing `>` switches to Commands inside the same modal.
+    type_in_palette(&app, cx, ">format");
+    app.wait_until(
+        cx,
+        "Commands mode finds Format SQL",
+        TIMEOUT,
+        |window, _| {
+            selected_palette_options(window)
+                .iter()
+                .any(|text| text.contains("Format SQL"))
+        },
+    );
+
+    // Clicking the footer mode switch returns to Quick Jump.
+    app.click(cx, "palette-mode-switch");
+    app.wait_until(
+        cx,
+        "footer switches back to Quick Jump",
+        TIMEOUT,
+        |window, _| shows(window, "Commands (>)"),
+    );
+
+    // Pressing custom Command Palette shortcut switches directly to Commands mode;
+    // pressing it again closes the modal.
+    app.press(cx, "secondary-alt-p");
+    app.wait_until(cx, "switched to Commands mode", TIMEOUT, |window, _| {
+        shows(window, "Quick Jump")
+    });
+    app.press(cx, "secondary-alt-p");
+    app.wait_gone(cx, "command-palette");
+}
+
+#[gpui_kit::test]
+fn quick_jump_clears_tree_search_closes_activity_handles_empty_state_and_fits_narrow_window(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let rivendell = offline_profile("Rivendell");
+    save_sample_catalog(&dir, &rivendell);
+
+    let workspace = Workspace {
+        tabs: vec![SavedTab {
+            title: "Main Query".into(),
+            ..SavedTab::new(1, Some(rivendell.id))
+        }],
+        profiles: vec![rivendell],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    // Resize to narrow 900px width and verify palette stays within viewport bounds.
+    cx.simulate_window_resize(
+        app.window,
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(640.)),
+    );
+
+    // Filter Connections tree so `invoices` is hidden, and open Activity.
+    app.fill_labelled(cx, "Search connections and relations", "nonexistent_filter");
+    app.press(cx, "secondary-shift-u");
+    app.wait_for(cx, "activity");
+
+    // Open Quick Jump while Activity is open.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+
+    // Verify bounds fit cleanly inside the 900px window.
+    let (palette_bounds, viewport) = app.update(cx, |window, _| {
+        (
+            window.find("command-palette").bounds(),
+            window.viewport_size(),
+        )
+    });
+    assert!(
+        palette_bounds.origin.x >= gpui_kit::px(0.)
+            && palette_bounds.right() <= viewport.width
+            && palette_bounds.bottom() <= viewport.height,
+        "palette overflowed 900px viewport: {palette_bounds:?} vs {viewport:?}"
+    );
+
+    // No-match empty state: Enter stays open without panicking, Escape closes immediately.
+    type_in_palette(&app, cx, "zzzz_no_such_item");
+    app.wait_for(cx, "palette-empty");
+    app.press(cx, "enter");
+    app.wait_for(cx, "command-palette");
+    app.press(cx, "escape");
+    app.wait_gone(cx, "command-palette");
+
+    // Reopen Quick Jump from Activity, jump to `billing.invoices` (hidden by tree filter).
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "billing.invoices");
+    app.wait_until(cx, "billing.invoices listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text.contains("invoices"))
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_gone(cx, "activity");
+    app.wait_until(cx, "invoices selected in tree", TIMEOUT, |window, _| {
+        selected_tree_rows(window)
+            .iter()
+            .any(|row| row.contains("invoices"))
+    });
+}

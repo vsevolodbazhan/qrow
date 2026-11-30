@@ -23,6 +23,7 @@ mod dialogs;
 mod editor_menu;
 mod export;
 mod metadata;
+mod palette;
 mod panel_motion;
 mod queries;
 mod result_tabs;

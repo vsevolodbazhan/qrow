@@ -21,6 +21,8 @@ pub(crate) struct CommandOptions {
     pub(crate) empty: Option<Rc<CommandSlot>>,
     pub(crate) max_h: DefiniteLength,
     pub(crate) bordered: bool,
+    pub(crate) clear_on_cancel: bool,
+    pub(crate) smooth_caret: bool,
     pub(crate) header: Option<Rc<CommandSlot>>,
     pub(crate) footer: Option<Rc<CommandSlot>>,
 }
@@ -33,6 +35,8 @@ impl Default for CommandOptions {
             empty: None,
             max_h: rems(18.75).into(),
             bordered: true,
+            clear_on_cancel: true,
+            smooth_caret: false,
             header: None,
             footer: None,
         }
@@ -203,6 +207,20 @@ impl Command {
     /// such as a [`crate::Dialog`].
     pub fn bordered(mut self, bordered: bool) -> Self {
         self.options.bordered = bordered;
+        self
+    }
+
+    /// Set whether Escape clears a non-empty query before cancelling, default: `true`.
+    ///
+    /// Turn it off when Escape should dismiss the hosting dialog immediately.
+    pub fn clear_on_cancel(mut self, clear_on_cancel: bool) -> Self {
+        self.options.clear_on_cancel = clear_on_cancel;
+        self
+    }
+
+    /// Enable smooth horizontal caret motion in the search field, default: `false`.
+    pub fn smooth_caret(mut self, smooth_caret: bool) -> Self {
+        self.options.smooth_caret = smooth_caret;
         self
     }
 

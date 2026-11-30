@@ -625,6 +625,22 @@ fn base_commands() -> Vec<Command> {
             ]
         ),
         command!(
+            "quick_jump",
+            "Quick Jump",
+            Application,
+            Window,
+            Keys("secondary-k"),
+            [(OpenQuickJump, None)]
+        ),
+        command!(
+            "command_palette",
+            "Command Palette",
+            Application,
+            Window,
+            Keys("secondary-shift-p"),
+            [(OpenCommandPalette, None)]
+        ),
+        command!(
             "activity",
             "Activity",
             Application,
