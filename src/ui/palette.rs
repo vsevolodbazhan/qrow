@@ -439,7 +439,8 @@ impl PaletteView {
                 h_flex()
                     .flex_initial()
                     .min_w_0()
-                    .gap_2()
+                    // The type belongs to the name: the gap of parts of one item.
+                    .gap_1()
                     .items_baseline()
                     .when(monospace, |el| el.font_family(mono_font.clone()))
                     .child(label)
