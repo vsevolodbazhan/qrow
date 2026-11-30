@@ -103,10 +103,18 @@ impl HoverProvider for SqlDefinitions {
         };
         let qrow = entity.read(cx);
         let tab = self.tab;
-        let hover = qrow
-            .definition_in_tab(tab, &text.to_string(), offset)
-            .and_then(|(profile, definition)| qrow.dbt_hover(tab, profile, &definition));
         let weak = self.qrow.clone();
+        // Without dbt descriptions there is nothing to show: skip the SQL.
+        let profile = qrow
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == tab)
+            .and_then(|tab| tab.saved.profile);
+        let sql = text.to_string();
+        let hover = profile
+            .and_then(|profile| qrow.dbt_lookup(profile))
+            .and_then(|_| qrow.definition_in_tab(tab, &sql, offset))
+            .and_then(|(profile, definition)| qrow.dbt_hover(tab, profile, &definition));
         let Some(hover) = hover else {
             // The pointer left the name: the box closes at once.
             cx.defer(move |cx| {
@@ -121,11 +129,16 @@ impl HoverProvider for SqlDefinitions {
         {
             return Task::ready(Ok(None));
         }
+        // A key, a click, or a scroll during the delay cancels the box.
+        let generation = qrow.sql_hover_generation;
         // The box shows when the pointer rests on the name. A move drops
         // this task with the hover task of the editor.
         cx.spawn(async move |cx| {
             cx.background_executor().timer(HOVER_DELAY).await;
             let _ = weak.update(cx, |this, cx| {
+                if this.sql_hover_generation != generation {
+                    return;
+                }
                 let Some(input) = this
                     .tabs
                     .iter()
@@ -134,9 +147,17 @@ impl HoverProvider for SqlDefinitions {
                 else {
                     return;
                 };
-                let text_revision = input.read(cx).text_revision();
+                // The SQL must still be the SQL that the box describes.
+                let (text_revision, scroll) = {
+                    let input = input.read(cx);
+                    if input.value().as_ref() != sql.as_str() {
+                        return;
+                    }
+                    (input.text_revision(), input.scroll_offset())
+                };
                 this.sql_hover = Some(SqlHover {
                     text_revision,
+                    scroll,
                     ..hover
                 });
                 cx.notify();
@@ -153,6 +174,9 @@ const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 pub(super) struct SqlHover {
     tab: Uuid,
     text_revision: u64,
+    /// The scroll offset of the editor when the box showed. A scroll closes
+    /// the box.
+    scroll: Point<Pixels>,
     origin: Range<usize>,
     /// The start of the dbt description, as Markdown.
     description: String,
@@ -168,6 +192,7 @@ impl Qrow {
     }
 
     pub(super) fn close_sql_hover(&mut self, cx: &mut Context<Self>) {
+        self.sql_hover_generation = self.sql_hover_generation.wrapping_add(1);
         if self.sql_hover.take().is_some() {
             cx.notify();
         }
@@ -187,6 +212,11 @@ impl Qrow {
         }
         let input = tab.input.read(cx);
         if input.text_revision() != hover.text_revision {
+            return None;
+        }
+        // The editor takes the scroll wheel, so a scroll closes the box here.
+        if input.scroll_offset() != hover.scroll {
+            cx.defer_in(window, |this, _, cx| this.close_sql_hover(cx));
             return None;
         }
         let name = input.range_to_bounds(&hover.origin)?;
@@ -271,8 +301,25 @@ impl Qrow {
             .filter(|profile| profile.catalog.browses())
             .and_then(|profile| self.catalog.catalog(profile.id));
         let default_schema = profile.map_or("", |profile| profile.default_schema());
-        let definition =
-            crate::completion::definition(sql, offset, database_type, catalog, default_schema)?;
+        // The statement index stays between pointer moves, so a move reads
+        // only the SQL that changed.
+        let mut cached = self.definition_statements.borrow_mut();
+        let statements = match &mut *cached {
+            Some((id, statements))
+                if *id == tab.saved.id && statements.database_type() == database_type =>
+            {
+                statements
+            }
+            slot => {
+                &mut slot
+                    .insert((
+                        tab.saved.id,
+                        crate::completion::Statements::new(database_type),
+                    ))
+                    .1
+            }
+        };
+        let definition = statements.definition(sql, offset, catalog, default_schema)?;
         Some((profile.map(|profile| profile.id), definition))
     }
 
@@ -582,6 +629,7 @@ impl Qrow {
         Some(SqlHover {
             tab,
             text_revision: 0,
+            scroll: Point::default(),
             origin: definition.origin.clone(),
             description: super::dbt::summary(
                 &description,

@@ -477,3 +477,14 @@ fn a_qualified_star_follows_the_alias_and_the_schema() {
         [column("bookings", "amount", true)]
     );
 }
+
+#[test]
+fn an_enclosing_table_without_cached_columns_stops_the_search() {
+    assert_eq!(
+        targets(
+            "SELECT * FROM avia.bookings WHERE EXISTS (SELECT 1 FROM avia.fare_rules \
+             WHERE EXISTS (SELECT sta|tus))"
+        ),
+        []
+    );
+}

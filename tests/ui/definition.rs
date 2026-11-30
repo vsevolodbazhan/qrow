@@ -393,6 +393,19 @@ fn a_dbt_table_shows_its_description_and_opens_its_dbt_details(cx: &mut TestAppC
     let model_id = dbt_manifest::model_id(1);
     type_at(&app, cx, &format!("SELECT * FROM {schema}.{DBT_TABLE}"), 0);
 
+    // A key during the delay cancels the box.
+    point_at_table(&app, cx, gpui_kit::Modifiers::none());
+    app.press(cx, "right");
+    app.pass_time(cx, Duration::from_millis(1000));
+    assert_eq!(
+        app.qrow
+            .update(cx, |qrow, _| qrow.sql_hover_text())
+            .unwrap(),
+        None
+    );
+    point_off_names(&app, cx);
+    app.settle(cx);
+
     // A hover shows the dbt description of the table.
     point_at_table(&app, cx, gpui_kit::Modifiers::none());
     app.pass_time(cx, Duration::from_millis(300));

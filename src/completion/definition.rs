@@ -645,10 +645,7 @@ impl<'a> Resolver<'a> {
         let mut choices = self.owners(&entries, column);
         // A table of this query without cached columns can have the column,
         // so the column is not known to come from an enclosing query.
-        let unknown_here = entries.iter().any(|entry| {
-            matches!(entry, ScopeEntry::Named(source, visible)
-                if matches!(self.named_column(source, visible, column, 0), Found::Unknown { .. }))
-        });
+        let unknown_here = self.has_unknown(&entries, column);
         // A correlated subquery can use the columns of the queries around
         // it. The nearest query with the column wins.
         let mut levels: Vec<usize> = analysis
@@ -659,8 +656,9 @@ impl<'a> Resolver<'a> {
             .collect();
         levels.sort_unstable();
         levels.dedup();
+        let mut unknown = unknown_here;
         for level in levels {
-            if !choices.is_empty() || unknown_here {
+            if !choices.is_empty() || unknown {
                 break;
             }
             let outer: Vec<ScopeEntry<'a>> = analysis
@@ -677,6 +675,9 @@ impl<'a> Resolver<'a> {
                 )
                 .collect();
             choices = self.owners(&outer, column);
+            // A table of this query without cached columns can have the
+            // column, so the search stops here.
+            unknown = self.has_unknown(&outer, column);
         }
         if choices.is_empty()
             && let [ScopeEntry::Named(source, visible)] = entries.as_slice()
@@ -695,6 +696,15 @@ impl<'a> Resolver<'a> {
             });
         }
         choices
+    }
+
+    /// Whether a table in `entries` has no cached columns, so it can have
+    /// `column`.
+    fn has_unknown(&self, entries: &[ScopeEntry<'a>], column: &str) -> bool {
+        entries.iter().any(|entry| {
+            matches!(entry, ScopeEntry::Named(source, visible)
+                if matches!(self.named_column(source, visible, column, 0), Found::Unknown { .. }))
+        })
     }
 
     /// The sources in `entries` that have `column`.

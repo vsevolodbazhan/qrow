@@ -923,6 +923,11 @@ pub struct Qrow {
     pending_definition: Option<sql_definition::PendingDefinition>,
     /// The dbt details box of the table or column under the pointer.
     sql_hover: Option<sql_definition::SqlHover>,
+    /// Changes when the box closes, so that a box that waits for its delay
+    /// does not show after a key, a click, or a scroll.
+    sql_hover_generation: u64,
+    /// The statements of the editor text that Go to Definition last read.
+    definition_statements: std::cell::RefCell<Option<(Uuid, crate::completion::Statements)>>,
     store: Option<storage::DataStore>,
     settings_saver: Option<storage::SettingsSaver>,
     last_saved_settings: Option<Settings>,
@@ -1326,6 +1331,8 @@ impl Qrow {
             completion_statements: None,
             pending_definition: None,
             sql_hover: None,
+            sql_hover_generation: 0,
+            definition_statements: std::cell::RefCell::new(None),
             store,
             settings_saver,
             last_saved_settings,
