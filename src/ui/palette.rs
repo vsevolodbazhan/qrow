@@ -219,6 +219,10 @@ pub(super) struct PaletteView {
     editor_font_family: SharedString,
     applied_query: SharedString,
     displayed_query: SharedString,
+    /// True once `self.sections` for `displayed_query` has been passed into
+    /// `Command` during `render`. Until then, `CommandState` may still hold an
+    /// older (possibly empty) model.
+    model_synced: bool,
     mode: PaletteMode,
     sections: Vec<PresentedSection>,
     search_gen: Arc<AtomicU64>,
@@ -260,6 +264,7 @@ impl PaletteView {
             editor_font_family,
             applied_query: SharedString::default(),
             displayed_query: SharedString::default(),
+            model_synced: false,
             mode: initial_mode,
             sections: Vec::new(),
             search_gen: Arc::new(AtomicU64::new(0)),
@@ -329,6 +334,7 @@ impl PaletteView {
                 PaletteMode::Commands => self.snapshot.search_commands(term),
             };
             self.displayed_query = raw_query;
+            self.model_synced = false;
             cx.notify();
             return;
         }
@@ -355,6 +361,7 @@ impl PaletteView {
                 }
                 view.sections = sections;
                 view.displayed_query = raw_query;
+                view.model_synced = false;
                 cx.notify();
             });
         }));
@@ -367,13 +374,24 @@ impl PaletteView {
             .map(|item| item.action.clone())
     }
 
+    fn has_pending_search(&self, cx: &App) -> bool {
+        !self.model_synced || self.command_state.read(cx).query(cx) != self.displayed_query
+    }
+
     /// Resolve the confirmed action synchronously if a background search for
-    /// the latest keystrokes is still in flight, so pressing Enter quickly
-    /// never confirms a stale row.
+    /// the latest keystrokes is still in flight or has not rendered into
+    /// `CommandState` yet, so pressing Enter quickly never confirms a stale row.
     fn resolve_confirm_action(&self, index: IndexPath, cx: &App) -> Option<PaletteAction> {
         let current = self.command_state.read(cx).query(cx);
         if current == self.displayed_query {
-            return self.action_at(index);
+            return if self.model_synced {
+                self.action_at(index)
+            } else {
+                self.sections
+                    .first()
+                    .and_then(|section| section.items.first())
+                    .map(|item| item.action.clone())
+            };
         }
         let (mode, term) = parse_query(current.as_ref());
         let sections = match mode {
@@ -628,6 +646,7 @@ fn render_row_icon(icon: RowIcon, cx: &App) -> AnyElement {
 
 impl Render for PaletteView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.model_synced = true;
         let mode = self.mode;
         let mono_font = self.editor_font_family.clone();
         let weak_self = cx.weak_entity();
@@ -757,6 +776,28 @@ impl Render for PaletteView {
             .id("command-palette")
             .test_support()
             .w_full()
+            .capture_action(cx.listener(
+                |this, _: &gpui_kit::base::actions::Confirm, window, cx| {
+                    // If a background search is still in flight or has not yet
+                    // rendered into CommandState (which may still hold an empty
+                    // model with no selected row), resolve and confirm the top
+                    // match for the current query directly.
+                    if !this.has_pending_search(cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let Some(action) = this.resolve_confirm_action(IndexPath::default(), cx) else {
+                        return;
+                    };
+                    let qrow = this.qrow.clone();
+                    let _ = qrow.update(cx, |this, cx| this.close_palette(window, cx));
+                    window.defer(cx, move |window, cx| {
+                        let _ = qrow.update(cx, |this, cx| {
+                            this.execute_palette_action(action, window, cx);
+                        });
+                    });
+                },
+            ))
             .capture_key_down(move |event: &KeyDownEvent, window, cx| {
                 let target_mode = qrow_keys
                     .read_with(cx, |qrow, cx| {
@@ -1926,7 +1967,7 @@ impl PaletteSnapshot {
                         }
 
                         let mut cutoff = top_k.cutoff_for(6);
-                        let fallback_can_win = max_fallback >= cutoff;
+                        let mut fallback_can_win = max_fallback >= cutoff;
                         // Column-name match total = raw + 300 - 150 + active = raw + 150 + active.
                         let mut min_col = cutoff.saturating_sub(150 + max_active);
                         if !fallback_can_win && min_col > 10_000 {
@@ -1934,7 +1975,12 @@ impl PaletteSnapshot {
                         }
 
                         for (col_ix, col) in cols.iter().enumerate() {
-                            let col_s = fuzzy_score_only(&col.name, tok, min_col);
+                            // When a table/schema/profile fallback can still
+                            // beat `cutoff`, score `col.name` unpruned so a
+                            // pruned column-name match never falls through into
+                            // the higher fallback branch.
+                            let col_min_query = if fallback_can_win { i32::MIN } else { min_col };
+                            let col_s = fuzzy_score_only(&col.name, tok, col_min_query);
                             if let Some(cs) = col_s {
                                 let base = cs + 300 - 150;
                                 let mut pushed = false;
@@ -1956,9 +2002,10 @@ impl PaletteSnapshot {
                                 }
                                 if pushed {
                                     cutoff = top_k.cutoff_for(6);
+                                    fallback_can_win = max_fallback >= cutoff;
                                     min_col = cutoff.saturating_sub(150 + max_active);
                                 }
-                            } else if fallback_can_win && max_fallback >= cutoff {
+                            } else if fallback_can_win {
                                 let mut pushed = false;
                                 for (p_ix, profile) in group.profiles.iter().enumerate() {
                                     let fb = if use_stack {
@@ -1985,6 +2032,7 @@ impl PaletteSnapshot {
                                 }
                                 if pushed {
                                     cutoff = top_k.cutoff_for(6);
+                                    fallback_can_win = max_fallback >= cutoff;
                                     min_col = cutoff.saturating_sub(150 + max_active);
                                 }
                             }
@@ -3195,8 +3243,11 @@ fn fuzzy_score_only_ascii(text: &[u8], needle_lower: &[u8], min_score: i32) -> O
         return (score >= min_score).then_some(score);
     }
 
-    // Prune immediately when no contiguous or subsequence match can beat cutoff.
-    if 6_800 - len_penalty < min_score {
+    // Upper bound on subsequence score: base + 90*nlen + 110*(nlen - 1).
+    let subseq_upper = 3_400 - len_penalty + (nlen as i32).saturating_mul(200);
+    // Prune immediately when neither a contiguous nor a subsequence match can
+    // beat `min_score`.
+    if (6_800 - len_penalty).max(subseq_upper) < min_score {
         return None;
     }
 
@@ -3247,8 +3298,6 @@ fn fuzzy_score_only_ascii(text: &[u8], needle_lower: &[u8], min_score: i32) -> O
         return (score >= min_score).then_some(score);
     }
 
-    // Upper bound on subsequence score: base + 90*nlen + 110*(nlen - 1).
-    let subseq_upper = 3_400 - len_penalty + (nlen as i32) * 200;
     if subseq_upper < min_score {
         return None;
     }
@@ -3809,6 +3858,10 @@ mod tests {
             ("CamelCaseName", "ccn"),
             ("bookings", "xyz"),
             ("Отчёт по заказам", "заказ"),
+            (
+                "customer_account_transaction_identifier",
+                "customeraccounttransactionidentifier",
+            ),
         ];
         for (text, needle) in cases {
             let tok = Token::new(needle);
@@ -3818,8 +3871,63 @@ mod tests {
             if let Some(score) = full {
                 assert_eq!(fuzzy_score_only(text, &tok, score), Some(score));
                 assert_eq!(fuzzy_score_only(text, &tok, score + 1), None);
+                if score > 7_000 {
+                    assert_eq!(fuzzy_score_only(text, &tok, 7_000), Some(score));
+                }
             }
         }
+    }
+
+    #[test]
+    fn pruned_column_match_does_not_fall_back_to_higher_table_score() {
+        let p = Uuid::new_v4();
+        let mut catalog = Catalog::empty(p, None);
+        catalog.apply_schemas(vec!["analytics".into()], &CatalogSettings::default(), 1);
+        catalog.apply_relations(
+            "analytics",
+            None,
+            vec![RelationEntry {
+                name: "orders".into(),
+                kind: RelationKind::Table,
+                comment: None,
+            }],
+            1,
+        );
+        let cols: Vec<CatalogColumn> = (0..110)
+            .map(|i| CatalogColumn {
+                name: format!("orders_{i:03}"),
+                data_type: "BIGINT".into(),
+                comment: None,
+            })
+            .collect();
+        catalog.apply_columns(
+            "analytics",
+            None,
+            BTreeMap::from([("orders".into(), cols)]),
+            1,
+        );
+        let snap = PaletteSnapshot {
+            catalog_groups: vec![CatalogGroup {
+                catalog: Arc::new(catalog),
+                profiles: vec![CatalogProfile {
+                    id: p,
+                    name: "Prod".into(),
+                    active: true,
+                }],
+            }],
+            ..PaletteSnapshot::default()
+        };
+        let sections = snap.search_quick_jump("orders");
+        let labels: Vec<&str> = sections[0]
+            .items
+            .iter()
+            .map(|item| item.label.as_ref())
+            .collect();
+        // Table `orders` ranks first, followed by earliest columns `orders_000`
+        // onward (never displaced by later columns falling back to table score).
+        assert_eq!(labels[0], "orders");
+        assert_eq!(labels[1], "orders.orders_000");
+        assert!(!labels.contains(&"orders.orders_109"));
     }
 
     #[test]

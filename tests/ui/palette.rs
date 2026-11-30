@@ -747,4 +747,20 @@ fn quick_jump_runs_async_search_on_large_catalog_and_confirms_latest_query(
             .iter()
             .any(|row| row.contains("col_03"))
     });
+
+    // Immediate Enter also works when transitioning from an empty result list
+    // (where CommandState had no selected row) before the background search lands.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "zzzz_no_such_item");
+    app.wait_for(cx, "palette-empty");
+    app.press(cx, "secondary-a");
+    type_in_palette(&app, cx, "table_020.col_05");
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(cx, "col_05 selected in tree", TIMEOUT, |window, _| {
+        selected_tree_rows(window)
+            .iter()
+            .any(|row| row.contains("col_05"))
+    });
 }
