@@ -7,7 +7,7 @@
 //! expression, a derived subquery, or one of their columns is declared.
 
 use super::scope::{self, Projection, ScopeAnalysis, SourceRef, VirtualRelation};
-use super::{COLUMN_WORDS, RELATION_WORDS, RESERVED, Source, Token, is_sorted_word};
+use super::{CLAUSE_WORDS, COLUMN_WORDS, RELATION_WORDS, RESERVED, Source, Token, is_sorted_word};
 use crate::catalog::{Catalog, Relation, Schema};
 use crate::model::DatabaseType;
 use crate::sql::{Kind, name_part, tokens_for};
@@ -111,6 +111,76 @@ fn ends_expression(token: &Token<'_>, database_type: DatabaseType) -> bool {
     }
 }
 
+/// Whether the `FROM` at the end of `before` is part of an expression:
+/// `IS [NOT] DISTINCT FROM`, or a function call such as
+/// `EXTRACT(YEAR FROM day)` or `SUBSTRING(name FROM 2)`.
+fn expression_from(before: &[Token<'_>]) -> bool {
+    let Some((from, rest)) = before.split_last() else {
+        return false;
+    };
+    if !from.is(&["FROM"]) {
+        return false;
+    }
+    if rest.last().is_some_and(|token| token.is(&["DISTINCT"])) {
+        return true;
+    }
+    // The innermost parenthesis that is open at the `FROM`.
+    let mut depth = 0usize;
+    for (index, token) in rest.iter().enumerate().rev() {
+        if token.kind != Kind::Plain {
+            continue;
+        }
+        match token.text {
+            ")" => depth += 1,
+            "(" if depth > 0 => depth -= 1,
+            "(" => {
+                // A subquery starts with SELECT or WITH; a call follows a name.
+                let opens_query = rest
+                    .get(index + 1)
+                    .is_some_and(|first| first.is(&["SELECT", "WITH"]));
+                let after_name = index.checked_sub(1).is_some_and(|name| {
+                    rest[name].kind == Kind::Plain
+                        && rest[name]
+                            .text
+                            .starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        && !rest[name].is(&RESERVED_BEFORE_PAREN)
+                });
+                return !opens_query && after_name;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the last clause before the end of `before` is a FROM clause, at
+/// the depth of parentheses of the end, as [`super::clause_is_from`] tells,
+/// but without the `FROM` of `IS [NOT] DISTINCT FROM`.
+fn clause_is_from(before: &[Token<'_>]) -> bool {
+    let mut depth = 0usize;
+    for (index, token) in before.iter().enumerate().rev() {
+        if token.kind != Kind::Plain {
+            continue;
+        }
+        match token.text {
+            ")" => depth += 1,
+            "(" if depth == 0 => return false,
+            "(" => depth -= 1,
+            _ if depth > 0 => {}
+            _ if token.is(&["FROM"]) && expression_from(&before[..=index]) => {}
+            _ if token.is(&["FROM", "JOIN"]) => return true,
+            _ if token.is(&CLAUSE_WORDS) || token.is(&["ON", "USING"]) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Words before a parenthesis that does not start a function call.
+const RESERVED_BEFORE_PAREN: [&str; 9] = [
+    "FROM", "JOIN", "IN", "EXISTS", "AS", "ON", "WHERE", "AND", "OR",
+];
+
 fn is_dot(token: &Token<'_>) -> bool {
     token.kind == Kind::Plain && token.text == "."
 }
@@ -195,9 +265,10 @@ pub(super) fn definition_in(
     {
         return None;
     }
-    let in_from = super::clause_is_from(&tokens[..first]);
+    let in_from = clause_is_from(&tokens[..first]);
     let relation = previous.is_some_and(|token| {
-        token.is(&RELATION_WORDS) || (token.kind == Kind::Plain && token.text == "," && in_from)
+        (token.is(&RELATION_WORDS) && !expression_from(&tokens[..first]))
+            || (token.kind == Kind::Plain && token.text == "," && in_from)
     });
     // An alias after a table in FROM, like `b` in `FROM bookings b`, or
     // after AS, like `total` in `SELECT sum(amount) AS total`, or after an
@@ -458,18 +529,26 @@ impl<'a> Resolver<'a> {
         {
             return Some(ScopeEntry::Named(source, &analysis.visible_ctes));
         }
-        if let Some(sub) = analysis
+        // In the enclosing queries, the nearest query that names the
+        // qualifier wins.
+        let sub = analysis
             .outer_subqueries
             .iter()
-            .find(|sub| self.same(&sub.name, qualifier))
-        {
-            return Some(ScopeEntry::Subquery(sub));
-        }
-        analysis
+            .filter(|sub| self.same(&sub.name, qualifier))
+            .min_by_key(|sub| sub.outer_level);
+        let named = analysis
             .outer_sources
             .iter()
-            .find(|outer| self.same(outer.source.qualifier(), qualifier))
-            .map(|outer| ScopeEntry::Named(&outer.source, &outer.visible_ctes))
+            .filter(|outer| self.same(outer.source.qualifier(), qualifier))
+            .min_by_key(|outer| outer.level);
+        match (sub, named) {
+            (Some(sub), Some(named)) if named.level < sub.outer_level => {
+                Some(ScopeEntry::Named(&named.source, &named.visible_ctes))
+            }
+            (Some(sub), _) => Some(ScopeEntry::Subquery(sub)),
+            (None, Some(named)) => Some(ScopeEntry::Named(&named.source, &named.visible_ctes)),
+            (None, None) => None,
+        }
     }
 
     /// The qualifier in `qualifier.column`, or the relation in

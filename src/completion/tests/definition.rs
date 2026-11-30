@@ -419,3 +419,31 @@ fn an_alias_without_as_is_not_a_reference() {
         [column("bookings", "status", true)]
     );
 }
+
+#[test]
+fn a_nearer_table_alias_shadows_a_farther_derived_table() {
+    assert_eq!(
+        targets(
+            "SELECT * FROM (SELECT 1 AS status) x WHERE EXISTS (SELECT 1 FROM avia.bookings x \
+             WHERE EXISTS (SELECT x.sta|tus))"
+        ),
+        [column("bookings", "status", true)]
+    );
+}
+
+#[test]
+fn from_in_an_expression_is_not_a_from_clause() {
+    assert_eq!(
+        targets("SELECT * FROM avia.bookings WHERE amount IS DISTINCT FROM booking|_id"),
+        [column("bookings", "booking_id", true)]
+    );
+    assert_eq!(
+        targets("SELECT EXTRACT(YEAR FROM amo|unt) FROM avia.bookings"),
+        [column("bookings", "amount", true)]
+    );
+    // A subquery in FROM still names a table.
+    assert_eq!(
+        targets("SELECT * FROM (SELECT * FROM avia.book|ings) b"),
+        [relation("avia", "bookings", true)]
+    );
+}
