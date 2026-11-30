@@ -71,6 +71,22 @@ impl Qrow {
         self.open_dbt_details_sheet(view, window, cx);
     }
 
+    /// Open the details sheet of the dbt resource `unique_id` of `profile`
+    /// at the definition of its column `column`.
+    pub(super) fn open_dbt_details_at_column(
+        &mut self,
+        profile: Uuid,
+        unique_id: &str,
+        column: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_dbt_details(profile, unique_id, window, cx);
+        if let Some(view) = self.dbt_details.clone() {
+            view.update(cx, |view, cx| view.reveal_column(column, cx));
+        }
+    }
+
     /// Open the sheet of the details `view`.
     fn open_dbt_details_sheet(
         &mut self,
@@ -188,6 +204,10 @@ pub(super) struct DbtDetailsView {
     filter: Entity<InputState>,
     /// The positions of the columns that match the filter.
     matching: Vec<usize>,
+    /// The name of the column that the sheet opened at.
+    revealed_column: Option<String>,
+    /// The position of that column in the data. Its card has a highlight.
+    revealed_position: Option<usize>,
     rows: Vec<Row>,
     /// The list measures all rows, so that the scrollbar has the right
     /// size. A large model takes one long frame to measure.
@@ -642,6 +662,8 @@ impl DbtDetailsView {
             data: None,
             filter,
             matching: Vec::new(),
+            revealed_column: None,
+            revealed_position: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_all(),
             shown_changed: false,
@@ -681,6 +703,7 @@ impl DbtDetailsView {
             .into();
         self.shown_changed = self.manifest_changed();
         self.matching = self.matching_columns(cx);
+        self.revealed_position = self.revealed_position();
         self.rows = self.make_rows();
         self.list.reset(self.rows.len());
         self.keep_filter_rendered(cx);
@@ -860,6 +883,38 @@ impl DbtDetailsView {
         true
     }
 
+    /// The position of the revealed column in the data.
+    fn revealed_position(&self) -> Option<usize> {
+        let name = self.revealed_column.as_deref()?;
+        let columns = &self.data.as_ref()?.columns;
+        find_column(columns.iter().map(|column| column.name.as_ref()), name)
+    }
+
+    /// Open the columns and scroll to the column `name`, which shows with a
+    /// highlight. Without the column, the columns open at their header.
+    fn reveal_column(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.data.is_none() {
+            return;
+        }
+        self.revealed_column = Some(name.to_owned());
+        self.revealed_position = self.revealed_position();
+        self.open[Part::Columns.position()] = true;
+        self.rows = self.make_rows();
+        self.list.reset(self.rows.len());
+        self.keep_filter_rendered(cx);
+        let target = match self.revealed_position {
+            Some(position) => Row::Column(position),
+            None => Row::Part(Part::Columns),
+        };
+        if let Some(item_ix) = self.rows.iter().position(|row| *row == target) {
+            self.list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
     /// Give the list the focus handle of the filter, so that the list
     /// keeps the filter row and its keyboard input when the user scrolls
     /// it out of view.
@@ -934,6 +989,8 @@ impl DbtDetailsView {
         self.unique_id = unique_id;
         self.open = open;
         self.pending_anchor = None;
+        self.revealed_column = None;
+        self.revealed_position = None;
         // The SQL belongs to the old resource. The Markdown of the
         // resources in the history stays for a way back.
         let kept: Vec<&str> = std::iter::once(self.unique_id.as_str())
@@ -1335,7 +1392,11 @@ impl DbtDetailsView {
                     .px_3()
                     .py_2()
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(if self.revealed_position == Some(position) {
+                        cx.theme().ring
+                    } else {
+                        cx.theme().border
+                    })
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().group_box)
                     .gap_1()
@@ -1787,6 +1848,20 @@ fn disclosure_with(
 }
 
 /// A titled part of the sheet.
+/// The position of the column `name` in `names`. A name with the same
+/// letters comes first, so that `id` and `ID` stay apart. Then letter case
+/// does not matter, because the catalog and the manifest can write a name
+/// differently.
+fn find_column<'a>(mut names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<usize> {
+    names
+        .clone()
+        .position(|candidate| candidate == name)
+        .or_else(|| {
+            let name = name.to_lowercase();
+            names.position(|candidate| candidate.to_lowercase() == name)
+        })
+}
+
 fn section(title: &str, content: AnyElement) -> impl IntoElement {
     v_flex()
         .pt_5()
@@ -1961,6 +2036,15 @@ mod tests {
         relative_highlights,
     };
     use gpui_kit::HighlightStyle;
+
+    #[test]
+    fn a_revealed_column_matches_its_exact_name_before_other_letter_case() {
+        let names = ["ID", "id", "Amount"];
+        assert_eq!(super::find_column(names.iter().copied(), "id"), Some(1));
+        assert_eq!(super::find_column(names.iter().copied(), "ID"), Some(0));
+        assert_eq!(super::find_column(names.iter().copied(), "AMOUNT"), Some(2));
+        assert_eq!(super::find_column(names.iter().copied(), "missing"), None);
+    }
 
     #[test]
     fn columns_that_match_by_name_come_before_columns_that_match_by_description() {

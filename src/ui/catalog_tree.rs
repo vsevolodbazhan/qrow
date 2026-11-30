@@ -435,6 +435,33 @@ fn child_id(parent: &SharedString, suffix: &str) -> SharedString {
     format!("{parent}{SEPARATOR}{suffix}").into()
 }
 
+fn column_id(relation: &SharedString, ix: usize, name: &str) -> SharedString {
+    child_id(relation, &format!("{ix}{SEPARATOR}{name}"))
+}
+
+/// A catalog node to reveal, select, and scroll to in the Connections tree.
+/// Shared by Quick Jump and SQL editor navigation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CatalogTarget {
+    Schema {
+        profile: Uuid,
+        schema: String,
+    },
+    Relation {
+        profile: Uuid,
+        schema: String,
+        relation: String,
+    },
+    Column {
+        profile: Uuid,
+        schema: String,
+        relation: String,
+        column: String,
+        /// Column position in its relation when known; falls back to name lookup.
+        column_ix: Option<usize>,
+    },
+}
+
 /// Whether `name` contains `needle`, which is in lowercase, ignoring case
 /// like `str::to_lowercase`. ASCII text needs no allocation.
 fn contains_lowercase(name: &str, needle: &str) -> bool {
@@ -615,7 +642,7 @@ fn relation_matches(
 struct Builder<'a> {
     tree: &'a CatalogTree,
     /// The dbt resources of the tables of each connection.
-    dbt: &'a HashMap<Uuid, Rc<super::dbt::DbtLookup>>,
+    dbt: &'a HashMap<Uuid, Arc<super::dbt::DbtLookup>>,
     search: String,
     /// `search` as the parts of a qualified name.
     names: NameSearch,
@@ -1046,7 +1073,7 @@ impl Builder<'_> {
                     .unwrap_or_default();
                 let mut grouped = Vec::with_capacity(columns.len());
                 for (ix, column) in columns.iter().enumerate() {
-                    let item_id = child_id(id, &format!("{ix}{SEPARATOR}{}", column.name));
+                    let item_id = column_id(id, ix, &column.name);
                     let data_type = display_type(&column.data_type);
                     grouped.push((column.name.clone(), data_type.clone()));
                     children.push(
@@ -1691,6 +1718,15 @@ impl Qrow {
         }
     }
 
+    /// Read the cached catalogs of all connections that browse metadata so
+    /// Quick Jump can search them offline.
+    pub(super) fn ensure_all_catalogs(&mut self) {
+        for index in 0..self.profiles.len() {
+            let profile = self.profiles[index].id;
+            self.ensure_catalog(profile);
+        }
+    }
+
     /// Selects the row of the connection `profile` and focuses the tree.
     pub(super) fn select_catalog_connection(
         &mut self,
@@ -1701,8 +1737,160 @@ impl Qrow {
         self.catalog.state.update(cx, |state, cx| {
             let ix = state.index_of(&connection_id(profile));
             state.set_selected_index(ix, cx);
+            if let Some(ix) = ix {
+                state.scroll_to_item(ix, ScrollStrategy::Nearest);
+            }
             state.focus(window, cx);
         });
+    }
+
+    /// Opens the Connections sidebar if hidden, expands the ancestors of
+    /// `target`, selects it in the tree, scrolls it into view, and focuses
+    /// the tree. Returns `true` when the target row is present and selected.
+    pub(super) fn reveal_catalog_target(
+        &mut self,
+        target: CatalogTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let profile = match &target {
+            CatalogTarget::Schema { profile, .. }
+            | CatalogTarget::Relation { profile, .. }
+            | CatalogTarget::Column { profile, .. } => *profile,
+        };
+        if !self
+            .profiles
+            .iter()
+            .any(|candidate| candidate.id == profile)
+        {
+            return false;
+        }
+        if self.activity.read(cx).is_open() {
+            self.activity
+                .update(cx, |activity, cx| activity.close(window, cx));
+        }
+        self.uncover_workspace(window, cx);
+        if !self.sidebar || self.sidebar_panel != SidebarPanel::Connections {
+            self.show_sidebar_panel(SidebarPanel::Connections, window, cx);
+        }
+        self.ensure_catalog(profile);
+
+        // Clear any tree filter so the revealed node is not hidden by a search.
+        if !self.catalog.search.read(cx).value().is_empty() {
+            self.catalog
+                .search
+                .update(cx, |search, cx| search.set_value("", window, cx));
+            self.catalog.collapsed.clear();
+        }
+
+        let conn_id = connection_id(profile);
+        match &target {
+            CatalogTarget::Schema { schema, .. } => {
+                // Expand the schema too, so that its tables show.
+                let s_id = schema_id(profile, schema);
+                self.catalog.expanded.insert(conn_id.clone());
+                self.catalog.expanded.insert(s_id.clone());
+                self.catalog.collapsed.remove(&conn_id);
+                self.catalog.collapsed.remove(&s_id);
+                if self.catalog_warm(profile)
+                    && self
+                        .catalog
+                        .catalog(profile)
+                        .and_then(|catalog| catalog.schemas.get(schema))
+                        .is_some_and(|schema| schema.relations.is_none())
+                {
+                    self.refresh_catalog(profile, Scope::Schema(schema.clone()), cx);
+                }
+            }
+            CatalogTarget::Relation {
+                schema, relation, ..
+            } => {
+                // Expand the table too, so that its columns show.
+                let s_id = schema_id(profile, schema);
+                let r_id = relation_id(profile, schema, relation);
+                self.catalog.expanded.insert(conn_id.clone());
+                self.catalog.expanded.insert(s_id.clone());
+                self.catalog.expanded.insert(r_id.clone());
+                self.catalog.collapsed.remove(&conn_id);
+                self.catalog.collapsed.remove(&s_id);
+                self.catalog.collapsed.remove(&r_id);
+                if self.catalog_warm(profile)
+                    && self
+                        .catalog
+                        .catalog(profile)
+                        .and_then(|catalog| catalog.relation(schema, relation))
+                        .is_some_and(|relation| relation.columns.is_none())
+                {
+                    self.refresh_catalog(
+                        profile,
+                        Scope::Relation(schema.clone(), relation.clone()),
+                        cx,
+                    );
+                }
+            }
+            CatalogTarget::Column {
+                schema, relation, ..
+            } => {
+                let s_id = schema_id(profile, schema);
+                let r_id = relation_id(profile, schema, relation);
+                self.catalog.expanded.insert(conn_id.clone());
+                self.catalog.expanded.insert(s_id.clone());
+                self.catalog.expanded.insert(r_id.clone());
+                self.catalog.collapsed.remove(&conn_id);
+                self.catalog.collapsed.remove(&s_id);
+                self.catalog.collapsed.remove(&r_id);
+            }
+        }
+
+        self.rebuild_catalog_tree(cx);
+
+        let target_id = match &target {
+            CatalogTarget::Schema { schema, .. } => Some(schema_id(profile, schema)),
+            CatalogTarget::Relation {
+                schema, relation, ..
+            } => Some(relation_id(profile, schema, relation)),
+            CatalogTarget::Column {
+                schema,
+                relation,
+                column,
+                column_ix,
+                ..
+            } => {
+                let r_id = relation_id(profile, schema, relation);
+                let by_ix = column_ix
+                    .map(|ix| column_id(&r_id, ix, column))
+                    .filter(|id| self.catalog.nodes.contains_key(id));
+                by_ix.or_else(|| {
+                    self.catalog
+                        .catalog(profile)
+                        .and_then(|catalog| catalog.relation(schema, relation))
+                        .and_then(|rel| rel.columns.as_deref())
+                        .and_then(|columns| {
+                            columns
+                                .iter()
+                                .enumerate()
+                                .find(|(_, col)| col.name == *column)
+                                .map(|(ix, col)| column_id(&r_id, ix, &col.name))
+                        })
+                })
+            }
+        };
+
+        let Some(target_id) = target_id else {
+            return false;
+        };
+
+        let mut selected = false;
+        self.catalog.state.update(cx, |state, cx| {
+            if let Some(ix) = state.index_of(&target_id) {
+                state.set_selected_index(Some(ix), cx);
+                state.scroll_to_item(ix, ScrollStrategy::Center);
+                state.focus(window, cx);
+                selected = true;
+            }
+        });
+        cx.notify();
+        selected
     }
 
     /// Inserts `text` at the cursor of the active query tab.
@@ -3084,7 +3272,7 @@ fn row_tooltip_view(text: &str, window: &mut Window, cx: &mut App) -> AnyView {
 
 /// A column type in lowercase, so that all connection types look the same.
 /// Quoted names, such as a PostgreSQL type `"MyEnum"`, keep their case.
-fn display_type(data_type: &str) -> String {
+pub(super) fn display_type(data_type: &str) -> String {
     let mut quote = None;
     data_type
         .chars()

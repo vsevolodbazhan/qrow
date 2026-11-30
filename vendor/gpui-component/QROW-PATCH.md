@@ -210,3 +210,29 @@ with the other GPUI crates as one set.
   it had the focus. Qrow sets the danger color on fields with an error. The
   test in `input.rs` checks the setting; painted colors need a check on
   screen.
+- `src/command/command.rs` and `src/command/state.rs`: `Command::clear_on_cancel(false)`
+  lets Escape propagate to the hosting dialog immediately instead of clearing a
+  non-empty query on the first press. `Command::smooth_caret(bool)` passes the
+  caret motion setting to the embedded search input. Each `ListBoxOption` row
+  sets `aria_label` from its item label so assistive technology and UI tests
+  can read option names. Qrow uses these for the Command Palette and Quick Jump
+  dialog.
+- `src/command/command.rs` and `src/command/state.rs`: `Command::smooth(true)`
+  animates the list. One highlight layer glides to the selected row, and the
+  list sets its own height, eased toward the height of its rows or of its
+  empty slot. The height is a preferred height, so a short window can still
+  shrink the list, and the scroll viewport matches what shows. The highlight
+  uses the scroll offset clamped to the ends of the list, because the list
+  clamps a scroll past its ends only when it lays out its rows.
+  `Command::results_revision` marks new results, because the model
+  reinstalls on every host render. New results and a first selection put the
+  highlight in place without a glide. `Command::fade_new_results` fades in the
+  next new results from 75% opacity; a fade on each key looks like a flicker.
+  The system reduced-motion setting turns the motion off. Qrow's palette UI
+  test checks the highlight bounds during and after a glide, and the list
+  height during and after an ease.
+- `src/dialog/dialog.rs`: `Dialog::animated(false)` draws the last frame of
+  the open animation at once, and `Dialog::fade` sets the opacity of the
+  dialog and its overlay. A zero-length animation would divide by zero, so the
+  animation keeps its length and the dialog ignores its progress. Qrow's
+  palette fades out with `fade` before it closes.

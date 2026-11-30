@@ -127,6 +127,12 @@ change. Typing stops the editor fade at once.
 Your messages fade in as a whole, without sliding. Each new part of an
 assistant reply fades as it arrives.
 New tool-call cards also fade in. Their status and result updates stay immediate.
+Quick Jump and the Command Palette fade in when they open, and fade out when
+Escape, a click outside, or their shortcut closes them. A selected row closes
+the palette at once. The highlight glides to the selected row, and the list
+height eases when the number of results changes. While the list is full, its
+height stays the same. Results fade in when the palette changes between Quick
+Jump and Commands. Results that follow typing change at once.
 Window and splitter resizing stay immediate. Activity slides in from the right
 and closes toward the right. Its contents keep their full width during motion.
 These options follow the system reduced-motion setting.
@@ -272,6 +278,67 @@ Known limitations:
   workspace from macOS saved with ⌃ and with ⌘ can then use the same keys.
 - A Settings search can hide the Shortcuts page and its filters. Clear the
   search to show them again.
+
+## Command Palette and Quick Jump
+
+Press **⌘K** (**Ctrl+K** on Linux and Windows) or select **View → Quick jump…**
+to open Quick Jump. Quick Jump searches in-memory data offline without network
+requests:
+
+- Schemas, tables, views, and columns from cached connection catalogs. Enter a
+  dotted name such as `table.column` or `schema.table.column` to match columns
+  and relations directly. Enter `table.` with a trailing dot to list columns of
+  a matching table.
+- Open query tabs across all connections in the active workspace.
+- Connections and workspaces.
+
+Each result shows its name on the first line, with the column type for a
+column. The second line shows where the item is, for example
+`connection / schema / table`. The connection shows only when the workspace
+has more than one connection. The parts of the path that match the search are
+bold. A tag, such as **Active** or **Read-only**, shows the state of a tab,
+connection, or workspace. Hover over a cut name to see the full name.
+
+A table or view that a dbt model, seed, snapshot, or source builds shows its
+dbt kind, for example `dbt table`, in place of **Table**. Selecting it opens
+the **Show dbt details** sheet. Selecting a column of such a table opens the
+sheet at the column: the **Columns** part opens, and the column shows with a
+highlight. A dbt resource without a table in the cached catalog does not show
+in Quick Jump.
+
+Selecting a schema, table, view, or column opens the Connections sidebar if it
+is hidden, expands the parent nodes, selects the row, and scrolls it into view.
+A schema also expands to show its tables, and a table or view expands to show
+its columns. Selecting a tab, connection, or workspace switches to it.
+
+Press **⇧⌘P** (**Ctrl+Shift+P** on Linux and Windows) or select **View →
+Command palette…** to open the Command Palette. It searches available Qrow
+commands and shows each command's current shortcut from **Settings →
+Shortcuts**.
+
+A command that cannot act on the current state shows a notice that tells why
+and what to do, for example **Export Results** without results, **Cancel
+Query** without a running query, or **Copy Name** without a selected item in
+Connections. A shortcut of the command shows the same notice. The Command
+Palette hides such a command from its full list. A search that finds it shows
+it after the other commands, muted, with the reason in the place of its
+shortcut. The palette checks the state when it opens. A command whose
+target is under a dialog, Activity, or the maximized assistant does nothing.
+
+Both modes share one modal. Type `>` at the start of the search field to switch
+from Quick Jump to Commands. Delete `>` or click the mode button in the footer
+to switch back. Use **↑** and **↓** to move selection, **Enter** to open or run
+the selected row, and **Escape** to close the modal. Both shortcuts work also
+while the **Show dbt details** sheet is open: the modal opens on top of the
+sheet. You can change the
+shortcuts of **Quick Jump** and **Command Palette** in **Settings →
+Shortcuts**.
+
+Known limitations:
+
+- Quick Jump searches cached metadata and loaded dbt manifests only. Schemas,
+  relations, or columns that Qrow has not cached yet do not appear until a
+  metadata refresh loads them.
 
 ## Saved state
 

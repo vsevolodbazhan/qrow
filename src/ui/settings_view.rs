@@ -1121,8 +1121,15 @@ fn appearance_page(
                 ))
                 .item(setting_item(
                     "Smooth Transitions",
-                    "Animate sidebars and soften tab and panel changes.",
-                    &["interface", "ui", "motion", "animation", "smooth"],
+                    "Animate sidebars and the palette, and soften tab and panel changes.",
+                    &[
+                        "interface",
+                        "ui",
+                        "motion",
+                        "animation",
+                        "smooth",
+                        "palette",
+                    ],
                     move |_: &mut Window, _: &mut App| {
                         let owner = transitions_owner.clone();
                         Switch::new("smooth-transitions")

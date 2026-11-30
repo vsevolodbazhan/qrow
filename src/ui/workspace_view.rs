@@ -110,6 +110,12 @@ impl Qrow {
                         let menu = menu
                             .action_context(view_focus.clone())
                             .item(
+                                PopupMenuItem::new("Command palette…")
+                                    .action(Box::new(OpenCommandPalette)),
+                            )
+                            .item(PopupMenuItem::new("Quick jump…").action(Box::new(OpenQuickJump)))
+                            .separator()
+                            .item(
                                 PopupMenuItem::new("Connections").action(Box::new(ShowConnections)),
                             )
                             .item(PopupMenuItem::new("Sign-Ins").action(Box::new(ShowSignIns)))
@@ -581,7 +587,7 @@ impl Qrow {
 
     /// Switch the shown result between the transposed and the standard
     /// layout, and show it.
-    pub(super) fn transpose_result(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn transpose_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open() {
             return;
         }
@@ -589,6 +595,7 @@ impl Qrow {
         let table = tab.shown_result().table.clone();
         let data = table.read(cx).delegate();
         if data.columns.is_empty() {
+            self.notify_unavailable("transpose_result", window, cx);
             return;
         }
         let transposed = !data.transposed;
@@ -1251,9 +1258,12 @@ impl Qrow {
             .on_action(cx.listener(Self::run))
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::toggle_comment))
-            .on_action(
-                cx.listener(|this, _: &RunAndExport, window, cx| this.open_run_export(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &RunAndExport, window, cx| {
+                if this.notify_unavailable("run_and_export", window, cx) {
+                    return;
+                }
+                this.open_run_export(window, cx)
+            }))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::import_sql_file))
             .on_action(cx.listener(Self::paste_connection))
@@ -1331,6 +1341,8 @@ impl Qrow {
             .on_action(cx.listener(Self::export_workspace_action))
             .on_action(cx.listener(Self::backup_workspace_action))
             .on_action(cx.listener(Self::reveal_workspace_folder_action))
+            .on_action(cx.listener(Self::open_quick_jump))
+            .on_action(cx.listener(Self::open_command_palette))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 if let Some((start, initial, _)) = this.assistant_state.resizing {
                     if e.pressed_button != Some(MouseButton::Left) {
@@ -1791,6 +1803,20 @@ impl Render for WindowView {
                 this.content
                     .update(cx, |content, cx| content.request_user_quit(window, cx));
             }))
+            // The palette opens also from a side sheet, which is outside the
+            // workspace. It opens on top of the sheet.
+            .on_action(cx.listener(|this, action: &OpenQuickJump, window, cx| {
+                this.content.update(cx, |content, cx| {
+                    content.open_quick_jump(action, window, cx)
+                });
+            }))
+            .on_action(
+                cx.listener(|this, action: &OpenCommandPalette, window, cx| {
+                    this.content.update(cx, |content, cx| {
+                        content.open_command_palette(action, window, cx)
+                    });
+                }),
+            )
             // Settings opens also from a dialog, which is outside the workspace.
             .on_action(cx.listener(|this, action: &OpenSettings, window, cx| {
                 this.content

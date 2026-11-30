@@ -21,6 +21,11 @@ pub(crate) struct CommandOptions {
     pub(crate) empty: Option<Rc<CommandSlot>>,
     pub(crate) max_h: DefiniteLength,
     pub(crate) bordered: bool,
+    pub(crate) clear_on_cancel: bool,
+    pub(crate) smooth_caret: bool,
+    pub(crate) smooth: bool,
+    pub(crate) results_revision: u64,
+    pub(crate) fade_new_results: bool,
     pub(crate) header: Option<Rc<CommandSlot>>,
     pub(crate) footer: Option<Rc<CommandSlot>>,
 }
@@ -33,6 +38,11 @@ impl Default for CommandOptions {
             empty: None,
             max_h: rems(18.75).into(),
             bordered: true,
+            clear_on_cancel: true,
+            smooth_caret: false,
+            smooth: false,
+            results_revision: 0,
+            fade_new_results: false,
             header: None,
             footer: None,
         }
@@ -203,6 +213,48 @@ impl Command {
     /// such as a [`crate::Dialog`].
     pub fn bordered(mut self, bordered: bool) -> Self {
         self.options.bordered = bordered;
+        self
+    }
+
+    /// Set whether Escape clears a non-empty query before cancelling, default: `true`.
+    ///
+    /// Turn it off when Escape should dismiss the hosting dialog immediately.
+    pub fn clear_on_cancel(mut self, clear_on_cancel: bool) -> Self {
+        self.options.clear_on_cancel = clear_on_cancel;
+        self
+    }
+
+    /// Enable smooth horizontal caret motion in the search field, default: `false`.
+    pub fn smooth_caret(mut self, smooth_caret: bool) -> Self {
+        self.options.smooth_caret = smooth_caret;
+        self
+    }
+
+    /// Animate the list, default: `false`. The highlight glides to the
+    /// selected row, and the list height eases when the results change. The
+    /// system reduced-motion setting turns it off.
+    pub fn smooth(mut self, smooth: bool) -> Self {
+        self.options.smooth = smooth;
+        self
+    }
+
+    /// Tell the palette that its items are new results, default: `0`.
+    ///
+    /// The model reinstalls on every host render, so only a change of this
+    /// number marks new results. The highlight then jumps to the selected
+    /// row instead of gliding.
+    pub fn results_revision(mut self, revision: u64) -> Self {
+        self.options.results_revision = revision;
+        self
+    }
+
+    /// Fade in the next new results of a smooth palette, default: `false`.
+    ///
+    /// Use it for a change of the whole list, such as another mode. Results
+    /// that follow typing do not fade, as a fade on each key looks like a
+    /// flicker.
+    pub fn fade_new_results(mut self, fade: bool) -> Self {
+        self.options.fade_new_results = fade;
         self
     }
 

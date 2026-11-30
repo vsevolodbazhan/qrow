@@ -168,6 +168,8 @@ pub(crate) struct DialogProps {
     overlay_closable: bool,
     pub(crate) overlay_visible: bool,
     keyboard: bool,
+    animated: bool,
+    fade: f32,
 }
 
 impl Default for DialogProps {
@@ -181,6 +183,8 @@ impl Default for DialogProps {
             overlay_visible: false,
             close_button: true,
             overlay_closable: true,
+            animated: true,
+            fade: 1.,
         }
     }
 }
@@ -386,6 +390,19 @@ impl Dialog {
     }
 
     /// Sets the false to hide close icon, default: true
+    /// Sets whether the dialog fades and slides in when it opens. Default is `true`.
+    pub fn animated(mut self, animated: bool) -> Self {
+        self.props.animated = animated;
+        self
+    }
+
+    /// Sets the opacity of the whole dialog and its overlay, from 0 to 1.
+    /// Default is `1`. A host fades a closing dialog with it.
+    pub fn fade(mut self, fade: f32) -> Self {
+        self.props.fade = fade.clamp(0., 1.);
+        self
+    }
+
     pub fn close_button(mut self, close_button: bool) -> Self {
         self.props.close_button = close_button;
         self
@@ -555,6 +572,10 @@ impl RenderOnce for Dialog {
         // preserving the trajectory this dialog was tuned with before
         // `cubic_bezier` solved for x; vaul's (0.32, 0.72, 0., 1.) is far
         // more front-loaded under the CSS-correct solver.
+        let animated = self.props.animated;
+        let fade = self.props.fade;
+        // A dialog without motion draws its last animation frame at once. A
+        // zero-length animation would divide by zero.
         let animation = Animation::new(*ANIMATION_DURATION).with_easing(cubic_bezier(
             1. / 3.,
             0.72,
@@ -702,6 +723,7 @@ impl RenderOnce for Dialog {
                                         "slide-down",
                                         animation.clone(),
                                         move |this, delta| {
+                                            let delta = if animated { delta } else { 1. };
                                             // This is equivalent to `shadow_xl` with an extra opacity.
                                             let shadow = vec![
                                                 BoxShadow {
@@ -725,7 +747,10 @@ impl RenderOnce for Dialog {
                                     .text_selection_scope(selection_scope),
                             ),
                     )
-                    .with_animation("fade-in", animation, move |this, delta| this.opacity(delta)),
+                    .with_animation("fade-in", animation, move |this, delta| {
+                        let delta = if animated { delta } else { 1. };
+                        this.opacity(delta * fade)
+                    }),
             )
             .into_any_element()
     }
