@@ -14,15 +14,16 @@ use crate::catalog::RelationKind;
 use crate::dbt::Kind as DbtKind;
 use crate::model::DatabaseType;
 use gpui_kit::assets::IconName as AssetIconName;
+use gpui_kit::component::tooltip::{ManagedTooltipExt as _, Tooltip};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, ElementExt as _, Icon, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     command::{Command, CommandGroup, CommandItem, CommandState},
     h_flex,
     kbd::Kbd,
     v_flex,
 };
-use std::ops::Range;
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 /// Maximum ranked matches installed into `Command` per query so virtual-list
 /// row measurement stays instant even with tens of thousands of columns.
@@ -311,9 +312,17 @@ impl PaletteView {
             .map(|item| item.action.clone())
     }
 
-    fn render_row_content(item: &PresentedItem, mono_font: &SharedString, cx: &App) -> AnyElement {
+    fn render_row_content(
+        row_key: SharedString,
+        item: &PresentedItem,
+        mono_font: &SharedString,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.theme();
         let leading = render_row_icon(item.icon, cx);
+        let label_text = item.label.clone();
+        let label_cut = Rc::new(Cell::new(false));
+        let label_highlights = item.highlights.clone();
         let label_el = if item.highlights.is_empty() {
             div().child(item.label.clone()).into_any_element()
         } else {
@@ -336,6 +345,7 @@ impl PaletteView {
         h_flex()
             .flex_1()
             .min_w_0()
+            .pr_2()
             .gap_2()
             .items_center()
             .child(leading)
@@ -347,26 +357,74 @@ impl PaletteView {
                     .items_baseline()
                     .child(
                         div()
+                            .id(SharedString::from(format!("palette-label-{row_key}")))
                             .min_w_0()
                             .when(item.subtitle.is_none(), |el| el.flex_1())
                             .when(item.subtitle.is_some(), |el| el.flex_shrink_0().max_w_72())
                             .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
                             .when(item.monospace, |el| el.font_family(mono_font.clone()))
-                            .child(label_el),
+                            .managed_tooltip_when(
+                                {
+                                    let cut = label_cut.clone();
+                                    move || cut.get()
+                                },
+                                {
+                                    let text = label_text.clone();
+                                    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+                                },
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(label_el)
+                                    .on_prepaint(move |bounds, window, _| {
+                                        let width = measure_highlighted_width(
+                                            &label_text,
+                                            &label_highlights,
+                                            window,
+                                        );
+                                        label_cut.set(bounds.size.width + px(0.5) < width);
+                                    }),
+                            ),
                     )
                     .when_some(item.subtitle.clone(), |row, subtitle| {
+                        let subtitle_cut = Rc::new(Cell::new(false));
+                        let subtitle_for_tip = subtitle.clone();
+                        let subtitle_for_measure = subtitle.clone();
                         row.child(
                             div()
+                                .id(SharedString::from(format!("palette-subtitle-{row_key}")))
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(subtitle),
+                                .managed_tooltip_when(
+                                    {
+                                        let cut = subtitle_cut.clone();
+                                        move || cut.get()
+                                    },
+                                    move |window, cx| {
+                                        Tooltip::new(subtitle_for_tip.clone()).build(window, cx)
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(subtitle)
+                                        .on_prepaint(move |bounds, window, _| {
+                                            let width = measure_highlighted_width(
+                                                &subtitle_for_measure,
+                                                &[],
+                                                window,
+                                            );
+                                            subtitle_cut.set(bounds.size.width + px(0.5) < width);
+                                        }),
+                                ),
                         )
                     }),
             )
@@ -374,10 +432,7 @@ impl PaletteView {
                 let text = Kbd::format(&keystroke);
                 row.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "palette-shortcut-{}",
-                            item.label
-                        )))
+                        .id(SharedString::from(format!("palette-shortcut-{row_key}")))
                         .test_support()
                         .aria_label(text)
                         .flex_none()
@@ -397,6 +452,43 @@ impl PaletteView {
             })
             .into_any_element()
     }
+}
+
+/// Measure `text` in the current drawn font style, applying semibold weight to
+/// highlighted ranges so truncation detection matches the painted label.
+fn measure_highlighted_width(
+    text: &SharedString,
+    highlights: &[Range<usize>],
+    window: &Window,
+) -> Pixels {
+    if text.is_empty() {
+        return px(0.);
+    }
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let mut runs = Vec::new();
+    let mut cursor = 0usize;
+    for range in highlights {
+        if range.start > cursor {
+            runs.push(style.to_run(range.start - cursor));
+        }
+        if range.end > range.start {
+            let mut run = style.to_run(range.end - range.start);
+            run.font.weight = FontWeight::SEMIBOLD;
+            runs.push(run);
+        }
+        cursor = range.end;
+    }
+    if cursor < text.len() {
+        runs.push(style.to_run(text.len() - cursor));
+    }
+    if runs.is_empty() {
+        runs.push(style.to_run(text.len()));
+    }
+    window
+        .text_system()
+        .shape_line(text.clone(), size, &runs, None)
+        .width
 }
 
 fn render_row_icon(icon: RowIcon, cx: &App) -> AnyElement {
@@ -544,7 +636,8 @@ impl Render for PaletteView {
                     .id("palette-footer")
                     .test_support()
                     .w_full()
-                    .px_3()
+                    .pl_1p5()
+                    .pr_3()
                     .py_1p5()
                     .border_t_1()
                     .border_color(cx.theme().border)
@@ -578,11 +671,10 @@ impl Render for PaletteView {
             for item in &section.items {
                 let presented = item.clone();
                 let font = mono_font.clone();
-                group = group.item(
-                    CommandItem::new()
-                        .label(item.label.clone())
-                        .child(move |_, cx| Self::render_row_content(&presented, &font, cx)),
-                );
+                let row_key = palette_action_key(&item.action);
+                group = group.item(CommandItem::new().label(item.label.clone()).child(
+                    move |_, cx| Self::render_row_content(row_key.clone(), &presented, &font, cx),
+                ));
             }
             command = command.group(group);
         }
@@ -831,7 +923,9 @@ impl Qrow {
                 }
             }
 
-            if let Some(catalog) = self.catalog.catalog(profile.id) {
+            if profile.catalog.browses()
+                && let Some(catalog) = self.catalog.catalog(profile.id)
+            {
                 for (schema_name, schema) in &catalog.schemas {
                     schemas.push(SchemaItem {
                         profile: profile.id,
@@ -1050,7 +1144,7 @@ impl Qrow {
         // Ensure scoped commands reach their target surface when invoked from
         // the Command Palette without requiring the user to refocus it first.
         match cmd.scope {
-            shortcuts::Scope::Editor | shortcuts::Scope::Text => {
+            shortcuts::Scope::Editor => {
                 if !self.assistant_covers_workspace(cx) && !self.activity.read(cx).is_open() {
                     let editor = self.tabs[self.active].input.clone();
                     if !editor
@@ -1060,6 +1154,20 @@ impl Qrow {
                     {
                         editor.update(cx, |input, cx| input.focus(window, cx));
                     }
+                }
+            }
+            shortcuts::Scope::Text => {
+                // Preserve the restored text-field focus (for example the
+                // assistant composer or catalog search). Fall back to the SQL
+                // editor only when no specific control holds focus.
+                let unfocused_or_root =
+                    window.focused(cx).is_none() || self.focus.is_focused(window);
+                if unfocused_or_root
+                    && !self.assistant_covers_workspace(cx)
+                    && !self.activity.read(cx).is_open()
+                {
+                    let editor = self.tabs[self.active].input.clone();
+                    editor.update(cx, |input, cx| input.focus(window, cx));
                 }
             }
             shortcuts::Scope::Grid => {
@@ -1089,6 +1197,37 @@ impl Qrow {
         if let Some((action, _)) = cmd.targets().into_iter().next() {
             window.dispatch_action(action, cx);
         }
+    }
+}
+
+fn palette_action_key(action: &PaletteAction) -> SharedString {
+    match action {
+        PaletteAction::Workspace(id) => format!("ws:{id}").into(),
+        PaletteAction::Tab(id) => format!("tab:{id}").into(),
+        PaletteAction::Connection(id) => format!("conn:{id}").into(),
+        PaletteAction::Catalog(CatalogTarget::Schema { profile, schema }) => {
+            format!("schema:{profile}:{schema}").into()
+        }
+        PaletteAction::Catalog(CatalogTarget::Relation {
+            profile,
+            schema,
+            relation,
+        }) => format!("rel:{profile}:{schema}:{relation}").into(),
+        PaletteAction::Catalog(CatalogTarget::Column {
+            profile,
+            schema,
+            relation,
+            column,
+            column_ix,
+        }) => format!(
+            "col:{profile}:{schema}:{relation}:{}:{column}",
+            column_ix.unwrap_or(0)
+        )
+        .into(),
+        PaletteAction::DbtResource { profile, unique_id } => {
+            format!("dbt:{profile}:{unique_id}").into()
+        }
+        PaletteAction::Command(id) => format!("cmd:{id}").into(),
     }
 }
 
@@ -1300,14 +1439,26 @@ impl PaletteSnapshot {
         // 4. dbt resources (models, seeds, snapshots, sources)
         for item in &self.dbt_models {
             let matched = if segments.len() == 2 {
-                score_dotted_pair(&segments, &item.schema, &item.label, 1_650)
+                // Match dotted source names like `shop.orders` directly as well
+                // as `schema.label`, `package.label`, and `schema.identifier`.
+                let direct_dotted = item
+                    .label
+                    .split_once('.')
+                    .and_then(|(src, name)| score_dotted_pair(&segments, src, name, 1_750));
+                let qualified = score_dotted_pair(&segments, &item.schema, &item.label, 1_650)
                     .or_else(|| score_dotted_pair(&segments, &item.package, &item.label, 1_550))
                     .or_else(|| score_dotted_pair(&segments, &item.schema, &item.identifier, 1_500))
                     .map(|(score, _)| {
                         let (_, hl) =
                             fuzzy_score(&item.label, segments[1]).unwrap_or((0, Vec::new()));
                         (score, hl)
-                    })
+                    });
+                match (direct_dotted, qualified) {
+                    (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
             } else {
                 let tags = item.tags.join(" ");
                 score_fields(
@@ -2204,19 +2355,34 @@ mod tests {
                     active: false,
                 },
             ],
-            dbt_models: vec![DbtItem {
-                profile: p1,
-                profile_name: "Rivendell".into(),
-                unique_id: "model.jaffle.stg_orders".into(),
-                label: "stg_orders".into(),
-                kind: DbtKind::Model,
-                resource_kind: "table".into(),
-                schema: "analytics".into(),
-                identifier: "orders".into(),
-                package: "jaffle".into(),
-                tags: vec!["finance".into()],
-                active_profile: true,
-            }],
+            dbt_models: vec![
+                DbtItem {
+                    profile: p1,
+                    profile_name: "Rivendell".into(),
+                    unique_id: "model.jaffle.stg_orders".into(),
+                    label: "stg_orders".into(),
+                    kind: DbtKind::Model,
+                    resource_kind: "table".into(),
+                    schema: "analytics".into(),
+                    identifier: "orders".into(),
+                    package: "jaffle".into(),
+                    tags: vec!["finance".into()],
+                    active_profile: true,
+                },
+                DbtItem {
+                    profile: p1,
+                    profile_name: "Rivendell".into(),
+                    unique_id: "source.warehouse.shop.orders".into(),
+                    label: "shop.orders".into(),
+                    kind: DbtKind::Source,
+                    resource_kind: "source".into(),
+                    schema: "landing".into(),
+                    identifier: "raw_orders".into(),
+                    package: "warehouse".into(),
+                    tags: Vec::new(),
+                    active_profile: true,
+                },
+            ],
             schemas: vec![SchemaItem {
                 profile: p1,
                 profile_name: "Rivendell".into(),
@@ -2383,6 +2549,10 @@ mod tests {
         assert!(matches!(
             snap.search_quick_jump("stg_orders")[0].items[0].action,
             PaletteAction::DbtResource { .. }
+        ));
+        assert!(matches!(
+            snap.search_quick_jump("shop.orders")[0].items[0].action,
+            PaletteAction::DbtResource { ref unique_id, .. } if unique_id == "source.warehouse.shop.orders"
         ));
         assert!(matches!(
             snap.search_quick_jump("analytics.orders")[0].items[0].action,

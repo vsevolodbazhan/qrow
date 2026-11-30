@@ -2,14 +2,18 @@
 
 use crate::dbt_manifest::{self, Shape};
 use crate::support::{
-    MemoryCredentials, TestApp, elements, label, offline_profile, selected_tree_rows, shows,
+    MemoryCredentials, TestApp, elements, label, labelled, offline_profile, selected_tree_rows,
+    shows,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Keystroke, Role, TestAppContext};
 use qrow::{
     catalog::{Catalog, CatalogColumn, RelationEntry, RelationKind},
-    model::{CatalogSettings, DbtProject, DbtRefresh, Profile, SavedTab, Workspace},
+    model::{
+        CatalogRefresh, CatalogSettings, DbtProject, DbtRefresh, Profile, SavedTab, SharedCatalog,
+        Workspace,
+    },
     storage,
 };
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
@@ -556,4 +560,91 @@ fn quick_jump_clears_tree_search_closes_activity_handles_empty_state_and_fits_na
             .iter()
             .any(|row| row.contains("invoices"))
     });
+}
+
+#[gpui_kit::test]
+fn palette_preserves_text_field_focus_and_excludes_disabled_shared_catalogs(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = SharedCatalog {
+        id: uuid::Uuid::new_v4(),
+        name: "Shared".into(),
+        settings: CatalogSettings::default(),
+        preferred: None,
+    };
+    let mut enabled = offline_profile("EnabledConn");
+    enabled.shared_catalog = Some(shared.id);
+    let mut disabled = offline_profile("DisabledConn");
+    disabled.shared_catalog = Some(shared.id);
+    disabled.catalog.refresh = CatalogRefresh::Disabled;
+
+    let mut catalog = Catalog::empty(shared.id, None);
+    catalog.apply_schemas(vec!["shared_schema".into()], &CatalogSettings::default(), 1);
+    catalog.apply_relations(
+        "shared_schema",
+        None,
+        vec![RelationEntry {
+            name: "shared_table".into(),
+            kind: RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    let path = storage::catalog_cache_path(dir.path(), shared.id);
+    storage::save_catalog(&path, &catalog).unwrap();
+
+    let workspace = Workspace {
+        tabs: vec![SavedTab {
+            title: "Main".into(),
+            sql: "SELECT 1".into(),
+            ..SavedTab::new(1, Some(enabled.id))
+        }],
+        profiles: vec![enabled, disabled],
+        shared_catalogs: vec![shared],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    // Quick Jump lists shared_table only once (for EnabledConn), never for DisabledConn.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "shared_table");
+    app.wait_until(cx, "shared_table listed once", TIMEOUT, |window, _| {
+        palette_options(window)
+            .iter()
+            .filter(|label| label.contains("shared_table"))
+            .count()
+            == 1
+    });
+    app.press(cx, "escape");
+    app.wait_gone(cx, "command-palette");
+
+    // Scope::Text command (Undo) opened from the Connections search field acts
+    // on the search field rather than overwriting SQL in the editor.
+    app.type_sql(cx, "SELECT 42");
+    app.fill_labelled(cx, "Search connections and relations", "hello");
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "undo");
+    app.wait_until(cx, "Undo listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == "Undo")
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+
+    // SQL editor still has the text we typed; search field was targeted by Undo.
+    app.wait_until(
+        cx,
+        "SQL preserved after search-field Undo",
+        TIMEOUT,
+        |window, _| {
+            let search_val = labelled(window, "Search connections and relations")
+                .and_then(|el| el.value().map(str::to_owned))
+                .unwrap_or_default();
+            search_val.is_empty() && app.saved().tabs[0].sql == "SELECT 42"
+        },
+    );
 }
