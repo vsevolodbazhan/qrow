@@ -300,8 +300,8 @@ catalog does not show in Quick Jump.
 
 Selecting a schema, table, view, or column opens the Connections sidebar if it
 is hidden, expands the parent nodes, selects the row, and scrolls it into view.
-A table or view also expands to show its columns. Selecting a tab, connection,
-or workspace switches to it.
+A schema also expands to show its tables, and a table or view expands to show
+its columns. Selecting a tab, connection, or workspace switches to it.
 
 Press **⇧⌘P** (**Ctrl+Shift+P** on Linux and Windows) or select **View →
 Command palette…** to open the Command Palette. It searches available Qrow

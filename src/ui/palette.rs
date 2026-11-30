@@ -444,11 +444,20 @@ impl PaletteView {
                     .when(monospace, |el| el.font_family(mono_font.clone()))
                     .child(label)
                     .when_some(item.detail.clone(), |line, detail| {
+                        // A long type, such as a nested `row(...)`, is cut so
+                        // that the name keeps most of the line.
                         line.child(
                             div()
-                                .flex_none()
+                                .flex_initial()
+                                .min_w_0()
+                                .max_w(rems(12.))
                                 .text_color(theme.muted_foreground)
-                                .child(detail),
+                                .child(truncated_text(
+                                    format!("palette-detail-{row_key}").into(),
+                                    detail,
+                                    Vec::new(),
+                                    HighlightStyle::default(),
+                                )),
                         )
                     }),
             )

@@ -237,6 +237,10 @@ fn quick_jump_searches_and_navigates_to_column_table_schema_tab_and_connection(
                 .any(|row| row.contains("billing"))
         },
     );
+    // The schema expands, so its tables show.
+    app.wait_until(cx, "tables of billing shown", TIMEOUT, |window, _| {
+        tree_rows(window).iter().any(|row| row.contains("invoices"))
+    });
 
     // Jump to an open Cyrillic query tab on another connection.
     app.press(cx, "secondary-k");
@@ -895,5 +899,80 @@ fn quick_jump_rows_show_the_path_below_and_cut_long_names_with_a_tooltip(cx: &mu
     app.settle(cx);
     app.update(cx, |window, _| {
         assert!(window.try_find("tooltip").is_none())
+    });
+}
+
+#[gpui_kit::test]
+fn quick_jump_cuts_a_long_column_type_and_keeps_the_column_name(cx: &mut TestAppContext) {
+    let long_type = "row(id bigint, payload row(items array(row(sku varchar, price decimal(12,2))), attributes map(varchar, varchar)))";
+    let dir = tempfile::tempdir().unwrap();
+    let rivendell = offline_profile("Rivendell");
+    let mut catalog = Catalog::new(&rivendell);
+    catalog.apply_schemas(vec!["avia".into()], &CatalogSettings::default(), 1);
+    catalog.apply_relations(
+        "avia",
+        None,
+        vec![RelationEntry {
+            name: "events".into(),
+            kind: RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    catalog.apply_columns(
+        "avia",
+        Some("events"),
+        BTreeMap::from([("events".into(), vec![column("event_payload", long_type)])]),
+        1,
+    );
+    storage::save_catalog(
+        &storage::catalog_cache_path(dir.path(), rivendell.id),
+        &catalog,
+    )
+    .unwrap();
+    let key = format!("col:{}:avia:events:0:event_payload", rivendell.id);
+    let workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(rivendell.id))],
+        profiles: vec![rivendell],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+    cx.simulate_window_resize(
+        app.window,
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(640.)),
+    );
+
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "event_payload");
+    let name_id: SharedString = format!("palette-label-{key}").into();
+    let type_id: SharedString = format!("palette-detail-{key}").into();
+    app.wait_for(cx, type_id.clone());
+
+    app.update(cx, |window, _| {
+        let palette = bounds_of(window, "command-palette");
+        let name = bounds_of(window, &name_id);
+        let data_type = bounds_of(window, &type_id);
+        // The whole name shows, and the type ends inside the palette.
+        assert!(
+            name.size.width > gpui_kit::px(80.),
+            "name {name:?} squeezed by {data_type:?}"
+        );
+        assert!(
+            data_type.left() > name.right(),
+            "{data_type:?} after {name:?}"
+        );
+        assert!(
+            data_type.right() < palette.right(),
+            "{data_type:?} in {palette:?}"
+        );
+    });
+
+    // The cut type shows in full on hover.
+    app.hover(cx, type_id.clone());
+    cx.executor().advance_clock(Duration::from_millis(800));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("tooltip").is_some())
     });
 }

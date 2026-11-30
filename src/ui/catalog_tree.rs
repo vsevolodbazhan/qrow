@@ -1785,9 +1785,22 @@ impl Qrow {
 
         let conn_id = connection_id(profile);
         match &target {
-            CatalogTarget::Schema { .. } => {
+            CatalogTarget::Schema { schema, .. } => {
+                // Expand the schema too, so that its tables show.
+                let s_id = schema_id(profile, schema);
                 self.catalog.expanded.insert(conn_id.clone());
+                self.catalog.expanded.insert(s_id.clone());
                 self.catalog.collapsed.remove(&conn_id);
+                self.catalog.collapsed.remove(&s_id);
+                if self.catalog_warm(profile)
+                    && self
+                        .catalog
+                        .catalog(profile)
+                        .and_then(|catalog| catalog.schemas.get(schema))
+                        .is_some_and(|schema| schema.relations.is_none())
+                {
+                    self.refresh_catalog(profile, Scope::Schema(schema.clone()), cx);
+                }
             }
             CatalogTarget::Relation {
                 schema, relation, ..
