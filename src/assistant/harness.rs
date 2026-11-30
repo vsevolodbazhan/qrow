@@ -9,8 +9,10 @@ use serde_json::Value;
 use std::time::Instant;
 
 pub(crate) enum Harness {
-    Codex(CodexHarness),
-    Claude(ClaudeHarness),
+    // Boxed: the harness sizes differ by platform, so either variant can be
+    // the large one.
+    Codex(Box<CodexHarness>),
+    Claude(Box<ClaudeHarness>),
 }
 
 macro_rules! delegate {

@@ -14,9 +14,11 @@ dist = os.environ.get("QROW_DIST_DIR", "dist")
 # download size.
 # The bundled IBM Plex Sans and JetBrains Mono fonts add about 2 MiB to the
 # executable. The owner set the zip budget to 15 MiB for them and later UI work.
+# The speed-tuned release profile took the Intel executable to 40.3 MiB and its
+# zip to 15.4 MiB. The owner raised the budgets to 44 and 17 MiB.
 limits = {
-    f"{dist}/Qrow.app/Contents/MacOS/qrow": 40 * 1024 * 1024,
-    f"{dist}/Qrow-macos.zip": 15 * 1024 * 1024,
+    f"{dist}/Qrow.app/Contents/MacOS/qrow": 44 * 1024 * 1024,
+    f"{dist}/Qrow-macos.zip": 17 * 1024 * 1024,
 }
 errors = []
 for name, limit in limits.items():
