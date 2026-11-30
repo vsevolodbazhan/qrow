@@ -98,7 +98,8 @@ protect a connection from changes, for example a production database. On a
 read-only connection, Qrow runs only statements that read data. Qrow blocks
 other statements before it sends them to the server, and a blocked statement
 does not open a session. The error shows in the Results and Logs of the tab.
-To run a blocked statement, turn off **Read-only**. There is no override for
+When you run several selected statements, Qrow checks all of them first. If
+one statement is blocked, Qrow runs none of them. To run a blocked statement, turn off **Read-only**. There is no override for
 one statement.
 
 The check applies to:
