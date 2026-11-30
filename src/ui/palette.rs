@@ -470,6 +470,9 @@ impl PaletteView {
     ) -> AnyElement {
         let theme = cx.theme();
         let monospace = item.monospace;
+        // An unavailable command looks like a disabled control: its icon and
+        // name are at half the muted color. The reason stays readable.
+        let disabled_color = theme.muted_foreground.opacity(0.5);
         // A bold run in a proportional font is wider than the regular run that
         // text truncation measures, so only a monospace label turns bold.
         let bold = monospace.then_some(FontWeight::SEMIBOLD);
@@ -479,7 +482,7 @@ impl PaletteView {
             item.highlights.clone(),
             HighlightStyle {
                 color: Some(if item.dimmed {
-                    theme.foreground
+                    disabled_color
                 } else {
                     theme.primary
                 }),
@@ -494,12 +497,17 @@ impl PaletteView {
             .line_height(rems(1.25))
             .gap_2()
             .items_center()
-            .child(render_row_icon(item.icon, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .when(item.dimmed, |el| el.opacity(0.5))
+                    .child(render_row_icon(item.icon, cx)),
+            )
             .child(
                 h_flex()
                     .flex_initial()
                     .min_w_0()
-                    .when(item.dimmed, |el| el.text_color(theme.muted_foreground))
+                    .when(item.dimmed, |el| el.text_color(disabled_color))
                     // The type belongs to the name: the gap of parts of one item.
                     .gap_1()
                     .items_baseline()
