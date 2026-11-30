@@ -385,7 +385,13 @@ fn toast_title(window: &mut gpui_kit::Window) -> Option<String> {
 #[gpui_kit::test]
 fn a_failed_load_closes_the_list_and_shows_a_toast_with_retry(cx: &mut TestAppContext) {
     let (app, profile) = launch(cx, fresh(), &[]);
-    app.type_sql(cx, "SELECT d. FROM avia.daily d");
+    let tail = " FROM avia.daily d";
+    app.type_sql(cx, &format!("SELECT d.{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
     app.press(cx, "tab");
     app.wait_until(cx, "the failed load", WAIT, |window, _| {
         toast_title(window).as_deref() == Some("Could not load metadata for")
@@ -623,7 +629,13 @@ fn a_failed_read_of_one_table_shows_retry_below_the_other_columns(cx: &mut TestA
 #[gpui_kit::test]
 fn show_activity_in_the_failed_read_toast_opens_activity(cx: &mut TestAppContext) {
     let (app, _) = launch(cx, fresh(), &[]);
-    app.type_sql(cx, "SELECT d. FROM avia.daily d");
+    let tail = " FROM avia.daily d";
+    app.type_sql(cx, &format!("SELECT d.{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
     app.press(cx, "tab");
     app.wait_for(cx, "sql-completion-activity");
     assert!(app.update(cx, |window, _| window.try_find("activity").is_none()));
@@ -663,7 +675,13 @@ fn toast_name_shows_tooltip(app: &TestApp, cx: &mut TestAppContext) -> bool {
 fn a_cut_name_in_the_failed_read_toast_shows_in_full_on_hover(cx: &mut TestAppContext) {
     let long = "customer_lifetime_value_by_acquisition_channel_and_region_v2";
     let (app, _) = launch(cx, fresh(), &[long]);
-    app.type_sql(cx, &format!("SELECT d. FROM avia.{long} d"));
+    let tail = format!(" FROM avia.{long} d");
+    app.type_sql(cx, &format!("SELECT d.{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
     app.press(cx, "tab");
     app.wait_until(cx, "the toast", WAIT, |window, _| {
         toast_part(window, "name").as_deref() == Some(long)
@@ -679,7 +697,13 @@ fn a_cut_name_in_the_failed_read_toast_shows_in_full_on_hover(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn a_name_that_fits_in_the_toast_has_no_tooltip(cx: &mut TestAppContext) {
     let (app, _) = launch(cx, fresh(), &[]);
-    app.type_sql(cx, "SELECT d. FROM avia.daily d");
+    let tail = " FROM avia.daily d";
+    app.type_sql(cx, &format!("SELECT d.{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
     app.press(cx, "tab");
     app.wait_until(cx, "the toast", WAIT, |window, _| {
         toast_part(window, "name").as_deref() == Some("daily")
@@ -722,7 +746,15 @@ fn a_cut_table_name_in_the_footer_shows_in_full_on_hover(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn the_loading_row_draws_its_text_at_the_measured_size(cx: &mut TestAppContext) {
     let (app, _listener) = launch_held(cx, fresh());
-    complete(&app, cx, "SELECT d. FROM avia.daily d");
+    let tail = " FROM avia.daily d";
+    app.type_sql(cx, &format!("SELECT d.{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
+    app.press(cx, "tab");
+    app.wait_for(cx, "sql-completion");
     app.wait_for(cx, "sql-completion-loading-text");
     assert_eq!(
         app.update(cx, |window, _| label(window, "sql-completion-loading")),
@@ -1154,4 +1186,144 @@ fn an_empty_schema_after_from_can_be_inserted(cx: &mut TestAppContext) {
     assert_eq!(items(&app, cx), ["actions", "avia", "bookings"]);
     app.press(cx, "enter");
     assert_sql(&app, cx, "SELECT * FROM actions");
+}
+
+#[gpui_kit::test]
+fn tab_completes_ctes_and_projected_columns_with_origin_details(cx: &mut TestAppContext) {
+    let (app, _) = launch(cx, fresh(), &[]);
+    // CTE ranks first after FROM.
+    let cte =
+        "WITH paid AS (SELECT booking_id, amount AS total_fare FROM avia.bookings) SELECT * FROM ";
+    complete(&app, cx, cte);
+    assert_eq!(
+        items(&app, cx),
+        ["paid", "avia", "finance", "bookings", "daily"]
+    );
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, &format!("{cte}paid"));
+
+    // Qualified CTE column carries its origin comment into the details box.
+    let head =
+        "WITH paid AS (SELECT booking_id, amount AS total_fare FROM avia.bookings) SELECT p.tot";
+    let tail = " FROM paid p";
+    app.type_sql(cx, &format!("{head}{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
+    app.press(cx, "tab");
+    app.wait_for(cx, "sql-completion");
+    assert_eq!(items(&app, cx), ["total_fare"]);
+    app.wait_for(cx, "sql-completion-details");
+    assert_eq!(
+        app.update(cx, |window, _| label(window, "sql-completion-details")),
+        Some("Total fare.".into())
+    );
+    app.press(cx, "tab");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(
+        &app,
+        cx,
+        "WITH paid AS (SELECT booking_id, amount AS total_fare FROM avia.bookings) SELECT p.total_fare FROM paid p",
+    );
+}
+
+#[gpui_kit::test]
+fn tab_completes_derived_subquery_columns(cx: &mut TestAppContext) {
+    let (app, _) = launch(cx, fresh(), &[]);
+    let tail = " FROM (SELECT booking_id, SUM(amount) AS revenue FROM avia.bookings GROUP BY booking_id) sub";
+    app.type_sql(cx, &format!("SELECT sub.rev{tail}"));
+    app.update(cx, |window, cx| {
+        for _ in 0..tail.len() {
+            window.press("left", cx);
+        }
+    });
+    app.press(cx, "tab");
+    app.wait_for(cx, "sql-completion");
+    assert_eq!(items(&app, cx), ["revenue"]);
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, &format!("SELECT sub.revenue{tail}"));
+}
+
+#[gpui_kit::test]
+fn keywords_and_dialect_functions_follow_sql_keyword_case(cx: &mut TestAppContext) {
+    // Uppercase (default).
+    let (app, _) = launch(cx, fresh(), &[]);
+    complete(&app, cx, "sel");
+    assert_eq!(items(&app, cx), ["SELECT"]);
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, "SELECT");
+
+    complete(&app, cx, "SELECT collect_");
+    assert_eq!(items(&app, cx), ["COLLECT_LIST", "COLLECT_SET"]);
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, "SELECT COLLECT_LIST");
+
+    // Lowercase keyword case setting.
+    let profile = profile();
+    let directory = tempfile::tempdir().unwrap();
+    cache(&directory, &profile, qrow::catalog::now(), &[]);
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(profile.id))],
+        profiles: vec![profile],
+        ..Workspace::default()
+    };
+    workspace.settings.assistant.sql_keyword_case = qrow::sql::KeywordCase::Lowercase;
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    complete(&app, cx, "SELECT * FROM avia.bookings wh");
+    assert_eq!(items(&app, cx), ["where"]);
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, "SELECT * FROM avia.bookings where");
+
+    complete(&app, cx, "SELECT collect_");
+    assert_eq!(items(&app, cx), ["collect_list", "collect_set"]);
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, "SELECT collect_list");
+}
+
+#[gpui_kit::test]
+fn ctes_keywords_and_functions_work_when_metadata_refresh_is_disabled(cx: &mut TestAppContext) {
+    let mut profile = profile();
+    profile.catalog.refresh = CatalogRefresh::Disabled;
+    let directory = tempfile::tempdir().unwrap();
+    let app = TestApp::launch_in(
+        cx,
+        directory,
+        Workspace {
+            tabs: vec![SavedTab::new(1, Some(profile.id))],
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+    );
+    complete(&app, cx, "sel");
+    assert_eq!(items(&app, cx), ["SELECT"]);
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(&app, cx, "SELECT");
+
+    let sql = "WITH s AS (SELECT 1 AS id, 'ok' AS label) SELECT s.la FROM s";
+    app.type_sql(cx, sql);
+    app.update(cx, |window, cx| {
+        for _ in 0.." FROM s".len() {
+            window.press("left", cx);
+        }
+    });
+    app.press(cx, "tab");
+    app.wait_for(cx, "sql-completion");
+    assert_eq!(items(&app, cx), ["label"]);
+    app.press(cx, "tab");
+    app.wait_gone(cx, "sql-completion");
+    assert_sql(
+        &app,
+        cx,
+        "WITH s AS (SELECT 1 AS id, 'ok' AS label) SELECT s.label FROM s",
+    );
 }

@@ -1,17 +1,25 @@
-//! Suggestions of schemas, tables, views, and columns for the SQL editor.
+//! Suggestions of schemas, tables, views, CTEs, columns, SQL keywords, and
+//! built-in functions for the SQL editor.
 //!
-//! The suggestions come from the cached metadata of a connection. Nothing
-//! here sends SQL. [`request`] reads the SQL around the cursor, and
-//! [`complete`] matches the request against a [`Catalog`].
+//! The suggestions come from the SQL statement around the cursor and the cached
+//! metadata of a connection. Nothing here sends SQL. [`request`] reads the SQL
+//! around the cursor, and [`complete`] matches the request against a
+//! [`Catalog`].
 
 use crate::catalog::{Catalog, CatalogColumn, Relation, RelationKind, Schema};
 use crate::model::{CatalogSettings, DatabaseType};
-use crate::sql::{Kind, name_part, tokens_for};
-use std::collections::HashMap;
+use crate::sql::{KeywordCase, Kind, name_part, tokens_for};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
+mod dialect;
+mod scope;
 mod statements;
+pub use scope::{
+    Clause, ClauseContext, ColumnOrigin, OuterSource, Projection, ScopeSource, SourceRef,
+    VirtualKind, VirtualRelation,
+};
 pub use statements::Statements;
 
 /// The most suggestions that one request gives.
@@ -62,21 +70,40 @@ pub struct Request {
     /// blanks precede the cursor on its line, or a name starts at the
     /// cursor with nothing typed before it.
     pub indents: bool,
-    /// The relations of the statement at the cursor.
+    /// The named relations of the query block at the cursor.
     pub sources: Vec<Source>,
+    /// Derived subqueries in the `FROM`/`JOIN` clause of the query block at
+    /// the cursor.
+    pub subqueries: Vec<VirtualRelation>,
+    /// Order of `sources` and `subqueries` in the active query block.
+    pub scope_order: Vec<ScopeSource>,
+    /// Named relations from enclosing query blocks (for correlated subqueries),
+    /// with the CTEs visible where each relation was declared.
+    pub outer_sources: Vec<OuterSource>,
+    /// Derived subqueries from enclosing query blocks (for correlated
+    /// subqueries).
+    pub outer_subqueries: Vec<VirtualRelation>,
+    /// All CTE definitions parsed in the statement.
+    pub ctes: Vec<VirtualRelation>,
+    /// Indices into `ctes` visible at the cursor.
+    pub visible_ctes: Vec<usize>,
+    /// Clause context at the cursor for keyword and function suggestions.
+    pub context: ClauseContext,
 }
 
 /// Words after which a table name follows.
 const RELATION_WORDS: [&str; 5] = ["FROM", "JOIN", "INTO", "UPDATE", "TABLE"];
 
 /// Words after which an expression, often a column name, follows.
-const COLUMN_WORDS: [&str; 14] = [
+const COLUMN_WORDS: [&str; 19] = [
     "SELECT", "WHERE", "AND", "OR", "ON", "BY", "HAVING", "SET", "WHEN", "THEN", "ELSE", "NOT",
-    "DISTINCT", "QUALIFY",
+    "DISTINCT", "QUALIFY", "CASE", "BETWEEN", "LIKE", "ILIKE", "RLIKE",
 ];
 
 /// Signs after which an expression follows.
-const COLUMN_SIGNS: [&str; 9] = [",", "(", "=", "<>", "!=", "<", ">", "<=", ">="];
+const COLUMN_SIGNS: [&str; 15] = [
+    ",", "(", "=", "<>", "!=", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "|",
+];
 
 /// Words that end the table list of a FROM clause.
 const CLAUSE_WORDS: [&str; 14] = [
@@ -443,6 +470,8 @@ fn request_in(
     } else {
         Place::Column
     };
+    let analysis = scope::analyze(&tokens, offset, database_type);
+    let context = scope::clause_context(&tokens, index, relation, database_type);
     Some(Request {
         replace,
         prefix,
@@ -450,7 +479,14 @@ fn request_in(
         place,
         column_start,
         indents,
-        sources: sources(&tokens, database_type),
+        sources: analysis.sources,
+        subqueries: analysis.subqueries,
+        scope_order: analysis.scope_order,
+        outer_sources: analysis.outer_sources,
+        outer_subqueries: analysis.outer_subqueries,
+        ctes: analysis.ctes,
+        visible_ctes: analysis.visible_ctes,
+        context,
     })
 }
 
@@ -479,85 +515,13 @@ fn clause_is_from(tokens: &[Token]) -> bool {
             "(" => depth -= 1,
             _ if depth > 0 => {}
             text if is_word(text, &["FROM", "JOIN"]) => return true,
-            text if is_word(text, &CLAUSE_WORDS) || is_word(text, &["ON"]) => return false,
+            text if is_word(text, &CLAUSE_WORDS) || is_word(text, &["ON", "USING"]) => {
+                return false;
+            }
             _ => {}
         }
     }
     false
-}
-
-/// The relations that the statement names after FROM and JOIN, with their
-/// aliases. Subqueries are skipped.
-fn sources(tokens: &[Token], database_type: DatabaseType) -> Vec<Source> {
-    let significant: Vec<&Token> = tokens.iter().filter(|token| !token.is_blank()).collect();
-    let mut found = Vec::new();
-    let mut in_from = false;
-    let mut index = 0;
-    while index < significant.len() {
-        let token = significant[index];
-        let starts = token.is(&["FROM", "JOIN"])
-            || (in_from && token.kind == Kind::Plain && token.text == ",");
-        if token.is(&["FROM", "JOIN"]) {
-            in_from = true;
-        } else if token.is(&CLAUSE_WORDS) || token.text == ")" {
-            in_from = false;
-        }
-        index += 1;
-        if !starts {
-            continue;
-        }
-        // A dotted name.
-        let mut parts = Vec::new();
-        while let Some(part) = significant
-            .get(index)
-            .and_then(|token| name_part(token.text, token.kind, database_type))
-            .filter(|_| parts.is_empty() || significant[index - 1].text == ".")
-        {
-            if significant[index].kind == Kind::Plain
-                && is_sorted_word(significant[index].text, &RESERVED)
-            {
-                break;
-            }
-            parts.push(part);
-            index += 1;
-            if significant
-                .get(index)
-                .is_some_and(|token| token.text == ".")
-            {
-                index += 1;
-            } else {
-                break;
-            }
-        }
-        let Some(name) = parts.pop() else {
-            continue;
-        };
-        let schema = parts.pop();
-        if significant
-            .get(index)
-            .is_some_and(|token| token.is(&["AS"]))
-        {
-            index += 1;
-        }
-        let alias = significant
-            .get(index)
-            .filter(|token| {
-                !(token.kind == Kind::Plain
-                    && (is_word(token.text, &NOT_ALIAS)
-                        || is_word(token.text, &CLAUSE_WORDS)
-                        || is_sorted_word(token.text, &RESERVED)))
-            })
-            .and_then(|token| name_part(token.text, token.kind, database_type));
-        if alias.is_some() {
-            index += 1;
-        }
-        found.push(Source {
-            schema,
-            name,
-            alias,
-        });
-    }
-    found
 }
 
 /// The kind of a suggestion.
@@ -566,7 +530,10 @@ pub enum ItemKind {
     Schema,
     Table,
     View,
+    Cte,
     Column,
+    Function,
+    Keyword,
 }
 
 /// One suggestion.
@@ -618,7 +585,8 @@ pub struct Completion {
 }
 
 /// The suggestions for `request` from `catalog`. `default_schema` is the
-/// schema of names without a schema.
+/// schema of names without a schema. `keyword_case` sets the letter case of
+/// SQL keyword and built-in function suggestions.
 pub fn complete(
     catalog: Option<&Catalog>,
     request: &Request,
@@ -626,49 +594,66 @@ pub fn complete(
     settings: &CatalogSettings,
     now: u64,
     database_type: DatabaseType,
+    keyword_case: KeywordCase,
 ) -> Completion {
-    let mut completion = Completion::default();
-    let Some(catalog) = catalog.filter(|catalog| catalog.fetched_at.is_some()) else {
-        completion.need(Need::Schemas, catalog.and_then(|c| c.error.clone()));
-        return completion;
-    };
+    let fetched_catalog = catalog.filter(|catalog| catalog.fetched_at.is_some());
     let wanted: Vec<char> = request.prefix.chars().map(lower).collect();
     let wanted_ascii = wanted
         .iter()
         .all(char::is_ascii)
         .then(|| wanted.iter().map(|&c| c as u8).collect());
     let mut builder = Builder {
-        catalog,
+        catalog_raw: catalog,
+        catalog: fetched_catalog,
         request,
         settings,
         now,
         database_type,
+        keyword_case,
         wanted,
         wanted_ascii,
         candidates: Vec::new(),
         bound: None,
         found: 0,
-        completion,
+        completion: Completion::default(),
+        cte_cache: HashMap::new(),
     };
     match &request.place {
         Place::Relation => {
-            for (name, node) in &catalog.schemas {
-                if builder
-                    .bound
-                    .is_some_and(|bound| (0, 0, 0, builder.found) > bound)
-                {
-                    break;
+            builder.visible_ctes();
+            if let Some(catalog) = builder.catalog {
+                for (name, node) in &catalog.schemas {
+                    if builder
+                        .bound
+                        .is_some_and(|bound| (0, 1, 0, builder.found) > bound)
+                    {
+                        break;
+                    }
+                    let empty = node
+                        .relations
+                        .as_ref()
+                        .is_some_and(|relations| relations.is_empty());
+                    builder.push(1, 0, Candidate::Schema(name, empty));
                 }
-                let empty = node
-                    .relations
-                    .as_ref()
-                    .is_some_and(|relations| relations.is_empty());
-                builder.push(0, 0, Candidate::Schema(name, empty));
+                builder.relations(default_schema);
+            } else {
+                builder.need_schemas();
             }
-            builder.relations(default_schema);
         }
         Place::Qualified { parts, relation } => builder.qualified(parts, *relation, default_schema),
-        Place::Column => builder.statement_columns(default_schema),
+        Place::Column => {
+            let expr_start =
+                matches!(request.context, ClauseContext::Expression { .. }) && request.column_start;
+            if expr_start {
+                builder.statement_columns(default_schema);
+            }
+            if !request.prefix.is_empty() {
+                if dialect::suggests_functions(request.context, request.column_start) {
+                    builder.push_functions();
+                }
+                builder.push_keywords();
+            }
+        }
     }
     builder.finish()
 }
@@ -691,9 +676,20 @@ impl Completion {
 /// rank. No two matches have the same rank.
 type Rank = (u8, u8, usize, usize);
 
+/// A column resolved from a CTE or derived subquery.
+#[derive(Clone, Debug)]
+struct ResolvedColumn {
+    name: String,
+    data_type: String,
+    relation: Option<(String, String)>,
+    comment: Option<String>,
+}
+
 /// A name that can become a suggestion, with the metadata that the
 /// suggestion needs. The builder makes [`Item`]s only for the best matches.
 enum Candidate<'a> {
+    /// A CTE visible in the current scope.
+    Cte(&'a str),
     /// A schema, and whether Qrow read it without tables or views.
     Schema(&'a str, bool),
     Relation {
@@ -707,53 +703,85 @@ enum Candidate<'a> {
         column: &'a CatalogColumn,
         qualify: Option<Qualify<'a>>,
     },
+    VirtualColumn {
+        column: ResolvedColumn,
+        qualify: Option<Qualify<'a>>,
+    },
+    Function(&'static str),
+    Keyword {
+        word: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl Candidate<'_> {
     /// The name that the prefix matches.
     fn name(&self) -> &str {
         match self {
-            Self::Schema(name, _) | Self::Relation { name, .. } => name,
+            Self::Cte(name) | Self::Schema(name, _) | Self::Relation { name, .. } => name,
             Self::Column { column, .. } => &column.name,
+            Self::VirtualColumn { column, .. } => &column.name,
+            Self::Function(word) | Self::Keyword { word, .. } => word,
         }
     }
 
-    fn item(&self, prefix: &str, database_type: DatabaseType) -> Item {
-        let name = self.name();
-        let matches = fuzzy(name, prefix)
-            .map(|(_, matches)| matches)
-            .unwrap_or_default();
-        match *self {
-            Self::Schema(name, empty) => Item {
-                kind: ItemKind::Schema,
-                name: name.to_owned(),
-                qualifier: None,
-                insert: sql_name(name, database_type),
-                matches,
-                source: None,
-                detail: if empty { "empty schema" } else { "schema" }.into(),
-                relation: None,
-                comment: None,
-                empty,
-            },
+    fn item(&self, prefix: &str, database_type: DatabaseType, keyword_case: KeywordCase) -> Item {
+        match self {
+            Self::Cte(name) => {
+                let matches = fuzzy(name, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                Item {
+                    kind: ItemKind::Cte,
+                    name: (*name).to_owned(),
+                    qualifier: None,
+                    insert: sql_name(name, database_type),
+                    matches,
+                    source: None,
+                    detail: "cte".into(),
+                    relation: None,
+                    comment: None,
+                    empty: false,
+                }
+            }
+            Self::Schema(name, empty) => {
+                let matches = fuzzy(name, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                Item {
+                    kind: ItemKind::Schema,
+                    name: (*name).to_owned(),
+                    qualifier: None,
+                    insert: sql_name(name, database_type),
+                    matches,
+                    source: None,
+                    detail: if *empty { "empty schema" } else { "schema" }.into(),
+                    relation: None,
+                    comment: None,
+                    empty: *empty,
+                }
+            }
             Self::Relation {
                 schema,
                 name,
                 relation,
             } => {
+                let matches = fuzzy(name, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
                 let (kind, detail) = match relation.kind {
                     RelationKind::Table => (ItemKind::Table, "table"),
                     RelationKind::View => (ItemKind::View, "view"),
                 };
                 Item {
                     kind,
-                    name: name.to_owned(),
+                    name: (*name).to_owned(),
                     qualifier: None,
                     insert: sql_name(name, database_type),
                     matches,
                     source: None,
                     detail: detail.into(),
-                    relation: Some((schema.to_owned(), name.to_owned())),
+                    relation: Some(((*schema).to_owned(), (*name).to_owned())),
                     comment: relation.comment.clone(),
                     empty: false,
                 }
@@ -764,22 +792,11 @@ impl Candidate<'_> {
                 column,
                 qualify,
             } => {
-                let (qualifier, source, insert) = match qualify {
-                    Some(Qualify::Prefix(qualifier)) => {
-                        let insert = format!(
-                            "{}.{}",
-                            sql_name(qualifier, database_type),
-                            sql_name(&column.name, database_type)
-                        );
-                        (Some(qualifier.to_owned()), None, insert)
-                    }
-                    Some(Qualify::Tag(tag)) => (
-                        None,
-                        Some(tag.to_owned()),
-                        sql_name(&column.name, database_type),
-                    ),
-                    None => (None, None, sql_name(&column.name, database_type)),
-                };
+                let matches = fuzzy(&column.name, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                let (qualifier, source, insert) =
+                    format_column_qualify(&column.name, *qualify, database_type);
                 Item {
                     kind: ItemKind::Column,
                     name: column.name.clone(),
@@ -788,8 +805,68 @@ impl Candidate<'_> {
                     matches,
                     source,
                     detail: column.data_type.to_lowercase(),
-                    relation: Some((schema.to_owned(), relation.to_owned())),
+                    relation: Some(((*schema).to_owned(), (*relation).to_owned())),
                     comment: column.comment.clone(),
+                    empty: false,
+                }
+            }
+            Self::VirtualColumn { column, qualify } => {
+                let matches = fuzzy(&column.name, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                let (qualifier, source, insert) =
+                    format_column_qualify(&column.name, *qualify, database_type);
+                let detail = if column.data_type.is_empty() {
+                    "column".into()
+                } else {
+                    column.data_type.to_lowercase()
+                };
+                Item {
+                    kind: ItemKind::Column,
+                    name: column.name.clone(),
+                    qualifier,
+                    insert,
+                    matches,
+                    source,
+                    detail,
+                    relation: column.relation.clone(),
+                    comment: column.comment.clone(),
+                    empty: false,
+                }
+            }
+            Self::Function(word) => {
+                let formatted = dialect::format_case(word, keyword_case);
+                let matches = fuzzy(&formatted, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                Item {
+                    kind: ItemKind::Function,
+                    name: formatted.clone(),
+                    qualifier: None,
+                    insert: formatted,
+                    matches,
+                    source: None,
+                    detail: "function".into(),
+                    relation: None,
+                    comment: None,
+                    empty: false,
+                }
+            }
+            Self::Keyword { word, detail } => {
+                let formatted = dialect::format_case(word, keyword_case);
+                let matches = fuzzy(&formatted, prefix)
+                    .map(|(_, matches)| matches)
+                    .unwrap_or_default();
+                Item {
+                    kind: ItemKind::Keyword,
+                    name: formatted.clone(),
+                    qualifier: None,
+                    insert: formatted,
+                    matches,
+                    source: None,
+                    detail: (*detail).into(),
+                    relation: None,
+                    comment: None,
                     empty: false,
                 }
             }
@@ -797,12 +874,57 @@ impl Candidate<'_> {
     }
 }
 
+fn format_column_qualify(
+    column: &str,
+    qualify: Option<Qualify<'_>>,
+    database_type: DatabaseType,
+) -> (Option<String>, Option<String>, String) {
+    match qualify {
+        Some(Qualify::Prefix(qualifier)) => {
+            let insert = format!(
+                "{}.{}",
+                sql_name(qualifier, database_type),
+                sql_name(column, database_type)
+            );
+            (Some(qualifier.to_owned()), None, insert)
+        }
+        Some(Qualify::Tag(tag)) => (None, Some(tag.to_owned()), sql_name(column, database_type)),
+        None => (None, None, sql_name(column, database_type)),
+    }
+}
+
+fn same_ident(a: &str, b: &str, database_type: DatabaseType) -> bool {
+    if database_type == DatabaseType::Postgres {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
+/// One resolved source in a statement's column scope: either a catalog relation
+/// or a virtual relation (CTE / derived subquery) with its resolved columns.
+enum ResolvedSource<'a> {
+    Catalog {
+        qualifier: &'a str,
+        schema_name: &'a String,
+        schema_fetched: Option<u64>,
+        name: &'a String,
+        relation: &'a Relation,
+    },
+    Virtual {
+        qualifier: &'a str,
+        columns: Vec<ResolvedColumn>,
+    },
+}
+
 struct Builder<'a> {
-    catalog: &'a Catalog,
+    catalog_raw: Option<&'a Catalog>,
+    catalog: Option<&'a Catalog>,
     request: &'a Request,
     settings: &'a CatalogSettings,
     now: u64,
     database_type: DatabaseType,
+    keyword_case: KeywordCase,
     /// The characters of the prefix, as [`fuzzy`] compares them.
     wanted: Vec<char>,
     /// Lowercase ASCII bytes of the prefix when it is pure ASCII.
@@ -816,15 +938,26 @@ struct Builder<'a> {
     /// The names that the builder looked at.
     found: usize,
     completion: Completion,
+    /// Memoized resolved columns per `(cte_id, record_needs)` so chained CTEs
+    /// resolve in linear time rather than re-expanding predecessors per column.
+    cte_cache: HashMap<(usize, bool), Vec<ResolvedColumn>>,
 }
 
 impl<'a> Builder<'a> {
+    fn need_schemas(&mut self) {
+        self.completion.need(
+            Need::Schemas,
+            self.catalog_raw.and_then(|c| c.error.clone()),
+        );
+    }
+
     fn schema(&self, name: &str) -> Option<(&'a String, &'a Schema)> {
-        self.catalog
+        let catalog = self.catalog?;
+        catalog
             .schemas
             .get_key_value(name)
             .or_else(|| {
-                self.catalog
+                catalog
                     .schemas
                     .iter()
                     .find(|(key, _)| key.eq_ignore_ascii_case(name))
@@ -836,11 +969,20 @@ impl<'a> Builder<'a> {
         &mut self,
         schema: &str,
         name: &str,
+        record_needs: bool,
     ) -> Option<(&'a String, &'a Schema, &'a String, &'a Relation)> {
+        if self.catalog.is_none() {
+            if record_needs {
+                self.need_schemas();
+            }
+            return None;
+        }
         let (schema_name, node) = self.schema(schema)?;
         let Some(relations) = &node.relations else {
-            self.completion
-                .need(Need::Relations(schema_name.clone()), node.error.clone());
+            if record_needs {
+                self.completion
+                    .need(Need::Relations(schema_name.clone()), node.error.clone());
+            }
             return None;
         };
         relations
@@ -864,22 +1006,33 @@ impl<'a> Builder<'a> {
     /// Keeps `candidate` when its name matches the prefix and its rank can
     /// be in the list.
     fn push(&mut self, group: u8, order: usize, candidate: Candidate<'a>) {
+        self.push_with_max_tier(group, order, 2, candidate);
+    }
+
+    fn push_with_max_tier(
+        &mut self,
+        group: u8,
+        order: usize,
+        limit_tier: u8,
+        candidate: Candidate<'a>,
+    ) {
         let found = self.found;
         self.found += 1;
         // The best tier is 0, so a match cannot rank before this.
         let max_tier = match self.bound {
-            None => 2,
+            None => limit_tier,
             Some(bound) => {
                 if (0, group, order, found) > bound {
                     return;
                 }
-                if (2, group, order, found) <= bound {
+                let by_bound = if (2, group, order, found) <= bound {
                     2
                 } else if (1, group, order, found) <= bound {
                     1
                 } else {
                     0
-                }
+                };
+                by_bound.min(limit_tier)
             }
         };
         let Some(tier) = tier_for(
@@ -908,15 +1061,380 @@ impl<'a> Builder<'a> {
         self.bound = self.candidates.iter().map(|(rank, _)| *rank).max();
     }
 
-    /// The tables and views of `schema`.
+    /// Visible CTEs in `Place::Relation` (group 0, before schemas and tables).
+    fn visible_ctes(&mut self) {
+        let mut seen: Vec<&'a str> = Vec::new();
+        for (order, &cte_id) in self.request.visible_ctes.iter().enumerate() {
+            let Some(cte) = self.request.ctes.get(cte_id) else {
+                continue;
+            };
+            if seen
+                .iter()
+                .any(|known| same_ident(known, &cte.name, self.database_type))
+            {
+                continue;
+            }
+            seen.push(&cte.name);
+            self.push(0, order, Candidate::Cte(&cte.name));
+        }
+    }
+
+    /// Dialect built-in functions matching the prefix (group 3, tier 0 only).
+    fn push_functions(&mut self) {
+        let funcs = dialect::functions(self.database_type);
+        let Some(wanted_ascii) = self.wanted_ascii.as_deref() else {
+            return;
+        };
+        let Ok(prefix) = std::str::from_utf8(wanted_ascii) else {
+            return;
+        };
+        let start = funcs.partition_point(|f| *f < prefix);
+        let end = funcs[start..].partition_point(|f| f.starts_with(prefix)) + start;
+        for (offset, &func) in funcs[start..end].iter().enumerate() {
+            if self
+                .bound
+                .is_some_and(|bound| (0, 3, offset, self.found) > bound)
+            {
+                break;
+            }
+            self.push_with_max_tier(3, offset, 0, Candidate::Function(func));
+        }
+    }
+
+    /// Context-appropriate SQL keywords or cast types matching the prefix
+    /// (group 4, tier 0 only).
+    fn push_keywords(&mut self) {
+        let (common, extra, detail) = dialect::keywords(
+            self.request.context,
+            self.request.column_start,
+            self.database_type,
+        );
+        for (order, &word) in common.iter().chain(extra.iter()).enumerate() {
+            if self
+                .bound
+                .is_some_and(|bound| (0, 4, order, self.found) > bound)
+            {
+                break;
+            }
+            self.push_with_max_tier(4, order, 0, Candidate::Keyword { word, detail });
+        }
+    }
+
+    /// Finds the innermost visible CTE matching `name`.
+    fn find_cte(&self, visible_ctes: &[usize], name: &str) -> Option<usize> {
+        visible_ctes.iter().rev().copied().find(|&id| {
+            self.request
+                .ctes
+                .get(id)
+                .is_some_and(|cte| same_ident(&cte.name, name, self.database_type))
+        })
+    }
+
+    /// Resolves a CTE by index with per-request memoization and cycle protection.
+    /// Returns `(columns, hit_cycle)`.
+    fn resolve_cte(
+        &mut self,
+        cte_id: usize,
+        default_schema: &str,
+        visiting_ctes: &mut Vec<usize>,
+        record_needs: bool,
+    ) -> (Vec<ResolvedColumn>, bool) {
+        if visiting_ctes.contains(&cte_id) {
+            return (Vec::new(), true);
+        }
+        if let Some(cached) = self.cte_cache.get(&(cte_id, record_needs)).or_else(|| {
+            (!record_needs)
+                .then(|| self.cte_cache.get(&(cte_id, true)))
+                .flatten()
+        }) {
+            return (cached.clone(), false);
+        }
+        let Some(cte) = self.request.ctes.get(cte_id) else {
+            return (Vec::new(), false);
+        };
+        visiting_ctes.push(cte_id);
+        let (cols, hit_cycle) =
+            self.resolve_virtual(cte, default_schema, visiting_ctes, record_needs);
+        visiting_ctes.pop();
+        if !hit_cycle {
+            self.cte_cache.insert((cte_id, record_needs), cols.clone());
+        }
+        (cols, hit_cycle)
+    }
+
+    /// Resolves the projected columns of a CTE or derived subquery.
+    /// Returns `(columns, hit_cycle)`.
+    fn resolve_virtual(
+        &mut self,
+        vrel: &VirtualRelation,
+        default_schema: &str,
+        visiting_ctes: &mut Vec<usize>,
+        record_needs: bool,
+    ) -> (Vec<ResolvedColumn>, bool) {
+        let mut raw: Vec<Option<ResolvedColumn>> = Vec::new();
+        let mut hit_cycle = false;
+        // Cache each source's columns once for `origin` lookups across all
+        // projected columns of this virtual relation.
+        let mut origin_cache: Vec<Option<Vec<ResolvedColumn>>> = vec![None; vrel.sources.len()];
+        for projection in &vrel.projections {
+            match projection {
+                Projection::All => {
+                    for source in &vrel.sources {
+                        let (cols, cycle) = self.resolve_source_ref(
+                            source,
+                            &vrel.subqueries,
+                            &vrel.visible_ctes,
+                            default_schema,
+                            visiting_ctes,
+                            record_needs,
+                        );
+                        hit_cycle |= cycle;
+                        raw.extend(cols.into_iter().map(Some));
+                    }
+                }
+                Projection::QualifiedAll { schema, qualifier } => {
+                    for source in &vrel.sources {
+                        if !self.source_ref_matches(source, schema.as_deref(), qualifier) {
+                            continue;
+                        }
+                        let (cols, cycle) = self.resolve_source_ref(
+                            source,
+                            &vrel.subqueries,
+                            &vrel.visible_ctes,
+                            default_schema,
+                            visiting_ctes,
+                            record_needs,
+                        );
+                        hit_cycle |= cycle;
+                        raw.extend(cols.into_iter().map(Some));
+                        break;
+                    }
+                }
+                Projection::Column { name, origin } => {
+                    let meta = origin.as_ref().and_then(|origin| {
+                        let (found, cycle) = self.lookup_origin_column(
+                            origin,
+                            &vrel.sources,
+                            &vrel.subqueries,
+                            &vrel.visible_ctes,
+                            default_schema,
+                            visiting_ctes,
+                            &mut origin_cache,
+                        );
+                        hit_cycle |= cycle;
+                        found
+                    });
+                    let (data_type, relation, comment) = match meta {
+                        Some(found) => (found.data_type, found.relation, found.comment),
+                        None => (String::new(), None, None),
+                    };
+                    raw.push(Some(ResolvedColumn {
+                        name: name.clone(),
+                        data_type,
+                        relation,
+                        comment,
+                    }));
+                }
+                Projection::Unnamed => raw.push(None),
+            }
+        }
+        let combined: Vec<ResolvedColumn> = if let Some(explicit) = &vrel.explicit_columns {
+            let mut out = Vec::with_capacity(explicit.len().max(raw.len()));
+            for (i, name) in explicit.iter().enumerate() {
+                match raw.get(i).and_then(Option::as_ref) {
+                    Some(found) => out.push(ResolvedColumn {
+                        name: name.clone(),
+                        data_type: found.data_type.clone(),
+                        relation: found.relation.clone(),
+                        comment: found.comment.clone(),
+                    }),
+                    None => out.push(ResolvedColumn {
+                        name: name.clone(),
+                        data_type: String::new(),
+                        relation: None,
+                        comment: None,
+                    }),
+                }
+            }
+            // Retain any projected columns beyond a shorter explicit CTE
+            // column list (permitted by PostgreSQL).
+            if raw.len() > explicit.len() {
+                out.extend(raw.into_iter().skip(explicit.len()).flatten());
+            }
+            out
+        } else {
+            raw.into_iter().flatten().collect()
+        };
+        let mut deduped: Vec<ResolvedColumn> = Vec::with_capacity(combined.len());
+        for col in combined {
+            if !deduped
+                .iter()
+                .any(|known| same_ident(&known.name, &col.name, self.database_type))
+            {
+                deduped.push(col);
+            }
+        }
+        (deduped, hit_cycle)
+    }
+
+    fn source_ref_matches(
+        &self,
+        source: &SourceRef,
+        schema: Option<&str>,
+        qualifier: &str,
+    ) -> bool {
+        match source {
+            SourceRef::Subquery { alias, .. } => {
+                schema.is_none() && same_ident(alias, qualifier, self.database_type)
+            }
+            SourceRef::Named(src) => {
+                let schema_ok = match (schema, src.schema.as_deref()) {
+                    (Some(a), Some(b)) => same_ident(a, b, self.database_type),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                schema_ok
+                    && (same_ident(src.qualifier(), qualifier, self.database_type)
+                        || same_ident(&src.name, qualifier, self.database_type))
+            }
+        }
+    }
+
+    fn resolve_source_ref(
+        &mut self,
+        source: &SourceRef,
+        subqueries: &[VirtualRelation],
+        visible_ctes: &[usize],
+        default_schema: &str,
+        visiting_ctes: &mut Vec<usize>,
+        record_needs: bool,
+    ) -> (Vec<ResolvedColumn>, bool) {
+        match source {
+            SourceRef::Subquery { subquery, .. } => {
+                let Some(sub) = subqueries.get(*subquery) else {
+                    return (Vec::new(), false);
+                };
+                self.resolve_virtual(sub, default_schema, visiting_ctes, record_needs)
+            }
+            SourceRef::Named(src) => {
+                if src.schema.is_none()
+                    && let Some(cte_id) = self.find_cte(visible_ctes, &src.name)
+                {
+                    return self.resolve_cte(cte_id, default_schema, visiting_ctes, record_needs);
+                }
+                let schema = src.schema.as_deref().unwrap_or(default_schema);
+                let Some((schema_name, schema_node, name, relation)) =
+                    self.relation(schema, &src.name, record_needs)
+                else {
+                    return (Vec::new(), false);
+                };
+                let Some(columns) = &relation.columns else {
+                    if record_needs {
+                        self.completion.need(
+                            Need::Columns(schema_name.clone(), name.clone()),
+                            relation.error.clone(),
+                        );
+                    }
+                    return (Vec::new(), false);
+                };
+                self.mark_stale(schema_name, schema_node.fetched_at.min(relation.fetched_at));
+                (
+                    columns
+                        .iter()
+                        .map(|col| ResolvedColumn {
+                            name: col.name.clone(),
+                            data_type: col.data_type.clone(),
+                            relation: Some((schema_name.clone(), name.clone())),
+                            comment: col.comment.clone(),
+                        })
+                        .collect(),
+                    false,
+                )
+            }
+        }
+    }
+
+    /// Best-effort lookup of a projected column's origin type/comment/relation
+    /// from its `FROM`/`JOIN` sources without triggering catalog fetches.
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_origin_column(
+        &mut self,
+        origin: &ColumnOrigin,
+        sources: &[SourceRef],
+        subqueries: &[VirtualRelation],
+        visible_ctes: &[usize],
+        default_schema: &str,
+        visiting_ctes: &mut Vec<usize>,
+        origin_cache: &mut [Option<Vec<ResolvedColumn>>],
+    ) -> (Option<ResolvedColumn>, bool) {
+        let mut hit_cycle = false;
+        for (idx, source) in sources.iter().enumerate() {
+            if let Some(qualifier) = origin.qualifier.as_deref()
+                && !self.source_ref_matches(source, None, qualifier)
+            {
+                continue;
+            }
+            if origin_cache[idx].is_none() {
+                let (cols, cycle) = self.resolve_source_ref(
+                    source,
+                    subqueries,
+                    visible_ctes,
+                    default_schema,
+                    visiting_ctes,
+                    false,
+                );
+                hit_cycle |= cycle;
+                origin_cache[idx] = Some(cols);
+            }
+            if let Some(cols) = origin_cache[idx].as_ref()
+                && let Some(found) = cols
+                    .iter()
+                    .find(|col| same_ident(&col.name, &origin.column, self.database_type))
+            {
+                return (Some(found.clone()), hit_cycle);
+            }
+        }
+        (None, hit_cycle)
+    }
+
+    fn push_virtual_columns(
+        &mut self,
+        columns: Vec<ResolvedColumn>,
+        qualify: impl Fn(&str) -> Option<Qualify<'a>>,
+    ) {
+        for (order, column) in columns.into_iter().enumerate() {
+            if self
+                .bound
+                .is_some_and(|bound| (0, 2, order, self.found) > bound)
+            {
+                break;
+            }
+            let qualify = qualify(&column.name);
+            self.push(2, order, Candidate::VirtualColumn { column, qualify });
+        }
+    }
+
+    /// The tables and views of `schema`, skipping unqualified names shadowed by
+    /// a visible CTE when in `Place::Relation`.
     fn relations(&mut self, schema: &str) {
         let Some((schema_name, node)) = self.schema(schema) else {
             return;
         };
-        self.relations_in(schema_name, node);
+        let check_ctes =
+            self.request.place == Place::Relation && !self.request.visible_ctes.is_empty();
+        self.relations_in_filtered(schema_name, node, check_ctes);
     }
 
     fn relations_in(&mut self, schema_name: &'a String, node: &'a Schema) {
+        self.relations_in_filtered(schema_name, node, false);
+    }
+
+    fn relations_in_filtered(
+        &mut self,
+        schema_name: &'a String,
+        node: &'a Schema,
+        skip_shadowed_ctes: bool,
+    ) {
         let Some(relations) = &node.relations else {
             self.completion
                 .need(Need::Relations(schema_name.clone()), node.error.clone());
@@ -924,14 +1442,17 @@ impl<'a> Builder<'a> {
         };
         self.mark_stale(schema_name, node.fetched_at);
         for (order, (name, relation)) in relations.iter().enumerate() {
+            if skip_shadowed_ctes && self.find_cte(&self.request.visible_ctes, name).is_some() {
+                continue;
+            }
             if self
                 .bound
-                .is_some_and(|bound| (0, 1, order, self.found) > bound)
+                .is_some_and(|bound| (0, 2, order, self.found) > bound)
             {
                 break;
             }
             self.push(
-                1,
+                2,
                 order,
                 Candidate::Relation {
                     schema: schema_name,
@@ -942,23 +1463,117 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Resolves a qualified single-part alias/source in active `sources` +
+    /// `subqueries`. Returns `true` if a matching source was found (and handled).
+    fn qualified_from_active(
+        &mut self,
+        last: &str,
+        sources: &'a [Source],
+        subqueries: &'a [VirtualRelation],
+        visible_ctes: &[usize],
+        default_schema: &str,
+    ) -> bool {
+        if let Some(sub) = subqueries
+            .iter()
+            .find(|sub| same_ident(&sub.name, last, self.database_type))
+        {
+            let mut visiting = Vec::new();
+            let (cols, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
+            self.push_virtual_columns(cols, |_| None);
+            return true;
+        }
+        if let Some(source) = sources
+            .iter()
+            .find(|source| same_ident(source.qualifier(), last, self.database_type))
+        {
+            return self.emit_qualified_named(source, visible_ctes, default_schema);
+        }
+        false
+    }
+
+    /// Resolves a qualified single-part alias/source in correlated outer
+    /// scopes, preserving each outer source's defining `visible_ctes`.
+    fn qualified_from_outer(
+        &mut self,
+        last: &str,
+        outer_sources: &'a [OuterSource],
+        outer_subqueries: &'a [VirtualRelation],
+        default_schema: &str,
+    ) -> bool {
+        if let Some(sub) = outer_subqueries
+            .iter()
+            .find(|sub| same_ident(&sub.name, last, self.database_type))
+        {
+            let mut visiting = Vec::new();
+            let (cols, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
+            self.push_virtual_columns(cols, |_| None);
+            return true;
+        }
+        if let Some(outer) = outer_sources
+            .iter()
+            .find(|outer| same_ident(outer.source.qualifier(), last, self.database_type))
+        {
+            return self.emit_qualified_named(&outer.source, &outer.visible_ctes, default_schema);
+        }
+        false
+    }
+
+    fn emit_qualified_named(
+        &mut self,
+        source: &Source,
+        visible_ctes: &[usize],
+        default_schema: &str,
+    ) -> bool {
+        if source.schema.is_none()
+            && let Some(cte_id) = self.find_cte(visible_ctes, &source.name)
+        {
+            let mut visiting = Vec::new();
+            let (cols, _) = self.resolve_cte(cte_id, default_schema, &mut visiting, true);
+            self.push_virtual_columns(cols, |_| None);
+            return true;
+        }
+        let schema = source.schema.as_deref().unwrap_or(default_schema);
+        self.columns(schema, &source.name, None);
+        true
+    }
+
     fn qualified(&mut self, parts: &[String], relation_place: bool, default_schema: &str) {
         let request = self.request;
         let last = parts.last().map(String::as_str).unwrap_or_default();
         if !relation_place && parts.len() == 1 {
-            let source = request
-                .sources
-                .iter()
-                .find(|source| source.qualifier().eq_ignore_ascii_case(last));
-            if let Some(source) = source {
-                let schema = source.schema.as_deref().unwrap_or(default_schema);
-                self.columns(schema, &source.name, None);
+            if self.qualified_from_active(
+                last,
+                &request.sources,
+                &request.subqueries,
+                &request.visible_ctes,
+                default_schema,
+            ) {
+                return;
+            }
+            if self.qualified_from_outer(
+                last,
+                &request.outer_sources,
+                &request.outer_subqueries,
+                default_schema,
+            ) {
+                return;
+            }
+            if let Some(cte_id) = self.find_cte(&request.visible_ctes, last) {
+                let mut visiting = Vec::new();
+                let (cols, _) = self.resolve_cte(cte_id, default_schema, &mut visiting, true);
+                self.push_virtual_columns(cols, |_| None);
                 return;
             }
         }
+        if self.catalog.is_none() {
+            self.need_schemas();
+            return;
+        }
         if parts.len() >= 2 {
             let schema = &parts[parts.len() - 2];
-            if let Some((schema_name, schema_node, name, relation)) = self.relation(schema, last) {
+            if let Some((schema_name, schema_node, name, relation)) =
+                self.relation(schema, last, true)
+            {
                 self.columns_for_relation(
                     schema_name,
                     schema_node.fetched_at,
@@ -981,7 +1596,7 @@ impl<'a> Builder<'a> {
         } else if !relation_place
             && parts.len() == 1
             && let Some((schema_name, schema_node, name, relation)) =
-                self.relation(default_schema, last)
+                self.relation(default_schema, last, true)
         {
             self.columns_for_relation(schema_name, schema_node.fetched_at, name, relation, |_| {
                 None
@@ -989,90 +1604,264 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The columns of the relations of the statement.
+    fn resolve_statement_named(
+        &mut self,
+        source: &'a Source,
+        visible_ctes: &[usize],
+        default_schema: &str,
+        resolved: &mut Vec<ResolvedSource<'a>>,
+        seen_catalog: &mut Vec<(&'a String, &'a String, &'a str)>,
+        seen_virtual: &mut Vec<&'a str>,
+    ) {
+        if source.schema.is_none()
+            && let Some(cte_id) = self.find_cte(visible_ctes, &source.name)
+        {
+            let qualifier = source.qualifier();
+            if seen_virtual
+                .iter()
+                .any(|known| same_ident(known, qualifier, self.database_type))
+            {
+                return;
+            }
+            seen_virtual.push(qualifier);
+            let mut visiting = Vec::new();
+            let (columns, _) = self.resolve_cte(cte_id, default_schema, &mut visiting, true);
+            resolved.push(ResolvedSource::Virtual { qualifier, columns });
+            return;
+        }
+        let schema = source.schema.as_deref().unwrap_or(default_schema);
+        let Some((schema_name, schema_node, name, relation)) =
+            self.relation(schema, &source.name, true)
+        else {
+            return;
+        };
+        // A subquery can name the same relation with the same
+        // qualifier. Its columns show once. Postgres names are already
+        // folded, and keep the case of their quotes.
+        let key = (schema_name, name, source.qualifier());
+        let postgres = self.database_type == DatabaseType::Postgres;
+        if seen_catalog.iter().any(|known| {
+            known.0 == key.0
+                && known.1 == key.1
+                && if postgres {
+                    known.2 == key.2
+                } else {
+                    known.2.eq_ignore_ascii_case(key.2)
+                }
+        }) {
+            return;
+        }
+        seen_catalog.push(key);
+        resolved.push(ResolvedSource::Catalog {
+            qualifier: source.qualifier(),
+            schema_name,
+            schema_fetched: schema_node.fetched_at,
+            name,
+            relation,
+        });
+    }
+
+    fn resolve_statement_subquery(
+        &mut self,
+        sub: &'a VirtualRelation,
+        default_schema: &str,
+        resolved: &mut Vec<ResolvedSource<'a>>,
+        seen_virtual: &mut Vec<&'a str>,
+    ) {
+        let qualifier = sub.name.as_str();
+        if seen_virtual
+            .iter()
+            .any(|known| same_ident(known, qualifier, self.database_type))
+        {
+            return;
+        }
+        seen_virtual.push(qualifier);
+        let mut visiting = Vec::new();
+        let (columns, _) = self.resolve_virtual(sub, default_schema, &mut visiting, true);
+        resolved.push(ResolvedSource::Virtual { qualifier, columns });
+    }
+
+    /// The columns of the relations, CTEs, and derived subqueries of the
+    /// active query block (plus outer sources for correlated subqueries).
     fn statement_columns(&mut self, default_schema: &str) {
         let request = self.request;
-        let mut resolved: Vec<(
-            &'a Source,
-            &'a String,
-            Option<u64>,
-            &'a String,
-            &'a Relation,
-        )> = Vec::new();
-        let mut seen: Vec<(&'a String, &'a String, &'a str)> = Vec::new();
-        for source in &request.sources {
-            let schema = source.schema.as_deref().unwrap_or(default_schema);
-            let Some((schema_name, schema_node, name, relation)) =
-                self.relation(schema, &source.name)
-            else {
-                continue;
-            };
-            // A subquery can name the same relation with the same
-            // qualifier. Its columns show once. Postgres names are already
-            // folded, and keep the case of their quotes.
-            let key = (schema_name, name, source.qualifier());
-            let postgres = self.database_type == DatabaseType::Postgres;
-            if seen.iter().any(|known| {
-                known.0 == key.0
-                    && known.1 == key.1
-                    && if postgres {
-                        known.2 == key.2
-                    } else {
-                        known.2.eq_ignore_ascii_case(key.2)
-                    }
-            }) {
-                continue;
+        let mut resolved: Vec<ResolvedSource<'a>> = Vec::new();
+        let mut seen_catalog: Vec<(&'a String, &'a String, &'a str)> = Vec::new();
+        let mut seen_virtual: Vec<&'a str> = Vec::new();
+
+        if request.scope_order.is_empty() {
+            for source in &request.sources {
+                self.resolve_statement_named(
+                    source,
+                    &request.visible_ctes,
+                    default_schema,
+                    &mut resolved,
+                    &mut seen_catalog,
+                    &mut seen_virtual,
+                );
             }
-            seen.push(key);
-            resolved.push((source, schema_name, schema_node.fetched_at, name, relation));
+            for sub in &request.subqueries {
+                self.resolve_statement_subquery(
+                    sub,
+                    default_schema,
+                    &mut resolved,
+                    &mut seen_virtual,
+                );
+            }
+        } else {
+            for &entry in &request.scope_order {
+                match entry {
+                    ScopeSource::Named(i) => {
+                        if let Some(source) = request.sources.get(i) {
+                            self.resolve_statement_named(
+                                source,
+                                &request.visible_ctes,
+                                default_schema,
+                                &mut resolved,
+                                &mut seen_catalog,
+                                &mut seen_virtual,
+                            );
+                        }
+                    }
+                    ScopeSource::Subquery(i) => {
+                        if let Some(sub) = request.subqueries.get(i) {
+                            self.resolve_statement_subquery(
+                                sub,
+                                default_schema,
+                                &mut resolved,
+                                &mut seen_virtual,
+                            );
+                        }
+                    }
+                }
+            }
         }
+        // Include outer sources from correlated enclosing queries, each using
+        // its own defining CTE scope.
+        for outer in &request.outer_sources {
+            self.resolve_statement_named(
+                &outer.source,
+                &outer.visible_ctes,
+                default_schema,
+                &mut resolved,
+                &mut seen_catalog,
+                &mut seen_virtual,
+            );
+        }
+        for sub in &request.outer_subqueries {
+            self.resolve_statement_subquery(sub, default_schema, &mut resolved, &mut seen_virtual);
+        }
+
         // For each column name, without regard to ASCII letter case: the
         // first source that has it, and whether another source has it too.
-        // A source has each of its own columns, so a column is shared when
-        // more than one source has it.
-        let mut owners: HashMap<NoCase<'a>, (usize, bool)> = HashMap::new();
+        let mut owners: HashMap<NoCase<'_>, (usize, bool)> = HashMap::new();
         if resolved.len() > 1 {
             let filter_wanted = !self.wanted.is_empty();
-            for (index, (_, _, _, _, relation)) in resolved.iter().enumerate() {
-                let Some(columns) = relation.columns.as_deref() else {
-                    continue;
-                };
-                for column in columns {
-                    if filter_wanted
-                        && tier_for(&column.name, &self.wanted, self.wanted_ascii.as_deref(), 2)
-                            .is_none()
-                    {
-                        continue;
+            for (index, source) in resolved.iter().enumerate() {
+                match source {
+                    ResolvedSource::Catalog { relation, .. } => {
+                        let Some(columns) = relation.columns.as_deref() else {
+                            continue;
+                        };
+                        for column in columns {
+                            if filter_wanted
+                                && tier_for(
+                                    &column.name,
+                                    &self.wanted,
+                                    self.wanted_ascii.as_deref(),
+                                    2,
+                                )
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            owners
+                                .entry(NoCase(&column.name))
+                                .and_modify(|(first, shared)| *shared |= *first != index)
+                                .or_insert((index, false));
+                        }
                     }
-                    owners
-                        .entry(NoCase(&column.name))
-                        .and_modify(|(first, shared)| *shared |= *first != index)
-                        .or_insert((index, false));
+                    ResolvedSource::Virtual { columns, .. } => {
+                        for column in columns {
+                            if filter_wanted
+                                && tier_for(
+                                    &column.name,
+                                    &self.wanted,
+                                    self.wanted_ascii.as_deref(),
+                                    2,
+                                )
+                                .is_none()
+                            {
+                                continue;
+                            }
+                            owners
+                                .entry(NoCase(&column.name))
+                                .and_modify(|(first, shared)| *shared |= *first != index)
+                                .or_insert((index, false));
+                        }
+                    }
                 }
             }
         }
-        let shared = |column: &str| {
-            owners
-                .get(&NoCase(column))
-                .is_some_and(|(_, shared)| *shared)
-        };
         let several = resolved.len() > 1;
-        for (source, schema_name, schema_fetched, name, relation) in &resolved {
-            let qualifier = source.qualifier();
-            self.columns_for_relation(schema_name, *schema_fetched, name, relation, |column| {
-                if shared(column) {
-                    Some(Qualify::Prefix(qualifier))
-                } else if several {
-                    Some(Qualify::Tag(qualifier))
-                } else {
-                    None
+        // Collect owned keys into an O(1) lookup set to release borrow of
+        // `resolved` before consuming `Virtual { columns }`.
+        let shared_names: HashSet<String> = owners
+            .into_iter()
+            .filter_map(|(name, (_, is_shared))| is_shared.then(|| name.0.to_ascii_lowercase()))
+            .collect();
+        let is_shared = |column: &str| {
+            if shared_names.is_empty() {
+                false
+            } else if column.bytes().all(|b| !b.is_ascii_uppercase()) {
+                shared_names.contains(column)
+            } else {
+                shared_names.contains(&column.to_ascii_lowercase())
+            }
+        };
+        for source in resolved {
+            match source {
+                ResolvedSource::Catalog {
+                    qualifier,
+                    schema_name,
+                    schema_fetched,
+                    name,
+                    relation,
+                } => {
+                    self.columns_for_relation(
+                        schema_name,
+                        schema_fetched,
+                        name,
+                        relation,
+                        |column| {
+                            if is_shared(column) {
+                                Some(Qualify::Prefix(qualifier))
+                            } else if several {
+                                Some(Qualify::Tag(qualifier))
+                            } else {
+                                None
+                            }
+                        },
+                    );
                 }
-            });
+                ResolvedSource::Virtual { qualifier, columns } => {
+                    self.push_virtual_columns(columns, |column| {
+                        if is_shared(column) {
+                            Some(Qualify::Prefix(qualifier))
+                        } else if several {
+                            Some(Qualify::Tag(qualifier))
+                        } else {
+                            None
+                        }
+                    });
+                }
+            }
         }
     }
 
     fn columns(&mut self, schema: &str, relation: &str, qualifier: Option<Qualify<'a>>) {
-        let Some((schema_name, schema_node, name, node)) = self.relation(schema, relation) else {
+        let Some((schema_name, schema_node, name, node)) = self.relation(schema, relation, true)
+        else {
             return;
         };
         self.columns_for_relation(schema_name, schema_node.fetched_at, name, node, |_| {
@@ -1130,10 +1919,11 @@ impl<'a> Builder<'a> {
                 _ => None,
             })
             .collect();
-        if !empty.is_empty() {
+        if !empty.is_empty()
+            && let Some(catalog) = self.catalog
+        {
             empty.sort_unstable();
             let later = std::mem::take(&mut self.completion.stale);
-            let catalog = self.catalog;
             for (_, name) in empty {
                 if let Some(node) = catalog.schemas.get(name) {
                     self.mark_stale(name, node.fetched_at);
@@ -1147,10 +1937,11 @@ impl<'a> Builder<'a> {
         }
         let prefix = &self.request.prefix;
         let database_type = self.database_type;
+        let keyword_case = self.keyword_case;
         self.completion.items = self
             .candidates
             .iter()
-            .map(|(_, candidate)| candidate.item(prefix, database_type))
+            .map(|(_, candidate)| candidate.item(prefix, database_type, keyword_case))
             .collect();
         // A stale schema matters only when the list shows names from it,
         // or shows that it is empty.

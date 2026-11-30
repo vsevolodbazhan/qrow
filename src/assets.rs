@@ -36,7 +36,8 @@ const STATUS_BAR_ICONS: [&str; 5] = [
 // toolbar uses `Trash` for Clear. The Connections search uses `ListFilter`.
 // The conversation list toggle uses `List`. The status bar Updates button uses
 // `CircleFadingArrowUp`. The Shortcuts settings page uses `Keyboard` for
-// Find by keys.
+// Find by keys. SQL autocomplete uses `Layers` for CTEs, `SquareFunction` for
+// functions, and `Code` for keywords.
 gpui_kit::assets::icon_assets!(
     QrowIconAssets,
     [
@@ -65,6 +66,9 @@ gpui_kit::assets::icon_assets!(
         List,
         CircleFadingArrowUp,
         Keyboard,
+        Layers,
+        SquareFunction,
+        Code,
     ]
 );
 
@@ -200,5 +204,21 @@ mod tests {
     #[test]
     fn the_paste_sign_in_icon_is_available() {
         assert!(Assets.load(CLIPBOARD_PASTE_ICON).unwrap().is_some());
+    }
+
+    #[test]
+    fn sql_completion_icons_are_embedded_and_listed() {
+        use gpui_kit::assets::IconName;
+
+        let listed = Assets.list("icons/").unwrap();
+        for icon in [IconName::Layers, IconName::SquareFunction, IconName::Code] {
+            let path = icon.path();
+            let bytes = Assets
+                .load(&path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{path} is missing"));
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
+            assert!(listed.contains(&path), "{path} not listed");
+        }
     }
 }
