@@ -1132,3 +1132,59 @@ fn smooth_palette_glides_the_selection_and_fades_out_on_escape(cx: &mut TestAppC
     cx.executor().advance_clock(Duration::from_millis(400));
     app.wait_gone(cx, "command-palette");
 }
+
+#[gpui_kit::test]
+fn smooth_palette_keeps_the_highlight_on_the_last_row_after_a_scroll(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let rivendell = offline_profile("Rivendell");
+    let mut catalog = Catalog::new(&rivendell);
+    catalog.apply_schemas(vec!["avia".into()], &CatalogSettings::default(), 1);
+    catalog.apply_relations(
+        "avia",
+        None,
+        (0..30)
+            .map(|ix| RelationEntry {
+                name: format!("leg_{ix:02}"),
+                kind: RelationKind::Table,
+                comment: None,
+            })
+            .collect(),
+        1,
+    );
+    storage::save_catalog(
+        &storage::catalog_cache_path(dir.path(), rivendell.id),
+        &catalog,
+    )
+    .unwrap();
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(rivendell.id))],
+        profiles: vec![rivendell],
+        ..Workspace::default()
+    };
+    workspace.settings.smooth_transitions = true;
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+    cx.update(|cx| cx.set_reduce_motion(false));
+    cx.simulate_window_resize(
+        app.window,
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(360.)),
+    );
+
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "leg_");
+    app.wait_until(cx, "results", TIMEOUT, |window, _| {
+        palette_options(window).len() > 1
+    });
+    for _ in 0..29 {
+        app.press(cx, "down");
+    }
+    cx.executor().advance_clock(Duration::from_millis(400));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        let list = bounds_of(window, "command-list-container");
+        let highlight = bounds_of(window, "command-selection");
+        let row = selected_row_bounds(window).expect("a selected row");
+        assert_eq!(highlight.top(), row.top(), "{highlight:?} on {row:?}");
+        assert!(row.bottom() <= list.bottom(), "{row:?} in {list:?}");
+    });
+}

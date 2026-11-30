@@ -1,6 +1,6 @@
 use gpui_base::TestSupportExt as _;
 use gpui_base::motion::{Transition, transition};
-use std::{rc::Rc, time::Instant};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use gpui::{
     AbsoluteLength, AnyElement, App, AppContext as _, AvailableSpace, Context, Entity, FocusHandle,
@@ -142,6 +142,9 @@ pub struct CommandState {
     results_arrived: Option<Instant>,
     /// Whether the last frame drew the gliding highlight.
     had_highlight: bool,
+    /// The height of the list after the last layout. A short window can make
+    /// it less than the height that the list asks for.
+    viewport_height: Rc<Cell<Option<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -173,6 +176,7 @@ impl CommandState {
             shown_revision: 0,
             results_arrived: None,
             had_highlight: false,
+            viewport_height: Rc::new(Cell::new(None)),
             _subscriptions,
         }
     }
@@ -946,7 +950,11 @@ impl Render for CommandState {
         // The list clamps a scroll past its ends only when it lays out its
         // rows, after this render. The highlight uses the clamped offset.
         let scroll_top = {
-            let viewport = list_height.unwrap_or(content_height);
+            let viewport = self
+                .viewport_height
+                .get()
+                .or(list_height)
+                .unwrap_or(content_height);
             let lowest = (viewport - content_height).min(px(0.));
             self.scroll_handle
                 .base_handle()
@@ -1015,7 +1023,16 @@ impl Render for CommandState {
                     .when(rows_count == 0, |this| this.p_1())
                     .on_prepaint({
                         let measure_state = command_state.clone();
+                        let viewport_height = self.viewport_height.clone();
                         move |bounds, window, cx| {
+                            // The highlight clamps the scroll offset with the
+                            // laid-out height. A new height draws again.
+                            if viewport_height.replace(Some(bounds.size.height))
+                                != Some(bounds.size.height)
+                                && smooth
+                            {
+                                measure_state.update(cx, |_, cx| cx.notify());
+                            }
 
                             measure_state.update(cx, |state, cx| {
                                 // The list's `p_1` is one quarter rem on each
