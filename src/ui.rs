@@ -30,6 +30,7 @@ mod shortcuts;
 mod shortcuts_page;
 mod sign_in_view;
 mod sql_completion;
+mod sql_definition;
 mod sql_files;
 mod status_dot;
 mod status_tooltip;
@@ -143,7 +144,9 @@ actions!(
         RevealWorkspaceFolder,
         SubmitWorkspaceName,
         OpenQuickJump,
-        OpenCommandPalette
+        OpenCommandPalette,
+        GoToDefinition,
+        ShowDbtDetails
     ]
 );
 #[derive(Action, Clone, PartialEq, Eq)]
@@ -916,6 +919,17 @@ pub struct Qrow {
     /// for suggestions, so that a cursor move or an edit does not read the
     /// whole SQL again.
     completion_statements: Option<(Uuid, crate::completion::Statements)>,
+    /// A Go to Definition that waits for the metadata cache to load.
+    pending_definition: Option<sql_definition::PendingDefinition>,
+    /// The dbt details box of the table or column under the pointer.
+    sql_hover: Option<sql_definition::SqlHover>,
+    /// Changes when the box closes, so that a box that waits for its delay
+    /// does not show after a key, a click, or a scroll.
+    sql_hover_generation: u64,
+    /// The names of the active editor that open dbt details.
+    definition_marks: std::cell::RefCell<Option<sql_definition::DefinitionMarks>>,
+    /// The statements of the editor text that Go to Definition last read.
+    definition_statements: std::cell::RefCell<Option<(Uuid, crate::completion::Statements)>>,
     store: Option<storage::DataStore>,
     settings_saver: Option<storage::SettingsSaver>,
     last_saved_settings: Option<Settings>,
@@ -1317,6 +1331,11 @@ impl Qrow {
             completion: None,
             completion_reads: std::collections::HashMap::new(),
             completion_statements: None,
+            pending_definition: None,
+            sql_hover: None,
+            sql_hover_generation: 0,
+            definition_statements: std::cell::RefCell::new(None),
+            definition_marks: std::cell::RefCell::new(None),
             store,
             settings_saver,
             last_saved_settings,
@@ -1470,6 +1489,7 @@ impl Qrow {
                 .placeholder(shortcuts::run_hint(cx))
                 .default_value(saved.sql.clone())
         });
+        self.install_definitions(&input, tab_id, cx);
         let subscription = cx.subscribe(&input, move |this, _, event, cx| {
             if matches!(event, InputEvent::Blur) {
                 this.close_completion(cx);
@@ -2064,10 +2084,16 @@ impl Qrow {
             if self.completion.is_some() {
                 self.update_completion(sql_completion::Trigger::Metadata, cx);
             }
+            if self.pending_definition.is_some() {
+                self.follow_pending_definition(window, cx);
+            }
         }
         self.sync_dbt();
         let dbt_changed = self.drain_dbt(cx);
         changed |= dbt_changed;
+        if catalog_changed || dbt_changed {
+            self.forget_dbt_marks();
+        }
         if (catalog_changed || dbt_changed) && self.palette.is_some() {
             self.refresh_open_palette(cx);
         }

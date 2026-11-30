@@ -106,6 +106,27 @@ impl InputBaseState<EditorMode> {
         });
     }
 
+    /// Qrow patch: Cmd-hover follows the modifier, not only the pointer.
+    /// Pressing it over a symbol underlines the symbol, and releasing it
+    /// removes the underline, without a pointer move.
+    pub(crate) fn handle_hover_definition_modifiers(
+        &mut self,
+        offset: Option<usize>,
+        event: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers.secondary() && !event.modifiers.alt {
+            if let Some(offset) = offset {
+                self.handle_hover_definition(offset, window, cx);
+            }
+        } else {
+            // A request that has not answered yet must not underline later.
+            self.extras.lsp._hover_task = Task::ready(Ok(()));
+            self.extras.hover_definition.clear();
+        }
+    }
+
     pub(crate) fn on_action_go_to_definition(
         &mut self,
         _: &GoToDefinition,
@@ -203,7 +224,13 @@ impl InputBaseState<EditorMode> {
             return None;
         };
 
-        let mut highlight_style = editor.editor_style.highlight_styles.style("link_text")?;
+        // Qrow patch: a theme without a `link_text` style still underlines
+        // the symbol, in the color of its text.
+        let mut highlight_style = editor
+            .editor_style
+            .highlight_styles
+            .style("link_text")
+            .unwrap_or_default();
 
         highlight_style.underline = Some(UnderlineStyle {
             thickness: px(1.),

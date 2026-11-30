@@ -1258,6 +1258,8 @@ impl Qrow {
             .on_action(cx.listener(Self::run))
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::toggle_comment))
+            .on_action(cx.listener(Self::go_to_definition))
+            .on_action(cx.listener(Self::show_dbt_details_at_cursor))
             .on_action(cx.listener(|this, _: &RunAndExport, window, cx| {
                 if this.notify_unavailable("run_and_export", window, cx) {
                     return;
@@ -1513,6 +1515,7 @@ impl Qrow {
                     }),
             )
             .children(self.completion_overlay(window, cx))
+            .children(self.sql_hover_overlay(window, cx))
             .when_some(self.menu.as_ref(), |el, menu| {
                 el.child(
                     deferred(
@@ -1641,6 +1644,23 @@ impl Render for Qrow {
                         // GPUI Kit's Editor has no ID setter; tests find the
                         // editor through its container.
                         self.completion_keys(div().id("sql-editor"), cx)
+                            // The dbt details box of a hovered name closes
+                            // when the pointer leaves the editor, and on a
+                            // key, a click, or a scroll.
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !hovered {
+                                    this.close_sql_hover(cx);
+                                }
+                            }))
+                            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
+                                this.close_sql_hover(cx);
+                            }))
+                            .capture_any_mouse_down(cx.listener(
+                                |this, _: &MouseDownEvent, _, cx| this.close_sql_hover(cx),
+                            ))
+                            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
+                                this.close_sql_hover(cx);
+                            }))
                             .overflow_hidden()
                             .key_context("SqlEditor")
                             .test_support()
@@ -1650,11 +1670,13 @@ impl Render for Qrow {
                             .min_h_0()
                             .min_w_0()
                             .line_height(relative(self.settings.editor_line_height))
+                            .relative()
                             .child(
                                 div().opacity(editor_content.opacity()).size_full().child(
                                     changed_view(self.sql_editor_view.clone().into(), window),
                                 ),
-                            ),
+                            )
+                            .child(self.dbt_marks_overlay(cx)),
                     )
                     .when(results_settled, |el| el.child(self.splitter(false, cx)))
                     .when(!results_settled, |el| {
@@ -1764,14 +1786,20 @@ impl Qrow {
 
     /// The SQL editor of the active tab.
     pub(super) fn sql_editor(&self, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
+        let has_dbt = self.tabs[self.active]
+            .saved
+            .profile
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
+            .is_some_and(|profile| profile.dbt.is_some());
         Editor::new(&self.tabs[self.active].input)
             .smooth_caret(self.settings.editor_smooth_caret)
             .smooth_scrolling(self.settings.editor_smooth_scrolling)
             .appearance(false)
-            .context_menu_with_capabilities(|_, capabilities, _, cx| {
+            .context_menu_with_capabilities(move |_, capabilities, _, cx| {
                 gpui_kit::component::native_menu::NativeMenu::from(format_sql::editor_menu(
                     capabilities,
                     cx.read_from_clipboard().is_some(),
+                    has_dbt,
                 ))
             })
             .font_family(self.settings.editor_font_family.clone())

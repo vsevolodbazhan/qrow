@@ -159,3 +159,25 @@ as one unit.
   `set_value`, `replace_all`, undo/redo, and IME edits, and stays unchanged on
   cursor moves and caret blinks. Qrow uses it to skip repeated O(N) text
   comparisons and re-indexing in statement highlighting and SQL autocomplete.
+- `src/input/base/state.rs`, `src/input/base/kind.rs`, `src/input/editor/mod.rs`,
+  and `src/input/editor/lsp/definitions.rs`: the Cmd-hover of go-to-definition
+  follows the modifier key. Pressing Cmd (Ctrl) over a symbol asks the
+  definition provider and underlines the symbol without a pointer move.
+  Releasing the key removes the underline and cancels a request that has not
+  answered. Before, only a pointer move changed the underline, so it stayed
+  after the key was up and a later Cmd-click still followed it. The modifier
+  event reaches the editor only while it has the keyboard focus. The Qrow UI
+  test `definition::hover::the_modifier_alone_underlines_and_a_click_follows`
+  checks the press, the click, and the release.
+- `src/input/editor/lsp/definitions.rs`: a theme without a `link_text` syntax
+  style still underlines the Cmd-hovered symbol, in the color of its text.
+  Before, such a theme drew no underline at all. Qrow's One Dark and CM
+  Twilight themes now have a `link_text` style; the fallback covers other
+  themes. Painted styles cannot be read in tests, so check them on screen.
+- `src/input/base/state.rs`: a pointer move or a modifier key counts as over
+  the input when it is inside the visible input. Before, the check used the
+  text bounds, whose origin moves up with the scroll while their height stays
+  the visible height. A scrolled editor then took no hover over its visible
+  lines: no Cmd-hover underline, no Cmd-click, and no hover box. The Qrow UI
+  test `definition::a_secondary_click_works_at_the_end_of_a_long_trino_tab`
+  checks a scrolled editor.

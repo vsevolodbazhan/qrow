@@ -408,6 +408,71 @@ Limitations:
   expressions in common table expressions and subqueries.
 - The list shows at most 200 items. Type more characters to find others.
 
+## Go to definition
+
+Go to Definition shows where a name in the SQL editor comes from. Do one of
+these:
+
+- Put the cursor on a name and press **F12**.
+- Hold **⌘** (**Ctrl** on Linux and Windows) and click a name. While you hold
+  the key, the name under the pointer is underlined when it has a definition.
+- Right-click a name and select **Go to definition**.
+
+Each part of a dotted name has its own definition. In
+`avia.bookings.amount`, `avia` goes to the schema, `bookings` goes to the
+table, and `amount` goes to the column. An alias goes to its table.
+
+- A table or view that a dbt model, seed, snapshot, or source builds, or a
+  column of it: the **Show dbt details** sheet opens, as from Quick Jump. For
+  a column, the **Columns** part opens, scrolls to the column, and shows it
+  with a highlight.
+- Another schema, table, view, or column of the
+  [metadata copy](connections.md#browse-schemas): the Connections sidebar
+  opens if it is hidden. The tree expands to the row, selects it, and scrolls
+  it into view.
+- A common table expression, a subquery alias, or one of their columns: the
+  editor selects the name where the statement declares it. A column that
+  comes from `*` goes to the column of its table.
+- A column without a table name that more than one table of the statement
+  has: a list of these tables opens below the name. Select a table, or press
+  **Escape** to close the list.
+
+If the metadata copy does not have the columns of the table, the tree selects
+the table and reads its columns. If the copy does not have the tables of the
+schema, the tree selects the schema and reads its tables. For a name that the
+copy does not have, a notice tells you to refresh the metadata. Go to
+Definition does not read metadata while you hold ⌘.
+
+If the connection has a [dbt project](connections.md#attach-a-dbt-project),
+a faint dashed line in the text color marks each table that a dbt resource
+builds, and each column of such a table. A click with ⌘ on such a name opens
+its dbt details. The editor marks names in SQL up to 64 KB.
+
+Point to a table or column that a dbt resource builds. After a short pause, a
+box below the name shows the start of its dbt description, as the details box
+of the suggestions does. A name without a dbt description shows no box. The
+box closes when the pointer moves away, and on a key, a click, or a scroll.
+
+To open the dbt details of any table or column, put the cursor on it and press
+**⌥F12** (**Alt+F12** on Linux
+and Windows). You can also right-click it and select **Show dbt details**.
+The **Show dbt details** sheet opens for the dbt model, seed, snapshot, or
+source that builds the table. For a column, the **Columns** part opens and
+scrolls to the column. A column that more than one table of the statement has
+opens a list of the tables that have a dbt resource.
+
+To change the shortcuts, open **Settings → Shortcuts** and find **Go to
+Definition** and **Show dbt Details** in the Editor group.
+
+Limitations:
+
+- Go to Definition does not go to functions, to columns of table functions,
+  or to a `SELECT` alias from `ORDER BY`.
+- After the tree reads the columns of a table, it selects the table, not the
+  column. Press **F12** again to select the column.
+- When the editor does not have the keyboard focus, the underline shows only
+  after you move the pointer.
+
 ## Syntax
 
 The editor highlights SQL syntax and the full width of the active line. SQL

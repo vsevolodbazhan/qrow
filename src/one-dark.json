@@ -139,6 +139,9 @@
       },
       "comment.doc": {
         "color": "#7f899b"
+      },
+      "link_text": {
+        "color": "#61afef"
       }
     }
   }

@@ -18,6 +18,7 @@ mod composer_motion;
 mod connection_sharing;
 mod connections;
 mod dbt;
+mod definition;
 use qrow_test_support::dbt_manifest;
 mod dialogs;
 mod editor_menu;

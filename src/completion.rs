@@ -13,9 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
+mod definition;
 mod dialect;
 mod scope;
 mod statements;
+pub use definition::{Choice, Definition, LocalKind, Target, definitions};
 pub use scope::{
     Clause, ClauseContext, ColumnOrigin, OuterSource, Projection, ScopeSource, SourceRef,
     VirtualKind, VirtualRelation,
@@ -359,6 +361,21 @@ impl Token<'_> {
 /// changes, keep a [`Statements`] instead.
 pub fn request(sql: &str, offset: usize, database_type: DatabaseType) -> Option<Request> {
     Statements::new(database_type).request(sql, offset)
+}
+
+/// What the name at byte `offset` of `sql` refers to, or `None` when the
+/// cursor is not on a name that resolves. `catalog` is the cached metadata
+/// of the connection, and `default_schema` the schema of names without a
+/// schema. To read many definitions of an editor text that changes, keep a
+/// [`Statements`] instead.
+pub fn definition(
+    sql: &str,
+    offset: usize,
+    database_type: DatabaseType,
+    catalog: Option<&Catalog>,
+    default_schema: &str,
+) -> Option<Definition> {
+    Statements::new(database_type).definition(sql, offset, catalog, default_schema)
 }
 
 /// The request at `offset` in `statement`, the statement at the cursor.
@@ -1210,7 +1227,7 @@ impl<'a> Builder<'a> {
                         break;
                     }
                 }
-                Projection::Column { name, origin } => {
+                Projection::Column { name, origin, .. } => {
                     let meta = origin.as_ref().and_then(|origin| {
                         let (found, cycle) = self.lookup_origin_column(
                             origin,

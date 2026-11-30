@@ -8,6 +8,7 @@
 use super::{CLAUSE_WORDS, NOT_ALIAS, RESERVED, Source, Token, is_sorted_word, is_word};
 use crate::model::DatabaseType;
 use crate::sql::{Kind, name_part};
+use std::ops::Range;
 
 /// Whether a virtual relation comes from a CTE or a derived subquery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +38,9 @@ pub enum Projection {
     Column {
         name: String,
         origin: Option<ColumnOrigin>,
+        /// The name token in the SQL: the alias, or the last part of the
+        /// column reference.
+        range: Option<Range<usize>>,
     },
     /// An unnamed expression (such as `1` or `a + b`) kept as a positional
     /// slot for explicit CTE column lists (`WITH c (x, y) AS (SELECT 1, col)`).
@@ -58,8 +62,12 @@ pub enum SourceRef {
 pub struct VirtualRelation {
     pub name: String,
     pub kind: VirtualKind,
+    /// The CTE name or the subquery alias token in the SQL.
+    pub name_range: Option<Range<usize>>,
     /// Explicit column names from `WITH cte (a, b) AS (...)`, if present.
     pub explicit_columns: Option<Vec<String>>,
+    /// The tokens of `explicit_columns` in the SQL, in the same order.
+    pub explicit_ranges: Vec<Range<usize>>,
     /// Projected items from the first branch of the query body.
     pub projections: Vec<Projection>,
     /// Sources in the first branch's `FROM`/`JOIN` clause.
@@ -68,6 +76,9 @@ pub struct VirtualRelation {
     pub visible_ctes: Vec<usize>,
     /// Derived subqueries referenced by `sources`.
     pub subqueries: Vec<VirtualRelation>,
+    /// For a subquery of an enclosing query block, as
+    /// [`OuterSource::level`] gives it. 0 elsewhere.
+    pub outer_level: usize,
 }
 
 /// One source in the cursor's active scope, preserving `FROM`/`JOIN` order.
@@ -132,6 +143,9 @@ pub enum ClauseContext {
 pub struct OuterSource {
     pub source: Source,
     pub visible_ctes: Vec<usize>,
+    /// How many query blocks out the source is: 0 for the block right
+    /// around the subquery at the cursor.
+    pub level: usize,
 }
 
 /// Full scope analysis of one SQL statement at a cursor offset.
@@ -599,9 +613,11 @@ impl<'a> Analyzer<'a> {
             if tok.kind == Kind::Plain && is_sorted_word(tok.text, &RESERVED) {
                 break;
             }
+            let name_range = tok.range.clone();
             pos += 1;
             // Optional explicit column list `(col1, col2, ...)`.
             let mut explicit_columns = None;
+            let mut explicit_ranges = Vec::new();
             if pos < end
                 && self.significant[pos].kind == Kind::Plain
                 && self.significant[pos].text == "("
@@ -620,6 +636,7 @@ impl<'a> Analyzer<'a> {
                     }
                     if let Some(col) = name_part(ctok.text, ctok.kind, self.database_type) {
                         cols.push(col);
+                        explicit_ranges.push(ctok.range.clone());
                     }
                     cpos += 1;
                 }
@@ -667,11 +684,14 @@ impl<'a> Analyzer<'a> {
             self.ctes.push(VirtualRelation {
                 name: name.clone(),
                 kind: VirtualKind::Cte,
+                name_range: Some(name_range.clone()),
                 explicit_columns: explicit_columns.clone(),
+                explicit_ranges: explicit_ranges.clone(),
                 projections: Vec::new(),
                 sources: Vec::new(),
                 visible_ctes: body_visible.clone(),
                 subqueries: Vec::new(),
+                outer_level: 0,
             });
 
             if track_cursor && self.active.is_none() && self.paren_contains_cursor(open, close_opt)
@@ -689,7 +709,7 @@ impl<'a> Analyzer<'a> {
             // Always extract the CTE's projection so later CTEs and the main
             // query can complete its columns (and recursive self-references can
             // use the anchor branch).
-            let extracted = self.extract_virtual_body(
+            let mut extracted = self.extract_virtual_body(
                 name,
                 VirtualKind::Cte,
                 explicit_columns,
@@ -697,6 +717,8 @@ impl<'a> Analyzer<'a> {
                 body_end,
                 &body_visible,
             );
+            extracted.name_range = Some(name_range);
+            extracted.explicit_ranges = explicit_ranges;
             self.ctes[cte_id] = extracted;
             visible.push(cte_id);
 
@@ -931,11 +953,20 @@ impl<'a> Analyzer<'a> {
                 .map(|source| OuterSource {
                     source,
                     visible_ctes: visible.to_vec(),
+                    level: 0,
                 })
                 .collect();
-            next_outer_sources.extend(outer_sources.iter().cloned());
+            next_outer_sources.extend(outer_sources.iter().cloned().map(|outer| OuterSource {
+                level: outer.level + 1,
+                ..outer
+            }));
             let mut next_outer_subqueries = subqueries.clone();
-            next_outer_subqueries.extend(outer_subqueries.iter().cloned());
+            next_outer_subqueries.extend(outer_subqueries.iter().cloned().map(|sub| {
+                VirtualRelation {
+                    outer_level: sub.outer_level + 1,
+                    ..sub
+                }
+            }));
             for (open, close_opt) in nested_cursor_parens {
                 let close = close_opt.unwrap_or(end);
                 if self.descend_expression_paren(
@@ -1086,6 +1117,7 @@ impl<'a> Analyzer<'a> {
                                 .map(|source| OuterSource {
                                     source,
                                     visible_ctes: visible.to_vec(),
+                                    level: 0,
                                 })
                                 .collect()
                         } else {
@@ -1108,7 +1140,9 @@ impl<'a> Analyzer<'a> {
                     index = close_opt.map_or(end, |c| c + 1);
                     let alias = self.parse_optional_alias(&mut index, end);
                     if let Some(alias) = alias {
-                        let extracted = self.extract_virtual_body(
+                        // The alias is the token before `index`.
+                        let alias_range = self.significant[index - 1].range.clone();
+                        let mut extracted = self.extract_virtual_body(
                             alias,
                             VirtualKind::Subquery,
                             None,
@@ -1116,6 +1150,7 @@ impl<'a> Analyzer<'a> {
                             close,
                             visible,
                         );
+                        extracted.name_range = Some(alias_range);
                         let sub_id = subqueries.len();
                         subqueries.push(extracted);
                         scope_order.push(ScopeSource::Subquery(sub_id));
@@ -1249,11 +1284,14 @@ impl<'a> Analyzer<'a> {
         VirtualRelation {
             name,
             kind,
+            name_range: None,
             explicit_columns,
+            explicit_ranges: Vec::new(),
             projections,
             sources,
             visible_ctes: body_visible,
             subqueries,
+            outer_level: 0,
         }
     }
 
@@ -1396,6 +1434,7 @@ impl<'a> Analyzer<'a> {
             return Some(Projection::Column {
                 name: alias,
                 origin,
+                range: Some(slice[slice.len() - 1].range.clone()),
             });
         }
 
@@ -1404,6 +1443,7 @@ impl<'a> Analyzer<'a> {
             return Some(Projection::Column {
                 name: origin.column.clone(),
                 origin: Some(origin),
+                range: Some(slice[slice.len() - 1].range.clone()),
             });
         }
 
@@ -1429,6 +1469,7 @@ impl<'a> Analyzer<'a> {
                 return Some(Projection::Column {
                     name: alias,
                     origin,
+                    range: Some(last.range.clone()),
                 });
             }
         }
