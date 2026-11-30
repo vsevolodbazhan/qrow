@@ -647,4 +647,25 @@ fn palette_preserves_text_field_focus_and_excludes_disabled_shared_catalogs(
             search_val.is_empty() && app.saved().tabs[0].sql == "SELECT 42"
         },
     );
+
+    // Scope::Grid command (Select All Cells) must not leak generic SelectAll
+    // into the SQL editor when there is no result table with columns.
+    app.type_sql(cx, "SELECT 99");
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "select all cells");
+    app.wait_until(cx, "Select All Cells listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == "Select All Cells")
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.press(cx, "backspace");
+    app.wait_until(
+        cx,
+        "only one character deleted when Select All Cells did not select editor SQL",
+        TIMEOUT,
+        |_, _| app.saved().tabs[0].sql == "SELECT 9",
+    );
 }

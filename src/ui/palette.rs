@@ -1145,15 +1145,16 @@ impl Qrow {
         // the Command Palette without requiring the user to refocus it first.
         match cmd.scope {
             shortcuts::Scope::Editor => {
-                if !self.assistant_covers_workspace(cx) && !self.activity.read(cx).is_open() {
-                    let editor = self.tabs[self.active].input.clone();
-                    if !editor
-                        .read(cx)
-                        .focus_handle(cx)
-                        .contains_focused(window, cx)
-                    {
-                        editor.update(cx, |input, cx| input.focus(window, cx));
-                    }
+                if self.assistant_covers_workspace(cx) || self.activity.read(cx).is_open() {
+                    return;
+                }
+                let editor = self.tabs[self.active].input.clone();
+                if !editor
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+                {
+                    editor.update(cx, |input, cx| input.focus(window, cx));
                 }
             }
             shortcuts::Scope::Text => {
@@ -1171,21 +1172,28 @@ impl Qrow {
                 }
             }
             shortcuts::Scope::Grid => {
-                if !self.assistant_covers_workspace(cx) && !self.activity.read(cx).is_open() {
-                    let table = self.tabs[self.active].shown_result().table.clone();
-                    if !table.read(cx).delegate().columns.is_empty()
-                        && !table.read(cx).focus_handle(cx).contains_focused(window, cx)
-                    {
-                        table.read(cx).focus_handle(cx).focus(window, cx);
-                    }
+                if self.assistant_covers_workspace(cx)
+                    || self.activity.read(cx).is_open()
+                    || self.settings.results_minimized
+                    || self.tabs[self.active].panel.selected != Panel::Results
+                {
+                    return;
+                }
+                let table = self.tabs[self.active].shown_result().table.clone();
+                if table.read(cx).delegate().columns.is_empty() {
+                    return;
+                }
+                if !table.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    table.read(cx).focus_handle(cx).focus(window, cx);
                 }
             }
             shortcuts::Scope::Tree => {
-                if self.catalog.state.read(cx).selected_item().is_some() {
-                    let focus = self.catalog.state.read(cx).focus_handle(cx);
-                    if !focus.contains_focused(window, cx) {
-                        focus.focus(window, cx);
-                    }
+                if self.catalog.state.read(cx).selected_item().is_none() {
+                    return;
+                }
+                let focus = self.catalog.state.read(cx).focus_handle(cx);
+                if !focus.contains_focused(window, cx) {
+                    focus.focus(window, cx);
                 }
             }
             shortcuts::Scope::Composer
