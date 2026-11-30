@@ -148,12 +148,8 @@ impl Render for ProgressNotice {
             ))
             .child(toast::detail_line("status", message.into()))
             .child(
-                h_flex()
-                    .id("export-progress-actions")
+                toast::actions_row_base("export-progress-actions")
                     .test_support()
-                    .mt(toast::actions_gap())
-                    .flex_wrap()
-                    .gap_2()
                     .children(actions),
             )
             .into_any_element()
