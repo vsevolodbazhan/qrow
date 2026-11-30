@@ -410,7 +410,7 @@ Limitations:
 
 ## Go to definition
 
-Go to Definition shows where a name in the SQL editor comes from. Do one of
+Go to Definition shows where a name in the SQL editor is defined. Do one of
 these:
 
 - Put the cursor on a name and press **F12**.
@@ -422,6 +422,11 @@ Each part of a dotted name has its own definition. In
 `avia.bookings.amount`, `avia` goes to the schema, `bookings` goes to the
 table, and `amount` goes to the column. An alias goes to its table.
 
+The definition is the first of these that applies to the name:
+
+- A common table expression, a subquery alias, or one of their columns: the
+  editor selects the name where the statement declares it. A column that
+  comes from `*` goes to the column of its table.
 - A table or view that a dbt model, seed, snapshot, or source builds, or a
   column of it: the **Show dbt details** sheet opens, as from Quick Jump. For
   a column, the **Columns** part opens, scrolls to the column, and shows it
@@ -430,9 +435,6 @@ table, and `amount` goes to the column. An alias goes to its table.
   [metadata copy](connections.md#browse-schemas): the Connections sidebar
   opens if it is hidden. The tree expands to the row, selects it, and scrolls
   it into view.
-- A common table expression, a subquery alias, or one of their columns: the
-  editor selects the name where the statement declares it. A column that
-  comes from `*` goes to the column of its table.
 - A column without a table name that more than one table of the statement
   has: a list of these tables opens below the name. Select a table, or press
   **Escape** to close the list.
@@ -453,16 +455,15 @@ box below the name shows the start of its dbt description, as the details box
 of the suggestions does. A name without a dbt description shows no box. The
 box closes when the pointer moves away, and on a key, a click, or a scroll.
 
-To open the dbt details of any table or column, put the cursor on it and press
-**⌥F12** (**Alt+F12** on Linux
-and Windows). You can also right-click it and select **Show dbt details**.
-The **Show dbt details** sheet opens for the dbt model, seed, snapshot, or
-source that builds the table. For a column, the **Columns** part opens and
-scrolls to the column. A column that more than one table of the statement has
-opens a list of the tables that have a dbt resource.
+To find a schema, table, view, or column in the schema tree, right-click its
+name and select **Show in schema tree**, or run it from the
+[Command Palette](workspace.md#command-palette-and-quick-jump). The tree selects the row as Go to
+Definition does, also for a table that a dbt resource builds. A name that the
+statement declares, for example a common table expression, has no row.
 
-To change the shortcuts, open **Settings → Shortcuts** and find **Go to
-Definition** and **Show dbt Details** in the Editor group.
+Show in Schema Tree has no shortcut by default. To set one, or to change the
+shortcut of Go to Definition, open **Settings → Shortcuts** and find them in
+the Editor group.
 
 Limitations:
 

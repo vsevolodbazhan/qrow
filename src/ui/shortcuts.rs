@@ -288,12 +288,12 @@ fn base_commands() -> Vec<Command> {
             [(GoToDefinition, Some("SqlEditor"))]
         ),
         command!(
-            "show_dbt_details",
-            "Show dbt Details",
+            "show_in_schema_tree",
+            "Show in Schema Tree",
             Editor,
             Editor,
-            Keys("alt-f12"),
-            [(ShowDbtDetails, Some("SqlEditor"))]
+            Unset,
+            [(ShowInSchemaTree, Some("SqlEditor"))]
         ),
         command!(
             "new_tab",

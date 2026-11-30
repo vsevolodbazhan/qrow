@@ -146,7 +146,7 @@ actions!(
         OpenQuickJump,
         OpenCommandPalette,
         GoToDefinition,
-        ShowDbtDetails
+        ShowInSchemaTree
     ]
 );
 #[derive(Action, Clone, PartialEq, Eq)]

@@ -1589,7 +1589,7 @@ fn command_keywords(id: &str) -> &'static str {
         "format_sql" => "prettify beautify indent sql",
         "toggle_comment" => "sql line comment",
         "go_to_definition" => "jump navigate declaration table column cte schema tree",
-        "show_dbt_details" => "dbt model documentation column description",
+        "show_in_schema_tree" => "reveal locate catalog sidebar connections table column",
         "import_sql_file" => "open load file",
         "save_as_sql_file" => "write file export sql",
         "toggle_results" => "hide show bottom panel",

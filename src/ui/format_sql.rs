@@ -123,9 +123,8 @@ fn format_notice(title: &'static str, message: &'static str, window: &mut Window
 pub(super) fn editor_menu(
     capabilities: gpui_kit::base::input::InputContextMenuCapabilities,
     has_clipboard: bool,
-    has_dbt: bool,
 ) -> Menu {
-    use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, ToggleCodeActions};
+    use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
     let enabled = !capabilities.is_disabled();
     let editable = capabilities.is_editable();
     Menu {
@@ -134,9 +133,8 @@ pub(super) fn editor_menu(
         items: vec![
             MenuItem::action("Go to definition", GoToDefinition)
                 .disabled(!(enabled && capabilities.has_definition())),
-            MenuItem::action("Show dbt details", ShowDbtDetails).disabled(!(enabled && has_dbt)),
-            MenuItem::action("Show Code Actions", ToggleCodeActions)
-                .disabled(!(editable && capabilities.has_code_actions())),
+            MenuItem::action("Show in schema tree", ShowInSchemaTree)
+                .disabled(!(enabled && capabilities.has_definition())),
             MenuItem::action("Format", FormatSql).disabled(!editable),
             MenuItem::action("Toggle line comment", ToggleComment).disabled(!editable),
             MenuItem::separator(),
@@ -144,7 +142,7 @@ pub(super) fn editor_menu(
             MenuItem::action("Copy", Copy).disabled(!capabilities.is_copyable()),
             MenuItem::action("Paste", Paste).disabled(!(editable && has_clipboard)),
             MenuItem::separator(),
-            MenuItem::action("Select All", SelectAll),
+            MenuItem::action("Select all", SelectAll),
         ],
     }
 }
@@ -180,14 +178,13 @@ mod tests {
                 [false, false, false, false],
             ),
         ] {
-            let menu = editor_menu(capabilities, clipboard, false);
+            let menu = editor_menu(capabilities, clipboard);
             let entries = entries(&menu);
             assert_eq!(
                 entries.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
                 [
                     "Go to definition",
-                    "Show dbt details",
-                    "Show Code Actions",
+                    "Show in schema tree",
                     "Format",
                     "Toggle line comment",
                     "---",
@@ -195,19 +192,19 @@ mod tests {
                     "Copy",
                     "Paste",
                     "---",
-                    "Select All"
+                    "Select all"
                 ]
             );
-            assert_eq!(entries[3].1, expected[0]);
+            assert_eq!(entries[2].1, expected[0]);
             assert_eq!(
-                [entries[4].1, entries[6].1, entries[7].1, entries[8].1],
+                [entries[3].1, entries[5].1, entries[6].1, entries[7].1],
                 expected
             );
-            let MenuItem::Action { action, .. } = &menu.items[3] else {
+            let MenuItem::Action { action, .. } = &menu.items[2] else {
                 unreachable!()
             };
             assert!(action.as_any().is::<crate::ui::FormatSql>());
-            let MenuItem::Action { action, .. } = &menu.items[4] else {
+            let MenuItem::Action { action, .. } = &menu.items[3] else {
                 unreachable!()
             };
             assert!(action.as_any().is::<crate::ui::ToggleComment>());
@@ -226,23 +223,22 @@ mod tests {
     }
 
     #[test]
-    fn editor_menu_goes_to_definitions_and_shows_dbt_details_of_a_connection_with_dbt() {
+    fn editor_menu_goes_to_definitions_and_shows_names_in_the_schema_tree() {
         let capabilities = InputContextMenuCapabilities::new().go_to_definition(true);
-        for (has_dbt, dbt_enabled) in [(false, false), (true, true)] {
-            let menu = editor_menu(capabilities, false, has_dbt);
-            let entries = entries(&menu);
-            assert_eq!(entries[0], ("Go to definition", true));
-            assert_eq!(entries[1], ("Show dbt details", dbt_enabled));
-            let MenuItem::Action { action, .. } = &menu.items[0] else {
-                unreachable!()
-            };
-            assert!(action.as_any().is::<crate::ui::GoToDefinition>());
-            let MenuItem::Action { action, .. } = &menu.items[1] else {
-                unreachable!()
-            };
-            assert!(action.as_any().is::<crate::ui::ShowDbtDetails>());
-        }
-        let disabled = editor_menu(capabilities.disabled(true), false, true);
-        assert_eq!(entries(&disabled)[1], ("Show dbt details", false));
+        let menu = editor_menu(capabilities, false);
+        let entries_of = entries(&menu);
+        assert_eq!(entries_of[0], ("Go to definition", true));
+        assert_eq!(entries_of[1], ("Show in schema tree", true));
+        let MenuItem::Action { action, .. } = &menu.items[0] else {
+            unreachable!()
+        };
+        assert!(action.as_any().is::<crate::ui::GoToDefinition>());
+        let MenuItem::Action { action, .. } = &menu.items[1] else {
+            unreachable!()
+        };
+        assert!(action.as_any().is::<crate::ui::ShowInSchemaTree>());
+        let disabled = editor_menu(capabilities.disabled(true), false);
+        assert_eq!(entries(&disabled)[0], ("Go to definition", false));
+        assert_eq!(entries(&disabled)[1], ("Show in schema tree", false));
     }
 }

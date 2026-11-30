@@ -1259,7 +1259,7 @@ impl Qrow {
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::toggle_comment))
             .on_action(cx.listener(Self::go_to_definition))
-            .on_action(cx.listener(Self::show_dbt_details_at_cursor))
+            .on_action(cx.listener(Self::show_in_schema_tree))
             .on_action(cx.listener(|this, _: &RunAndExport, window, cx| {
                 if this.notify_unavailable("run_and_export", window, cx) {
                     return;
@@ -1786,11 +1786,6 @@ impl Qrow {
 
     /// The SQL editor of the active tab.
     pub(super) fn sql_editor(&self, _: &mut Window, _: &mut Context<Self>) -> AnyElement {
-        let has_dbt = self.tabs[self.active]
-            .saved
-            .profile
-            .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))
-            .is_some_and(|profile| profile.dbt.is_some());
         Editor::new(&self.tabs[self.active].input)
             .smooth_caret(self.settings.editor_smooth_caret)
             .smooth_scrolling(self.settings.editor_smooth_scrolling)
@@ -1799,7 +1794,6 @@ impl Qrow {
                 gpui_kit::component::native_menu::NativeMenu::from(format_sql::editor_menu(
                     capabilities,
                     cx.read_from_clipboard().is_some(),
-                    has_dbt,
                 ))
             })
             .font_family(self.settings.editor_font_family.clone())
