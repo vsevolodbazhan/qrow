@@ -25,6 +25,7 @@ pub(crate) struct CommandOptions {
     pub(crate) smooth_caret: bool,
     pub(crate) smooth: bool,
     pub(crate) results_revision: u64,
+    pub(crate) fade_new_results: bool,
     pub(crate) header: Option<Rc<CommandSlot>>,
     pub(crate) footer: Option<Rc<CommandSlot>>,
 }
@@ -41,6 +42,7 @@ impl Default for CommandOptions {
             smooth_caret: false,
             smooth: false,
             results_revision: 0,
+            fade_new_results: false,
             header: None,
             footer: None,
         }
@@ -229,8 +231,8 @@ impl Command {
     }
 
     /// Animate the list, default: `false`. The highlight glides to the
-    /// selected row, the list height eases when the results change, and new
-    /// results fade in. The system reduced-motion setting turns it off.
+    /// selected row, and the list height eases when the results change. The
+    /// system reduced-motion setting turns it off.
     pub fn smooth(mut self, smooth: bool) -> Self {
         self.options.smooth = smooth;
         self
@@ -239,10 +241,20 @@ impl Command {
     /// Tell the palette that its items are new results, default: `0`.
     ///
     /// The model reinstalls on every host render, so only a change of this
-    /// number starts the fade of new results. The highlight then jumps to the
-    /// selected row instead of gliding.
+    /// number marks new results. The highlight then jumps to the selected
+    /// row instead of gliding.
     pub fn results_revision(mut self, revision: u64) -> Self {
         self.options.results_revision = revision;
+        self
+    }
+
+    /// Fade in the next new results of a smooth palette, default: `false`.
+    ///
+    /// Use it for a change of the whole list, such as another mode. Results
+    /// that follow typing do not fade, as a fade on each key looks like a
+    /// flicker.
+    pub fn fade_new_results(mut self, fade: bool) -> Self {
+        self.options.fade_new_results = fade;
         self
     }
 

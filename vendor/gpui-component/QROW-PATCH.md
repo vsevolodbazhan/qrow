@@ -218,13 +218,19 @@ with the other GPUI crates as one set.
   can read option names. Qrow uses these for the Command Palette and Quick Jump
   dialog.
 - `src/command/command.rs` and `src/command/state.rs`: `Command::smooth(true)`
-  animates the list. One highlight layer glides to the selected row, a frame
-  eases the list height toward its natural height, and new results fade in
-  from 75% opacity. `Command::results_revision` tells the state that its
-  items are new results, because the model reinstalls on every host render.
-  New results and a first selection put the highlight in place without a
-  glide. The system reduced-motion setting turns the motion off. Qrow's
-  palette UI test checks the highlight bounds during and after a glide.
+  animates the list. One highlight layer glides to the selected row, and the
+  list sets its own height, eased toward the height of its rows or of its
+  empty slot. The height is a preferred height, so a short window can still
+  shrink the list, and the scroll viewport matches what shows. The highlight
+  uses the scroll offset clamped to the ends of the list, because the list
+  clamps a scroll past its ends only when it lays out its rows.
+  `Command::results_revision` marks new results, because the model
+  reinstalls on every host render. New results and a first selection put the
+  highlight in place without a glide. `Command::fade_new_results` fades in the
+  next new results from 75% opacity; a fade on each key looks like a flicker.
+  The system reduced-motion setting turns the motion off. Qrow's palette UI
+  test checks the highlight bounds during and after a glide, and the list
+  height during and after an ease.
 - `src/dialog/dialog.rs`: `Dialog::animated(false)` draws the last frame of
   the open animation at once, and `Dialog::fade` sets the opacity of the
   dialog and its overlay. A zero-length animation would divide by zero, so the

@@ -1065,10 +1065,8 @@ fn smooth_palette_glides_the_selection_and_fades_out_on_escape(cx: &mut TestAppC
     });
     cx.executor().advance_clock(Duration::from_millis(400));
     app.settle(cx);
-    // The list eases its height, and the highlight is one layer on the
-    // selected row.
+    // The highlight is one layer on the selected row.
     app.update(cx, |window, _| {
-        assert!(window.try_find("command-list-motion").is_some());
         let highlight = bounds_of(window, "command-selection");
         let row = selected_row_bounds(window).expect("a selected row");
         assert_eq!(highlight.top(), row.top());
@@ -1099,13 +1097,35 @@ fn smooth_palette_glides_the_selection_and_fades_out_on_escape(cx: &mut TestAppC
     app.settle(cx);
     app.update(cx, |window, _| {
         assert!(window.try_find("command-selection").is_none());
-        assert!(window.try_find("command-list-motion").is_none());
     });
     cx.update(|cx| cx.set_reduce_motion(false));
     app.settle(cx);
 
+    // The list height eases toward the shorter empty state.
+    let full = app.update(cx, |window, _| bounds_of(window, "command-list-container"));
+    type_in_palette(&app, cx, "zzzz_no_such_item");
+    app.wait_for(cx, "palette-empty");
+    let easing = app.update(cx, |window, _| bounds_of(window, "command-list-container"));
+    cx.executor().advance_clock(Duration::from_millis(400));
+    app.settle(cx);
+    let settled = app.update(cx, |window, _| bounds_of(window, "command-list-container"));
+    assert!(
+        settled.size.height < easing.size.height && easing.size.height <= full.size.height,
+        "{full:?} eases through {easing:?} to {settled:?}"
+    );
+
     // Escape fades the palette out before it closes.
     app.press(cx, "escape");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("command-palette").is_some(), "fading out");
+    });
+    cx.executor().advance_clock(Duration::from_millis(400));
+    app.wait_gone(cx, "command-palette");
+
+    // The shortcut of the open palette fades it out too.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    app.press(cx, "secondary-k");
     app.update(cx, |window, _| {
         assert!(window.try_find("command-palette").is_some(), "fading out");
     });

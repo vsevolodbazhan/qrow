@@ -129,8 +129,10 @@ assistant reply fades as it arrives.
 New tool-call cards also fade in. Their status and result updates stay immediate.
 Quick Jump and the Command Palette fade in when they open, and fade out when
 Escape, a click outside, or their shortcut closes them. A selected row closes
-the palette at once. The highlight glides to the selected row, the list
-height eases when the number of results changes, and new results fade in.
+the palette at once. The highlight glides to the selected row, and the list
+height eases when the number of results changes. While the list is full, its
+height stays the same. Results fade in when the palette changes between Quick
+Jump and Commands. Results that follow typing change at once.
 Window and splitter resizing stay immediate. Activity slides in from the right
 and closes toward the right. Its contents keep their full width during motion.
 These options follow the system reduced-motion setting.

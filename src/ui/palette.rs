@@ -234,8 +234,13 @@ pub(super) struct PaletteView {
     smooth_caret: bool,
     /// Whether the palette animates: **Smooth Transitions** is on.
     smooth: bool,
-    /// Counts the result sets, so that the list fades in new results.
+    /// Counts the result sets, so that the list knows new results.
     results_revision: u64,
+    /// The mode of the shown results.
+    results_mode: PaletteMode,
+    /// Whether the list fades in the newest results: they are of another
+    /// mode. Results that follow typing do not fade.
+    fade_results: bool,
     /// When the palette started to fade out after a dismissal.
     closing_since: Option<std::time::Instant>,
     editor_font_family: SharedString,
@@ -285,6 +290,8 @@ impl PaletteView {
             smooth_caret: motion.caret,
             smooth: motion.transitions,
             results_revision: 0,
+            results_mode: initial_mode,
+            fade_results: false,
             closing_since: None,
             editor_font_family,
             applied_query: SharedString::default(),
@@ -376,6 +383,8 @@ impl PaletteView {
             self.displayed_query = raw_query;
             self.model_synced = false;
             self.results_revision += 1;
+            self.fade_results = self.results_mode != mode;
+            self.results_mode = mode;
             cx.notify();
             return;
         }
@@ -404,6 +413,8 @@ impl PaletteView {
                 view.displayed_query = raw_query;
                 view.model_synced = false;
                 view.results_revision += 1;
+                view.fade_results = view.results_mode != PaletteMode::QuickJump;
+                view.results_mode = PaletteMode::QuickJump;
                 cx.notify();
             });
         }));
@@ -779,6 +790,7 @@ impl Render for PaletteView {
             .smooth_caret(self.smooth_caret)
             .smooth(self.smooth)
             .results_revision(self.results_revision)
+            .fade_new_results(self.fade_results)
             .placeholder(placeholder)
             .max_h(rems(LIST_MAX_HEIGHT_REMS))
             .empty(move |_, _, cx| {
@@ -951,7 +963,7 @@ impl Render for PaletteView {
                 window.prevent_default();
                 let current_mode = weak_keys.read_with(cx, |view, _| view.mode()).ok();
                 if current_mode == Some(target_mode) {
-                    let _ = qrow_keys.update(cx, |this, cx| this.close_palette(window, cx));
+                    let _ = qrow_keys.update(cx, |this, cx| this.dismiss_palette(window, cx));
                 } else {
                     let _ = weak_keys.update(cx, |view, cx| {
                         view.set_mode(target_mode, window, cx);
