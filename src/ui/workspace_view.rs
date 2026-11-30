@@ -1670,11 +1670,13 @@ impl Render for Qrow {
                             .min_h_0()
                             .min_w_0()
                             .line_height(relative(self.settings.editor_line_height))
+                            .relative()
                             .child(
                                 div().opacity(editor_content.opacity()).size_full().child(
                                     changed_view(self.sql_editor_view.clone().into(), window),
                                 ),
-                            ),
+                            )
+                            .child(self.dbt_marks_overlay(cx)),
                     )
                     .when(results_settled, |el| el.child(self.splitter(false, cx)))
                     .when(!results_settled, |el| {

@@ -17,7 +17,7 @@ mod definition;
 mod dialect;
 mod scope;
 mod statements;
-pub use definition::{Choice, Definition, LocalKind, Target};
+pub use definition::{Choice, Definition, LocalKind, Target, definitions};
 pub use scope::{
     Clause, ClauseContext, ColumnOrigin, OuterSource, Projection, ScopeSource, SourceRef,
     VirtualKind, VirtualRelation,

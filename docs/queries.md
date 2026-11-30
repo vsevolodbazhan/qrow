@@ -444,7 +444,11 @@ copy does not have, a notice tells you to refresh the metadata. Go to
 Definition does not read metadata while you hold ⌘.
 
 If the connection has a [dbt project](connections.md#attach-a-dbt-project),
-point to a table or column that a dbt resource builds. After a short pause, a
+a faint dashed line in the text color marks each table that a dbt resource
+builds, and each column of such a table. A click with ⌘ on such a name opens
+its dbt details. The editor marks names in SQL up to 64 KB.
+
+Point to a table or column that a dbt resource builds. After a short pause, a
 box below the name shows the start of its dbt description, as the details box
 of the suggestions does. A name without a dbt description shows no box. The
 box closes when the pointer moves away, and on a key, a click, or a scroll.

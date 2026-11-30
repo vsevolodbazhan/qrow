@@ -987,3 +987,138 @@ fn choice_text(choice: &Choice) -> (String, String, Icons) {
         }
     }
 }
+
+/// The longest editor text, in bytes, whose dbt names show the dashed cue.
+/// The cue resolves every name of the text after each edit.
+const MAX_MARKED_TEXT: usize = 64 * 1024;
+
+/// The names of the text of a query tab that a click opens in dbt details.
+pub(super) struct DefinitionMarks {
+    tab: Uuid,
+    text_revision: u64,
+    ranges: Rc<Vec<Range<usize>>>,
+}
+
+impl Qrow {
+    /// The names of the active editor that a dbt resource builds, or that
+    /// are columns of such a table. Kept until the text, the metadata cache,
+    /// or the dbt index changes.
+    fn dbt_marks(&self, cx: &App) -> Rc<Vec<Range<usize>>> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Rc::default();
+        };
+        let Some(profile) = tab.saved.profile else {
+            return Rc::default();
+        };
+        if self.dbt_lookup(profile).is_none() {
+            return Rc::default();
+        }
+        let input = tab.input.read(cx);
+        let text_revision = input.text_revision();
+        if let Some(marks) = self.definition_marks.borrow().as_ref()
+            && marks.tab == tab.saved.id
+            && marks.text_revision == text_revision
+        {
+            return marks.ranges.clone();
+        }
+        let sql = input.value();
+        let ranges: Vec<Range<usize>> = if sql.len() > MAX_MARKED_TEXT {
+            Vec::new()
+        } else {
+            let profile_data = self.profiles.iter().find(|p| p.id == profile);
+            let default_schema = profile_data.map_or("", |p| p.default_schema());
+            crate::completion::definitions(
+                &sql,
+                self.tab_database_type(Some(profile)),
+                self.browsed_catalog(Some(profile)),
+                default_schema,
+            )
+            .into_iter()
+            .filter(|definition| {
+                definition
+                    .choices
+                    .iter()
+                    .any(|choice| self.dbt_resource(Some(profile), &choice.target).is_some())
+            })
+            .map(|definition| definition.origin)
+            .collect()
+        };
+        let ranges = Rc::new(ranges);
+        *self.definition_marks.borrow_mut() = Some(DefinitionMarks {
+            tab: tab.saved.id,
+            text_revision,
+            ranges: ranges.clone(),
+        });
+        ranges
+    }
+
+    /// The text of each name of the active editor with the dashed cue. For
+    /// tests.
+    pub fn dbt_marked_names(&self, cx: &App) -> Vec<String> {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return Vec::new();
+        };
+        let sql = tab.input.read(cx).value().to_string();
+        self.dbt_marks(cx)
+            .iter()
+            .map(|range| sql[range.clone()].to_owned())
+            .collect()
+    }
+
+    /// Forget the names with dbt details after the metadata cache or a dbt
+    /// index changed.
+    pub(super) fn forget_dbt_marks(&self) {
+        self.definition_marks.borrow_mut().take();
+    }
+
+    /// Names that open dbt details: a faint dashed line under each, in the
+    /// text color, so that they show that a hover and a click do more.
+    pub(super) fn dbt_marks_overlay(&self, cx: &App) -> AnyElement {
+        let ranges = self.dbt_marks(cx);
+        let input = self.tabs[self.active].input.clone();
+        let color = cx.theme().foreground.opacity(0.2);
+        let font_size = self.ui_px(self.settings.editor_font_size);
+        let dash = self.ui_px(3.);
+        let gap = self.ui_px(2.);
+        let thickness = self.ui_px(1.).max(px(1.));
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, cx| {
+                if ranges.is_empty() {
+                    return;
+                }
+                let input = input.read(cx);
+                let visible = input.input_bounds();
+                window.with_content_mask(Some(ContentMask { bounds: visible }), |window| {
+                    for range in ranges.iter() {
+                        let Some(name) = input.range_to_bounds(range) else {
+                            continue;
+                        };
+                        if !visible.intersects(&name) {
+                            continue;
+                        }
+                        // Just below the baseline of the text in the line.
+                        let y = name.top()
+                            + (name.size.height - font_size) / 2.
+                            + font_size * 0.92
+                            + thickness;
+                        let mut x = name.left();
+                        while x < name.right() {
+                            let width = dash.min(name.right() - x);
+                            window.paint_quad(fill(
+                                Bounds::new(point(x, y), size(width, thickness)),
+                                color,
+                            ));
+                            x += dash + gap;
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+}

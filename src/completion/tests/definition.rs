@@ -488,3 +488,15 @@ fn an_enclosing_table_without_cached_columns_stops_the_search() {
         []
     );
 }
+
+#[test]
+fn every_name_with_a_definition_in_the_text() {
+    let sql = "SELECT b.status, count(*) AS n FROM avia.bookings b; SELECT 1";
+    let catalog = catalog(NOW);
+    let origins: Vec<&str> = definitions(sql, KYUUBI, Some(&catalog), "avia")
+        .iter()
+        .map(|definition| &sql[definition.origin.clone()])
+        .collect();
+    // Not the function, the alias after AS, or the alias in FROM.
+    assert_eq!(origins, ["b", "status", "avia", "bookings"]);
+}

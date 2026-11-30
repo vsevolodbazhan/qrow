@@ -406,6 +406,20 @@ fn a_dbt_table_shows_its_description_and_opens_its_dbt_details(cx: &mut TestAppC
     point_off_names(&app, cx);
     app.settle(cx);
 
+    // Names that open dbt details have a dashed line; others do not.
+    type_at(
+        &app,
+        cx,
+        &format!("SELECT m.col_001, p.x FROM {schema}.{DBT_TABLE} m, {schema}.plain p"),
+        0,
+    );
+    let marked = app
+        .qrow
+        .update(cx, |qrow, cx| qrow.dbt_marked_names(cx))
+        .unwrap();
+    assert_eq!(marked, ["m", "col_001", DBT_TABLE]);
+    type_at(&app, cx, &format!("SELECT * FROM {schema}.{DBT_TABLE}"), 0);
+
     // A hover shows the dbt description of the table.
     point_at_table(&app, cx, gpui_kit::Modifiers::none());
     app.pass_time(cx, Duration::from_millis(300));

@@ -926,6 +926,8 @@ pub struct Qrow {
     /// Changes when the box closes, so that a box that waits for its delay
     /// does not show after a key, a click, or a scroll.
     sql_hover_generation: u64,
+    /// The names of the active editor that open dbt details.
+    definition_marks: std::cell::RefCell<Option<sql_definition::DefinitionMarks>>,
     /// The statements of the editor text that Go to Definition last read.
     definition_statements: std::cell::RefCell<Option<(Uuid, crate::completion::Statements)>>,
     store: Option<storage::DataStore>,
@@ -1333,6 +1335,7 @@ impl Qrow {
             sql_hover: None,
             sql_hover_generation: 0,
             definition_statements: std::cell::RefCell::new(None),
+            definition_marks: std::cell::RefCell::new(None),
             store,
             settings_saver,
             last_saved_settings,
@@ -2088,6 +2091,9 @@ impl Qrow {
         self.sync_dbt();
         let dbt_changed = self.drain_dbt(cx);
         changed |= dbt_changed;
+        if catalog_changed || dbt_changed {
+            self.forget_dbt_marks();
+        }
         if (catalog_changed || dbt_changed) && self.palette.is_some() {
             self.refresh_open_palette(cx);
         }

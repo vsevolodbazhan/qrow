@@ -194,7 +194,18 @@ pub(super) fn definition_in(
     catalog: Option<&Catalog>,
     default_schema: &str,
 ) -> Option<Definition> {
-    let tokens: Vec<Token> = tokens_for(&sql[statement.clone()], database_type)
+    let tokens = significant_tokens(sql, database_type, statement);
+    definition_at(&tokens, offset, database_type, catalog, default_schema)
+}
+
+/// The tokens of `statement` in `sql`, without blanks and comments, so that
+/// `b . status` is one dotted name.
+fn significant_tokens<'a>(
+    sql: &'a str,
+    database_type: DatabaseType,
+    statement: Range<usize>,
+) -> Vec<Token<'a>> {
+    tokens_for(&sql[statement.clone()], database_type)
         .into_iter()
         .map(|(range, kind)| {
             let range = range.start + statement.start..range.end + statement.start;
@@ -204,10 +215,54 @@ pub(super) fn definition_in(
                 kind,
             }
         })
-        // Without blanks and comments, so that `b . status` is one dotted
-        // name.
         .filter(|token| !token.is_blank())
-        .collect();
+        .collect()
+}
+
+/// The longest statement, in tokens, whose names [`definitions`] resolves.
+/// Each name analyzes its whole statement.
+const MAX_STATEMENT_TOKENS: usize = 2_000;
+
+/// The definition of each name in `sql` that has one, in text order.
+pub fn definitions(
+    sql: &str,
+    database_type: DatabaseType,
+    catalog: Option<&Catalog>,
+    default_schema: &str,
+) -> Vec<Definition> {
+    let mut found = Vec::new();
+    for statement in crate::sql::statement_ranges_for(sql, database_type) {
+        let tokens = significant_tokens(sql, database_type, statement);
+        if tokens.len() > MAX_STATEMENT_TOKENS {
+            continue;
+        }
+        for token in &tokens {
+            if name_of(token, database_type).is_none() {
+                continue;
+            }
+            if let Some(definition) = definition_at(
+                &tokens,
+                token.range.start,
+                database_type,
+                catalog,
+                default_schema,
+            ) && definition.origin == token.range
+            {
+                found.push(definition);
+            }
+        }
+    }
+    found
+}
+
+/// The definition at `offset` among the significant `tokens` of a statement.
+fn definition_at(
+    tokens: &[Token<'_>],
+    offset: usize,
+    database_type: DatabaseType,
+    catalog: Option<&Catalog>,
+    default_schema: &str,
+) -> Option<Definition> {
     // The name that has the cursor, or else the name that ends at it.
     let at = tokens
         .iter()
@@ -281,7 +336,7 @@ pub(super) fn definition_in(
     {
         return None;
     }
-    let analysis = scope::analyze(&tokens, offset, database_type);
+    let analysis = scope::analyze(tokens, offset, database_type);
     let resolver = Resolver {
         catalog: catalog.filter(|catalog| catalog.fetched_at.is_some()),
         analysis: &analysis,
