@@ -127,7 +127,8 @@ impl Control {
         Ok(Client::builder()
             .tcp_connection_control(move |socket| {
                 let lease = scope.register(socket)?;
-                Ok(Arc::new((lease, allowance.clone())) as Arc<dyn Send + Sync>)
+                // The allowance drops before the lease; see `Transport::wait_released`.
+                Ok(Arc::new((allowance.clone(), lease)) as Arc<dyn Send + Sync>)
             })
             .http1_max_buf_size(1024 * 1024)
             .pool_max_idle_per_host(1)

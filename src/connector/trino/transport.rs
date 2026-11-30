@@ -10,7 +10,7 @@ use std::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -110,6 +110,29 @@ impl Transport {
                 .0;
         }
         Ok(())
+    }
+
+    /// Waits until the pooled connections of this scope are gone. A
+    /// connection drops on the runtime after its client, and only then
+    /// releases what it holds, like a memory allowance. Returns whether they
+    /// went before `deadline`.
+    pub fn wait_released(&self, deadline: Instant) -> bool {
+        loop {
+            let live = {
+                let mut state = self.group.state.lock_unpoisoned();
+                state
+                    .sockets
+                    .retain(|(_, socket)| socket.strong_count() != 0);
+                state.sockets.iter().any(|(id, _)| *id == self.id)
+            };
+            if !live {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The lease remains in reqwest's connecting future and pooled connection.

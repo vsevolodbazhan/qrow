@@ -134,6 +134,11 @@ impl Cancellation for Cancel {
         let idle = self.requests.wait_idle(deadline);
         let joined = self.threads.join_all(deadline);
         self.http.end_requests(&self.requests);
+        // The pooled connections release the memory allowance of the query
+        // when the runtime drops them, after their client. A successor query
+        // asks for the same allowance at once, so wait for them. A connection
+        // that stays past the deadline leaves the cleanup as it was before.
+        self.requests.wait_released(deadline);
         let result = deleted.and(idle).and(joined).and_then(|()| {
             anyhow::ensure!(
                 !self.http.transport.is_closed(),

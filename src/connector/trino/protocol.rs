@@ -53,7 +53,9 @@ fn coordinator_client(
     let mut builder = Client::builder()
         .tcp_connection_control(move |socket| {
             let lease = scope.register(socket)?;
-            Ok(Arc::new((lease, allowance.clone())) as Arc<dyn Send + Sync>)
+            // The allowance drops before the lease, so a socket lease that
+            // is gone proves that its connection released the allowance.
+            Ok(Arc::new((allowance.clone(), lease)) as Arc<dyn Send + Sync>)
         })
         .http1_max_buf_size(1024 * 1024)
         .timeout(timeout)
