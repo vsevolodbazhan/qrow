@@ -780,13 +780,20 @@ fn a_secondary_click_works_at_the_end_of_a_long_trino_tab(cx: &mut TestAppContex
     );
     // Focus the editor and put the cursor at the end, so the last line shows.
     app.click(cx, "sql-editor");
-    app.press(cx, "secondary-down");
+    // The action, not its keys, which differ between platforms.
+    app.dispatch(cx, gpui_kit::component::input::MoveToEnd);
     app.wait_until(cx, "the metadata cache", TIMEOUT, |_, cx| {
         app.qrow
             .upgrade()
             .is_some_and(|qrow| qrow.read(cx).catalog_loaded(profile_id))
     });
     let start = sql.rfind("bookings").unwrap();
+    app.wait_until(cx, "the last line in view", TIMEOUT, |_, cx| {
+        app.qrow
+            .upgrade()
+            .and_then(|qrow| qrow.read(cx).sql_text_bounds(start..start + 8, cx))
+            .is_some()
+    });
     let bounds = app
         .qrow
         .update(cx, |qrow, cx| qrow.sql_text_bounds(start..start + 8, cx))
