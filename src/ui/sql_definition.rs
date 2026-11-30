@@ -372,7 +372,14 @@ impl Qrow {
                 relation,
                 cached,
                 ..
-            } => *cached || catalog.relation(schema, relation).is_some(),
+            } => {
+                *cached
+                    || catalog.relation(schema, relation).is_some()
+                    // The schema shows and reads its tables.
+                    || catalog
+                        .schema(schema)
+                        .is_some_and(|schema| schema.relations.is_none())
+            }
         }
     }
 
@@ -496,7 +503,7 @@ impl Qrow {
         }
         match follow {
             Follow::Definition => self.follow_definition(tab, found, window, cx),
-            Follow::Dbt => self.follow_dbt(found, window, cx),
+            Follow::Dbt => self.follow_dbt(tab, found, window, cx),
         }
     }
 
@@ -516,6 +523,10 @@ impl Qrow {
         let Some(pending) = self.pending_definition.take() else {
             return;
         };
+        // A command for a tab that is no longer shown does nothing.
+        if self.tabs.get(self.active).map(|tab| tab.saved.id) != Some(pending.tab) {
+            return;
+        }
         let Some(input) = self
             .tabs
             .iter()
@@ -758,11 +769,18 @@ impl Qrow {
 
     fn follow_dbt(
         &mut self,
+        tab: Uuid,
         found: Option<(Option<Uuid>, Definition)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let profile_id = self.tabs.get(self.active).and_then(|tab| tab.saved.profile);
+        // The connection of the tab that asked, also when the command waited
+        // for the metadata cache.
+        let profile_id = self
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == tab)
+            .and_then(|tab| tab.saved.profile);
         let Some(profile) = profile_id.and_then(|id| self.profiles.iter().find(|p| p.id == id))
         else {
             command_notice(
@@ -833,7 +851,6 @@ impl Qrow {
                 }
             }
             (_, Some(origin)) => {
-                let tab = self.tabs[self.active].saved.id;
                 self.open_definition_chooser(tab, Some(profile), origin, choices, window, cx);
             }
         }

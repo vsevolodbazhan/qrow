@@ -35,7 +35,7 @@ fn table(name: &str) -> RelationEntry {
 fn save_catalog(directory: &TempDir, profile: &Profile) {
     let mut catalog = Catalog::new(profile);
     catalog.apply_schemas(
-        vec!["avia".into(), "billing".into()],
+        vec!["avia".into(), "billing".into(), "cold".into()],
         &CatalogSettings::default(),
         1,
     );
@@ -141,6 +141,11 @@ fn go_to_definition_selects_the_column_table_and_schema_in_the_tree(cx: &mut Tes
     type_at(&app, cx, "SELECT * FROM billing.invoices", 9);
     app.press(cx, "f12");
     wait_selected(&app, cx, "billing");
+
+    // A column of a schema without its table list selects the schema.
+    type_at(&app, cx, "SELECT c.amount FROM cold.charges c", 23);
+    app.press(cx, "f12");
+    wait_selected(&app, cx, "cold");
 
     // An alias declaration is not a reference.
     type_at(&app, cx, "SELECT * FROM avia.bookings b", 0);
