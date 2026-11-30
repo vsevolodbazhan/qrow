@@ -2927,8 +2927,7 @@ impl Qrow {
         if self.assistant_covers_workspace(cx) {
             return;
         }
-        if self.form.is_none() && self.tabs[self.active].busy {
-            commands::running_notice(window, cx);
+        if self.form.is_none() && self.notify_unavailable("run_query", window, cx) {
             return;
         }
         self.run_selected_query(window, cx);

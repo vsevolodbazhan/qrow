@@ -319,7 +319,10 @@ Shortcuts**.
 A command that cannot act on the current state shows a notice that tells why
 and what to do, for example **Export Results** without results, **Cancel
 Query** without a running query, or **Copy Name** without a selected item in
-Connections. A shortcut of the command shows the same notice. A command whose
+Connections. A shortcut of the command shows the same notice. The Command
+Palette hides such a command from its full list. A search that finds it shows
+it after the other commands, muted, with the reason in the place of its
+shortcut. The palette checks the state when it opens. A command whose
 target is under a dialog, Activity, or the maximized assistant does nothing.
 
 Both modes share one modal. Type `>` at the start of the search field to switch

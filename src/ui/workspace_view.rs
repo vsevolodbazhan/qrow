@@ -595,7 +595,7 @@ impl Qrow {
         let table = tab.shown_result().table.clone();
         let data = table.read(cx).delegate();
         if data.columns.is_empty() {
-            super::commands::no_rows_notice("No results to transpose", window, cx);
+            self.notify_unavailable("transpose_result", window, cx);
             return;
         }
         let transposed = !data.transposed;
@@ -1259,8 +1259,7 @@ impl Qrow {
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::toggle_comment))
             .on_action(cx.listener(|this, _: &RunAndExport, window, cx| {
-                if this.tabs[this.active].busy {
-                    super::commands::running_notice(window, cx);
+                if this.notify_unavailable("run_and_export", window, cx) {
                     return;
                 }
                 this.open_run_export(window, cx)

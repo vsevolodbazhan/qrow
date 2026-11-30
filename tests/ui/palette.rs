@@ -768,16 +768,7 @@ fn palette_preserves_text_field_focus_and_excludes_disabled_shared_catalogs(
     // Scope::Grid command (Select All Cells) must not leak generic SelectAll
     // into the SQL editor when there is no result table with columns.
     app.type_sql(cx, "SELECT 99");
-    app.press(cx, "secondary-shift-p");
-    app.wait_for(cx, "command-palette");
-    type_in_palette(&app, cx, "select all cells");
-    app.wait_until(cx, "Select All Cells listed", TIMEOUT, |window, _| {
-        selected_palette_options(window)
-            .iter()
-            .any(|text| text == "Select All Cells")
-    });
-    app.press(cx, "enter");
-    app.wait_gone(cx, "command-palette");
+    run_command(&app, cx, "Select All Cells");
     app.press(cx, "backspace");
     app.wait_until(
         cx,
@@ -1189,16 +1180,22 @@ fn smooth_palette_keeps_the_highlight_on_the_last_row_after_a_scroll(cx: &mut Te
     });
 }
 
-/// Runs the command `label` from the Command Palette.
+/// Runs the command `label` from the Command Palette. A command that
+/// cannot act now comes after the others, so the selection moves to it.
 fn run_command(app: &TestApp, cx: &mut TestAppContext, label: &str) {
     app.press(cx, "secondary-shift-p");
     app.wait_for(cx, "command-palette");
     type_in_palette(app, cx, label);
     app.wait_until(cx, label, TIMEOUT, |window, _| {
-        selected_palette_options(window)
-            .iter()
-            .any(|text| text == label)
+        palette_options(window).iter().any(|text| text == label)
     });
+    for _ in 0..20 {
+        let selected = app.update(cx, |window, _| selected_palette_options(window));
+        if selected.iter().any(|text| text == label) {
+            break;
+        }
+        app.press(cx, "down");
+    }
     app.press(cx, "enter");
     app.wait_gone(cx, "command-palette");
 }
@@ -1228,6 +1225,30 @@ fn commands_that_cannot_act_on_the_state_tell_why(cx: &mut TestAppContext) {
         .shortcuts
         .insert("new_conversation".into(), Some("secondary-alt-n".into()));
     let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    // The full list hides a command that cannot act now. A search finds it.
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    app.wait_until(cx, "the full list", TIMEOUT, |window, _| {
+        palette_options(window)
+            .iter()
+            .any(|text| text == "Run Query")
+    });
+    app.update(cx, |window, _| {
+        assert!(
+            !palette_options(window)
+                .iter()
+                .any(|text| text == "Export Results")
+        );
+    });
+    type_in_palette(&app, cx, "export results");
+    app.wait_until(cx, "Export Results found", TIMEOUT, |window, _| {
+        palette_options(window)
+            .iter()
+            .any(|text| text == "Export Results")
+    });
+    app.press(cx, "escape");
+    app.wait_gone(cx, "command-palette");
 
     for (command, title) in [
         ("Export Results", "No results to export"),

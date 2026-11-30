@@ -35,23 +35,124 @@ pub(super) fn command_notice(
     );
 }
 
-/// The notice of a command that cannot start while a query of the active
-/// tab runs.
-pub(super) fn running_notice(window: &mut Window, cx: &mut App) {
-    command_notice(
-        "A query is running",
-        "Wait until it finishes, or cancel it first.",
-        window,
-        cx,
-    );
+/// Why a command cannot act on the current state: the title and the next
+/// step of its notice. The Command Palette hides such a command from its
+/// full list, and shows it dimmed with the title when a search finds it.
+#[derive(Clone, Debug)]
+pub(super) struct Unavailable {
+    pub(super) title: &'static str,
+    pub(super) detail: SharedString,
 }
 
-/// The notice of a command that needs rows of a result.
-pub(super) fn no_rows_notice(title: &'static str, window: &mut Window, cx: &mut App) {
-    command_notice(title, "Run a query that returns rows first.", window, cx);
+impl Unavailable {
+    fn new(title: &'static str, detail: impl Into<SharedString>) -> Self {
+        Self {
+            title,
+            detail: detail.into(),
+        }
+    }
+
+    /// A command that needs rows of a result.
+    fn no_rows(title: &'static str) -> Self {
+        Self::new(title, "Run a query that returns rows first.")
+    }
+
+    pub(super) fn notify(&self, window: &mut Window, cx: &mut App) {
+        command_notice(self.title, self.detail.clone(), window, cx);
+    }
 }
 
 impl Qrow {
+    /// Why the command `id` cannot act on the state that the window shows,
+    /// or `None` when it can. A command whose target is out of view is not
+    /// unavailable: it does nothing, as a shortcut acts on what shows.
+    pub(super) fn command_unavailable(&self, id: &str, cx: &App) -> Option<Unavailable> {
+        let tab = self.tabs.get(self.active)?;
+        let result = tab.shown_result();
+        let no_rows = || result.table.read(cx).delegate().columns.is_empty();
+        let unavailable = match id {
+            "run_query" | "run_and_export" if tab.busy => Unavailable::new(
+                "A query is running",
+                "Wait until it finishes, or cancel it first.",
+            ),
+            "cancel_query" if !tab.busy && tab.sign_in_wait.is_none() => Unavailable::new(
+                "No query is running",
+                "Cancel stops the query that runs in the active tab.",
+            ),
+            "export_results" if no_rows() => Unavailable::no_rows("No results to export"),
+            // Like the Export button: a cursor drain reads only the live result.
+            "export_results"
+                if tab.live == Some(result.id)
+                    && (tab.download.is_some()
+                        || tab.cursor == crate::worker::Cursor::Draining) =>
+            {
+                Unavailable::new(
+                    "An export is running",
+                    "Wait until the export of these results finishes.",
+                )
+            }
+            "transpose_result" if no_rows() => Unavailable::no_rows("No results to transpose"),
+            "copy_query" if result.sql.is_none() => Unavailable::new(
+                "No query to copy",
+                "Run a query first. Its result keeps the SQL that ran.",
+            ),
+            "pin_result" if !result.pinned && tab.pinned_results() >= MAX_PINNED_RESULTS => {
+                Unavailable::new(
+                    "Cannot pin more results",
+                    format!(
+                        "Unpin a result first. Up to {MAX_PINNED_RESULTS} results can be pinned."
+                    ),
+                )
+            }
+            "close_result" if !tab.can_close_result(result.id) => Unavailable::new(
+                "Cannot close a running result",
+                "Wait until the query finishes, or cancel it first.",
+            ),
+            "next_tab" | "previous_tab" if self.visible_tab_indices().len() < 2 => {
+                Unavailable::new(
+                    "No other query tabs",
+                    "Open another query tab to switch between tabs.",
+                )
+            }
+            "next_result_tab" | "previous_result_tab" if tab.results.len() < 2 => Unavailable::new(
+                "No other result tabs",
+                "Pin a result to keep it as a tab when the next query runs.",
+            ),
+            "refresh_metadata" if self.refresh_target(cx).is_none() => Unavailable::new(
+                "No connection to refresh",
+                "Choose a connection for the tab, or select a schema in Connections.",
+            ),
+            "new_conversation" if !self.settings.assistant.enabled => Unavailable::new(
+                "The assistant is off",
+                "Turn it on in Settings → Assistant.",
+            ),
+            _ => match shortcuts::command(id).map(|command| command.scope) {
+                Some(shortcuts::Scope::Grid) if no_rows() => Unavailable::no_rows("No result rows"),
+                Some(shortcuts::Scope::Tree)
+                    if self.catalog.state.read(cx).selected_item().is_none() =>
+                {
+                    Unavailable::new(
+                        "Nothing is selected in Connections",
+                        "Select a connection, schema, table, or column first.",
+                    )
+                }
+                _ => return None,
+            },
+        };
+        Some(unavailable)
+    }
+
+    /// Show why the command `id` cannot act now. Return whether it cannot.
+    pub(super) fn notify_unavailable(&self, id: &str, window: &mut Window, cx: &mut App) -> bool {
+        match self.command_unavailable(id, cx) {
+            Some(unavailable) => {
+                unavailable.notify(window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// True when the query tab, its editor, and its results are in view.
     fn workspace_in_view(&self, cx: &App) -> bool {
         !self.dialog_open()
@@ -68,14 +169,7 @@ impl Qrow {
         if !self.workspace_in_view(cx) {
             return;
         }
-        let tab = &self.tabs[self.active];
-        if !tab.busy && tab.sign_in_wait.is_none() {
-            command_notice(
-                "No query is running",
-                "Cancel stops the query that runs in the active tab.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("cancel_query", window, cx) {
             return;
         }
         self.cancel(cx);
@@ -112,22 +206,7 @@ impl Qrow {
         if !self.workspace_in_view(cx) {
             return;
         }
-        let tab = &self.tabs[self.active];
-        let result = tab.shown_result();
-        if result.table.read(cx).delegate().columns.is_empty() {
-            no_rows_notice("No results to export", window, cx);
-            return;
-        }
-        // Like the Export button: a cursor drain reads only the live result.
-        let draining = tab.live == Some(result.id)
-            && (tab.download.is_some() || tab.cursor == crate::worker::Cursor::Draining);
-        if draining {
-            command_notice(
-                "An export is running",
-                "Wait until the export of these results finishes.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("export_results", window, cx) {
             return;
         }
         self.open_export(window, cx);
@@ -169,13 +248,7 @@ impl Qrow {
         let Some(position) = visible.iter().position(|index| *index == self.active) else {
             return;
         };
-        if visible.len() < 2 {
-            command_notice(
-                "No other query tabs",
-                "Open another query tab to switch between tabs.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("next_tab", window, cx) {
             return;
         }
         let next = (position as isize + step).rem_euclid(visible.len() as isize) as usize;
@@ -195,13 +268,7 @@ impl Qrow {
         }
         let tab = &self.tabs[self.active];
         let (tab_id, result_id) = (tab.saved.id, tab.shown_result().id);
-        if !tab.shown_result().pinned && tab.pinned_results() >= MAX_PINNED_RESULTS {
-            command_notice(
-                "Cannot pin more results",
-                format!("Unpin a result first. Up to {MAX_PINNED_RESULTS} results can be pinned."),
-                window,
-                cx,
-            );
+        if self.notify_unavailable("pin_result", window, cx) {
             return;
         }
         self.toggle_result_pin(tab_id, result_id, window, cx);
@@ -218,13 +285,7 @@ impl Qrow {
         }
         let tab = &self.tabs[self.active];
         let (tab_id, result_id) = (tab.saved.id, tab.shown_result().id);
-        if !tab.can_close_result(result_id) {
-            command_notice(
-                "Cannot close a running result",
-                "Wait until the query finishes, or cancel it first.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("close_result", window, cx) {
             return;
         }
         let focused = self.results_focused(window, cx);
@@ -259,13 +320,7 @@ impl Qrow {
         if !self.workspace_in_view(cx) {
             return;
         }
-        if self.tabs[self.active].results.len() < 2 {
-            command_notice(
-                "No other result tabs",
-                "Pin a result to keep it as a tab when the next query runs.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("next_result_tab", window, cx) {
             return;
         }
         let focused = self.results_focused(window, cx);
@@ -294,16 +349,10 @@ impl Qrow {
         if !self.workspace_in_view(cx) {
             return;
         }
-        let tab = &self.tabs[self.active];
-        if tab.shown_result().sql.is_none() {
-            command_notice(
-                "No query to copy",
-                "Run a query first. Its result keeps the SQL that ran.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("copy_query", window, cx) {
             return;
         }
+        let tab = &self.tabs[self.active];
         let (tab_id, result_id) = (tab.saved.id, tab.shown_result().id);
         self.copy_result_query(tab_id, result_id, cx);
     }
@@ -317,9 +366,17 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_open() {
+        if self.dialog_open() || self.notify_unavailable("refresh_metadata", window, cx) {
             return;
         }
+        if let Some((profile, scope)) = self.refresh_target(cx) {
+            self.refresh_catalog(profile, scope, cx);
+        }
+    }
+
+    /// What Refresh metadata refreshes: the selected schema or table of the
+    /// connection tree, or else the connection of the active tab.
+    fn refresh_target(&self, cx: &App) -> Option<(Uuid, Scope)> {
         let selected = self
             .catalog
             .state
@@ -336,19 +393,10 @@ impl Qrow {
                 } => Some((*profile, Scope::Relation(schema.clone(), name.clone()))),
                 _ => None,
             });
-        let target = selected.or_else(|| {
+        selected.or_else(|| {
             self.active_profile()
                 .map(|profile| (profile, Scope::Connection))
-        });
-        match target {
-            Some((profile, scope)) => self.refresh_catalog(profile, scope, cx),
-            None => command_notice(
-                "No connection to refresh",
-                "Choose a connection for the tab, or select a schema in Connections.",
-                window,
-                cx,
-            ),
-        }
+        })
     }
 
     pub(super) fn new_conversation(
@@ -360,13 +408,7 @@ impl Qrow {
         if self.dialog_open() {
             return;
         }
-        if !self.settings.assistant.enabled {
-            command_notice(
-                "The assistant is off",
-                "Turn it on in Settings → Assistant.",
-                window,
-                cx,
-            );
+        if self.notify_unavailable("new_conversation", window, cx) {
             return;
         }
         if !self.assistant_state.open {

@@ -143,6 +143,8 @@ struct CommandEntry {
     group_title: &'static str,
     shortcut: Option<Keystroke>,
     keywords: &'static str,
+    /// Why the command cannot act on the current state, for the palette.
+    unavailable: Option<SharedString>,
 }
 
 /// Zero-copy in-memory snapshot of everything searchable by the palette.
@@ -208,6 +210,9 @@ struct PresentedItem {
     tags: Vec<SharedString>,
     kind_label: Option<SharedString>,
     shortcut: Option<Keystroke>,
+    /// The command cannot act on the current state: the row is muted, and
+    /// its kind label tells why.
+    dimmed: bool,
     action: PaletteAction,
 }
 
@@ -473,7 +478,11 @@ impl PaletteView {
             item.label.clone(),
             item.highlights.clone(),
             HighlightStyle {
-                color: Some(theme.primary),
+                color: Some(if item.dimmed {
+                    theme.foreground
+                } else {
+                    theme.primary
+                }),
                 font_weight: bold,
                 ..HighlightStyle::default()
             },
@@ -490,6 +499,7 @@ impl PaletteView {
                 h_flex()
                     .flex_initial()
                     .min_w_0()
+                    .when(item.dimmed, |el| el.text_color(theme.muted_foreground))
                     // The type belongs to the name: the gap of parts of one item.
                     .gap_1()
                     .items_baseline()
@@ -1308,6 +1318,9 @@ impl Qrow {
                 group_title: cmd.group.title(),
                 shortcut,
                 keywords: command_keywords(cmd.id),
+                unavailable: self
+                    .command_unavailable(cmd.id, cx)
+                    .map(|unavailable| unavailable.title.into()),
             });
         }
 
@@ -1319,6 +1332,7 @@ impl Qrow {
                 group_title: shortcuts::Group::Application.title(),
                 shortcut: None,
                 keywords: "finder explorer directory folder storage",
+                unavailable: None,
             });
         }
 
@@ -1472,11 +1486,10 @@ impl Qrow {
                 if self.assistant_covers_workspace(cx) || self.activity.read(cx).is_open() {
                     return;
                 }
-                let table = self.tabs[self.active].shown_result().table.clone();
-                if table.read(cx).delegate().columns.is_empty() {
-                    super::commands::no_rows_notice("No result rows", window, cx);
+                if self.notify_unavailable(id, window, cx) {
                     return;
                 }
+                let table = self.tabs[self.active].shown_result().table.clone();
                 // The command acts on the result table, so it shows first.
                 after_layout = self.settings.results_minimized
                     || self.tabs[self.active].panel.selected != Panel::Results;
@@ -1488,13 +1501,7 @@ impl Qrow {
                 }
             }
             shortcuts::Scope::Tree => {
-                if self.catalog.state.read(cx).selected_item().is_none() {
-                    super::commands::command_notice(
-                        "Nothing is selected in Connections",
-                        "Select a connection, schema, table, or column first.",
-                        window,
-                        cx,
-                    );
+                if self.notify_unavailable(id, window, cx) {
                     return;
                 }
                 let focus = self.catalog.state.read(cx).focus_handle(cx);
@@ -1604,7 +1611,8 @@ impl PaletteSnapshot {
                 let items: Vec<PresentedItem> = self
                     .commands
                     .iter()
-                    .filter(|cmd| cmd.group == group)
+                    // The full list hides what cannot act now.
+                    .filter(|cmd| cmd.group == group && cmd.unavailable.is_none())
                     .map(|cmd| PresentedItem {
                         icon: RowIcon::Command(cmd.group),
                         label: cmd.label.clone(),
@@ -1615,6 +1623,7 @@ impl PaletteSnapshot {
                         tags: Vec::new(),
                         kind_label: None,
                         shortcut: cmd.shortcut.clone(),
+                        dimmed: false,
                         action: PaletteAction::Command(cmd.id),
                     })
                     .collect();
@@ -1647,14 +1656,27 @@ impl PaletteSnapshot {
                         detail: None,
                         path: Vec::new(),
                         tags: Vec::new(),
-                        kind_label: None,
-                        shortcut: cmd.shortcut.clone(),
+                        // A command that cannot act now shows why, in the
+                        // place of its shortcut.
+                        kind_label: cmd.unavailable.clone(),
+                        shortcut: cmd
+                            .unavailable
+                            .is_none()
+                            .then(|| cmd.shortcut.clone())
+                            .flatten(),
+                        dimmed: cmd.unavailable.is_some(),
                         action: PaletteAction::Command(cmd.id),
                     },
                 ));
             }
         }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        // A search shows the commands that cannot act now after the others.
+        ranked.sort_by(|a, b| {
+            a.2.dimmed
+                .cmp(&b.2.dimmed)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
         ranked.truncate(MAX_RESULTS);
         if ranked.is_empty() {
             Vec::new()
@@ -2250,6 +2272,7 @@ impl PaletteSnapshot {
                     tags: active_tag(tab.active, "Active"),
                     kind_label: None,
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Tab(tab.id),
                 })
                 .collect();
@@ -2273,6 +2296,7 @@ impl PaletteSnapshot {
                     tags: connection_tags(conn),
                     kind_label: None,
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Connection(conn.id),
                 })
                 .collect();
@@ -2296,6 +2320,7 @@ impl PaletteSnapshot {
                     tags: active_tag(ws.active, "Current"),
                     kind_label: None,
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Workspace(ws.id),
                 })
                 .collect();
@@ -2331,6 +2356,7 @@ impl PaletteSnapshot {
                             // The section heading names tables; only other kinds show.
                             kind_label: (kind_label.as_ref() != "Table").then_some(kind_label),
                             shortcut: None,
+                            dimmed: false,
                             action,
                         });
                         if rel_items.len() >= EMPTY_RELATION_LIMIT {
@@ -2362,6 +2388,7 @@ impl PaletteSnapshot {
                         tags: Vec::new(),
                         kind_label: None,
                         shortcut: None,
+                        dimmed: false,
                         action: PaletteAction::Catalog(CatalogTarget::Schema {
                             profile: profile.id,
                             schema: schema_name.clone(),
@@ -2462,6 +2489,7 @@ impl Candidate<'_> {
                     tags: active_tag(tab.active, "Active"),
                     kind_label: Some("Tab".into()),
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Tab(tab.id),
                 }
             }
@@ -2477,6 +2505,7 @@ impl Candidate<'_> {
                     tags: connection_tags(conn),
                     kind_label: Some("Connection".into()),
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Connection(conn.id),
                 }
             }
@@ -2492,6 +2521,7 @@ impl Candidate<'_> {
                     tags: active_tag(ws.active, "Current"),
                     kind_label: Some("Workspace".into()),
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Workspace(ws.id),
                 }
             }
@@ -2509,6 +2539,7 @@ impl Candidate<'_> {
                     tags: Vec::new(),
                     kind_label: Some("Schema".into()),
                     shortcut: None,
+                    dimmed: false,
                     action: PaletteAction::Catalog(CatalogTarget::Schema {
                         profile: profile.id,
                         schema: schema.to_owned(),
@@ -2536,6 +2567,7 @@ impl Candidate<'_> {
                     tags: Vec::new(),
                     kind_label: Some(kind_label),
                     shortcut: None,
+                    dimmed: false,
                     action,
                 }
             }
@@ -2559,6 +2591,7 @@ impl Candidate<'_> {
                     tags: Vec::new(),
                     kind_label: Some("Column".into()),
                     shortcut: None,
+                    dimmed: false,
                     // A column of a table that a dbt resource builds opens
                     // at its definition in the dbt details.
                     action: match profile
@@ -3703,6 +3736,7 @@ mod tests {
                     group_title: "Query",
                     shortcut: shortcuts::keystroke("secondary-enter"),
                     keywords: "execute sql",
+                    unavailable: None,
                 },
                 CommandEntry {
                     id: "format_sql",
@@ -3711,6 +3745,7 @@ mod tests {
                     group_title: "Query",
                     shortcut: shortcuts::keystroke("alt-secondary-l"),
                     keywords: "prettify beautify",
+                    unavailable: None,
                 },
                 CommandEntry {
                     id: "toggle_results",
@@ -3719,6 +3754,7 @@ mod tests {
                     group_title: "Results",
                     shortcut: shortcuts::keystroke("secondary-j"),
                     keywords: "hide show",
+                    unavailable: None,
                 },
             ],
         }
@@ -4058,6 +4094,50 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].items[0].label.as_ref(), "Format SQL");
         assert!(results[0].items[0].shortcut.is_some());
+    }
+
+    #[test]
+    fn unavailable_commands_hide_from_the_list_and_show_dimmed_in_a_search() {
+        let mut snap = sample_snapshot();
+        snap.commands.push(CommandEntry {
+            id: "export_results",
+            label: "Export Results".into(),
+            group: shortcuts::Group::Query,
+            group_title: "Query",
+            shortcut: shortcuts::keystroke("secondary-e"),
+            keywords: "download csv parquet save",
+            unavailable: Some("No results to export".into()),
+        });
+        snap.commands.push(CommandEntry {
+            id: "run_and_export",
+            label: "Run and Export".into(),
+            group: shortcuts::Group::Query,
+            group_title: "Query",
+            shortcut: None,
+            keywords: "execute download csv parquet",
+            unavailable: None,
+        });
+
+        // The full list hides the command that cannot act now.
+        let list = snap.search_commands("");
+        let listed: Vec<&str> = list
+            .iter()
+            .flat_map(|section| &section.items)
+            .map(|item| item.label.as_ref())
+            .collect();
+        assert!(!listed.contains(&"Export Results"));
+        assert!(listed.contains(&"Run and Export"));
+
+        // A search shows it last, dimmed, with the reason in the place of its
+        // shortcut, even when it matches better.
+        let found = snap.search_commands("export");
+        let items = &found[0].items;
+        assert_eq!(items[0].label.as_ref(), "Run and Export");
+        let export = items.last().unwrap();
+        assert_eq!(export.label.as_ref(), "Export Results");
+        assert!(export.dimmed);
+        assert_eq!(export.kind_label.as_deref(), Some("No results to export"));
+        assert!(export.shortcut.is_none());
     }
 
     #[test]
