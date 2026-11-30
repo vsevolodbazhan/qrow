@@ -1,0 +1,692 @@
+//! Go to Definition: what a name at the cursor of the SQL editor refers to.
+//!
+//! [`super::definition`] reads the dotted name at the cursor, takes the part
+//! of the name that the cursor is on, and resolves it with the same scope
+//! analysis as the suggestions: to a schema, a table or view, or a column of
+//! the cached catalog, or to the place in the SQL where a common table
+//! expression, a derived subquery, or one of their columns is declared.
+
+use super::scope::{self, Projection, ScopeAnalysis, SourceRef, VirtualRelation};
+use super::{RELATION_WORDS, RESERVED, Source, Token, is_sorted_word};
+use crate::catalog::{Catalog, Relation, Schema};
+use crate::model::DatabaseType;
+use crate::sql::{Kind, name_part, tokens_for};
+use std::ops::Range;
+
+/// How deep the search for a column follows `*` through nested CTEs and
+/// subqueries. A recursive CTE refers to itself, so the search must stop.
+const MAX_DEPTH: usize = 16;
+
+/// A place in the SQL text: a CTE, a derived subquery, or one of their
+/// columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKind {
+    Cte,
+    Subquery,
+    Column,
+}
+
+/// What a name refers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A schema. `cached` tells whether the cached catalog has it.
+    Schema { schema: String, cached: bool },
+    /// A table or view. `cached` tells whether the cached catalog has it.
+    /// Names that the catalog has use the letter case of the catalog.
+    Relation {
+        schema: String,
+        relation: String,
+        cached: bool,
+    },
+    /// A column of a table or view. `cached` tells whether the cached
+    /// catalog has the column.
+    Column {
+        schema: String,
+        relation: String,
+        column: String,
+        cached: bool,
+    },
+    /// A declaration in the SQL text. `owner` is the CTE or subquery of a
+    /// column.
+    Local {
+        kind: LocalKind,
+        name: String,
+        owner: Option<String>,
+        range: Range<usize>,
+    },
+}
+
+/// One thing that a name can refer to, with the alias or relation name
+/// that the statement gives its source. An unqualified column that more
+/// than one source of the statement has gives one choice for each source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub via: Option<String>,
+    pub target: Target,
+}
+
+/// The definition of the name at the cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    /// The part of the dotted name at the cursor, with its quotes.
+    pub origin: Range<usize>,
+    /// That part, without quotes.
+    pub name: String,
+    pub choices: Vec<Choice>,
+}
+
+/// One part of a dotted name.
+struct Part {
+    name: String,
+    range: Range<usize>,
+}
+
+/// Whether `token` can be a part of a name: an identifier, or a word that is
+/// not reserved.
+fn name_of(token: &Token<'_>, database_type: DatabaseType) -> Option<String> {
+    if !matches!(token.kind, Kind::Plain | Kind::Identifier) {
+        return None;
+    }
+    if token.kind == Kind::Plain && is_sorted_word(token.text, &RESERVED) {
+        return None;
+    }
+    name_part(token.text, token.kind, database_type)
+}
+
+fn is_dot(token: &Token<'_>) -> bool {
+    token.kind == Kind::Plain && token.text == "."
+}
+
+/// The definition at byte `offset` of `sql`, in the statement `statement`.
+pub(super) fn definition_in(
+    sql: &str,
+    offset: usize,
+    database_type: DatabaseType,
+    statement: Range<usize>,
+    catalog: Option<&Catalog>,
+    default_schema: &str,
+) -> Option<Definition> {
+    let tokens: Vec<Token> = tokens_for(&sql[statement.clone()], database_type)
+        .into_iter()
+        .map(|(range, kind)| {
+            let range = range.start + statement.start..range.end + statement.start;
+            Token {
+                text: &sql[range.clone()],
+                range,
+                kind,
+            }
+        })
+        .collect();
+    // The name that has the cursor, or else the name that ends at it.
+    let at = tokens
+        .iter()
+        .position(|token| {
+            token.range.start <= offset
+                && offset < token.range.end
+                && name_of(token, database_type).is_some()
+        })
+        .or_else(|| {
+            tokens.iter().position(|token| {
+                token.range.end == offset && name_of(token, database_type).is_some()
+            })
+        })?;
+    // The whole dotted name around it.
+    let mut first = at;
+    while first >= 2
+        && is_dot(&tokens[first - 1])
+        && name_of(&tokens[first - 2], database_type).is_some()
+    {
+        first -= 2;
+    }
+    let mut last = at;
+    while last + 2 < tokens.len()
+        && is_dot(&tokens[last + 1])
+        && name_of(&tokens[last + 2], database_type).is_some()
+    {
+        last += 2;
+    }
+    let parts: Vec<Part> = (first..=last)
+        .step_by(2)
+        .map(|index| Part {
+            name: name_of(&tokens[index], database_type).unwrap_or_default(),
+            range: tokens[index].range.clone(),
+        })
+        .collect();
+    let segment = (at - first) / 2;
+    let next = tokens[last + 1..].iter().find(|token| !token.is_blank());
+    // A function call, like `count(` or `schema.function(`.
+    if next.is_some_and(|token| token.kind == Kind::Plain && token.text == "(") {
+        return None;
+    }
+    let previous = tokens[..first].iter().rev().find(|token| !token.is_blank());
+    let in_from = super::clause_is_from(&tokens[..first]);
+    let relation = previous.is_some_and(|token| {
+        token.is(&RELATION_WORDS) || (token.kind == Kind::Plain && token.text == "," && in_from)
+    });
+    // An alias after a table in FROM, like `b` in `FROM bookings b`, or
+    // after AS, like `total` in `SELECT sum(amount) AS total`.
+    if !relation && (in_from || previous.is_some_and(|token| token.is(&["AS"]))) {
+        return None;
+    }
+    let analysis = scope::analyze(&tokens, offset, database_type);
+    let resolver = Resolver {
+        catalog: catalog.filter(|catalog| catalog.fetched_at.is_some()),
+        analysis: &analysis,
+        database_type,
+        default_schema,
+    };
+    let origin = parts[segment].range.clone();
+    // A declaration is its own definition.
+    if resolver.declares(&origin) {
+        return None;
+    }
+    let choices = if relation {
+        resolver.relation_place(&parts, segment)
+    } else {
+        resolver.column_place(&parts, segment)
+    };
+    if choices.is_empty() {
+        return None;
+    }
+    Some(Definition {
+        origin,
+        name: parts[segment].name.clone(),
+        choices,
+    })
+}
+
+struct Resolver<'a> {
+    catalog: Option<&'a Catalog>,
+    analysis: &'a ScopeAnalysis,
+    database_type: DatabaseType,
+    default_schema: &'a str,
+}
+
+/// The columns of a source, found or not.
+enum Found {
+    Target(Target),
+    /// The source has no such column.
+    Missing,
+    /// The catalog has not read the columns of the source.
+    Unknown {
+        schema: String,
+        relation: String,
+    },
+}
+
+impl<'a> Resolver<'a> {
+    fn same(&self, a: &str, b: &str) -> bool {
+        super::same_ident(a, b, self.database_type)
+    }
+
+    /// Whether `range` is the name of a CTE or a name in the explicit
+    /// column list of a CTE.
+    fn declares(&self, range: &Range<usize>) -> bool {
+        self.analysis.ctes.iter().any(|cte| {
+            cte.name_range.as_ref() == Some(range) || cte.explicit_ranges.contains(range)
+        })
+    }
+
+    fn schema(&self, name: &str) -> Option<(&'a String, &'a Schema)> {
+        let catalog = self.catalog?;
+        catalog
+            .schemas
+            .get_key_value(name)
+            .or_else(|| {
+                catalog
+                    .schemas
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            })
+            .map(|(key, schema)| (key, schema.as_ref()))
+    }
+
+    fn relation(&self, schema: &str, name: &str) -> Option<(&'a String, &'a String, &'a Relation)> {
+        let (schema_name, node) = self.schema(schema)?;
+        let relations = node.relations.as_ref()?;
+        relations
+            .get_key_value(name)
+            .or_else(|| {
+                relations
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            })
+            .map(|(key, relation)| (schema_name, key, relation.as_ref()))
+    }
+
+    fn schema_target(&self, schema: &str) -> Target {
+        match self.schema(schema) {
+            Some((name, _)) => Target::Schema {
+                schema: name.clone(),
+                cached: true,
+            },
+            None => Target::Schema {
+                schema: schema.to_owned(),
+                cached: false,
+            },
+        }
+    }
+
+    fn relation_target(&self, schema: Option<&str>, name: &str) -> Target {
+        let schema = schema.unwrap_or(self.default_schema);
+        match self.relation(schema, name) {
+            Some((schema, relation, _)) => Target::Relation {
+                schema: schema.clone(),
+                relation: relation.clone(),
+                cached: true,
+            },
+            None => Target::Relation {
+                schema: self
+                    .schema(schema)
+                    .map_or_else(|| schema.to_owned(), |(name, _)| name.clone()),
+                relation: name.to_owned(),
+                cached: false,
+            },
+        }
+    }
+
+    /// The column `column` of the catalog relation `name` in `schema`.
+    fn catalog_column(&self, schema: Option<&str>, name: &str, column: &str) -> Found {
+        let schema = schema.unwrap_or(self.default_schema);
+        let Some((schema_name, relation_name, relation)) = self.relation(schema, name) else {
+            return Found::Unknown {
+                schema: self
+                    .schema(schema)
+                    .map_or_else(|| schema.to_owned(), |(name, _)| name.clone()),
+                relation: name.to_owned(),
+            };
+        };
+        let Some(columns) = relation.columns.as_deref() else {
+            return Found::Unknown {
+                schema: schema_name.clone(),
+                relation: relation_name.clone(),
+            };
+        };
+        let found = columns
+            .iter()
+            .find(|candidate| candidate.name == column)
+            .or_else(|| {
+                columns
+                    .iter()
+                    .find(|candidate| self.same(&candidate.name, column))
+            })
+            .or_else(|| {
+                columns
+                    .iter()
+                    .find(|candidate| candidate.name.eq_ignore_ascii_case(column))
+            });
+        match found {
+            Some(found) => Found::Target(Target::Column {
+                schema: schema_name.clone(),
+                relation: relation_name.clone(),
+                column: found.name.clone(),
+                cached: true,
+            }),
+            None => Found::Missing,
+        }
+    }
+
+    /// The innermost CTE named `name` in `visible`.
+    fn cte(&self, visible: &[usize], name: &str) -> Option<&'a VirtualRelation> {
+        visible
+            .iter()
+            .rev()
+            .filter_map(|&id| self.analysis.ctes.get(id))
+            .find(|cte| self.same(&cte.name, name))
+    }
+
+    fn local(&self, relation: &VirtualRelation, kind: LocalKind) -> Option<Target> {
+        Some(Target::Local {
+            kind,
+            name: relation.name.clone(),
+            owner: None,
+            range: relation.name_range.clone()?,
+        })
+    }
+
+    /// A table name after FROM, JOIN, and the other words that a table
+    /// name follows.
+    fn relation_place(&self, parts: &[Part], segment: usize) -> Vec<Choice> {
+        let last = parts.len() - 1;
+        let target = if segment == last {
+            if parts.len() == 1
+                && let Some(cte) = self.cte(&self.analysis.visible_ctes, &parts[0].name)
+            {
+                self.local(cte, LocalKind::Cte)
+            } else {
+                let schema = (last >= 1).then(|| parts[last - 1].name.as_str());
+                Some(self.relation_target(schema, &parts[last].name))
+            }
+        } else if segment + 1 == last {
+            Some(self.schema_target(&parts[segment].name))
+        } else {
+            // A catalog of Trino, before the schema.
+            None
+        };
+        target
+            .map(|target| Choice { via: None, target })
+            .into_iter()
+            .collect()
+    }
+
+    /// A name in an expression: a column, or the qualifier of a column.
+    fn column_place(&self, parts: &[Part], segment: usize) -> Vec<Choice> {
+        let last = parts.len() - 1;
+        if parts.len() == 1 {
+            return self.unqualified_column(&parts[0].name);
+        }
+        let qualifier = &parts[last - 1].name;
+        let schema = (last >= 2).then(|| parts[last - 2].name.as_str());
+        let target = if segment == last {
+            self.qualified_column(schema, qualifier, &parts[last].name)
+        } else if segment + 1 == last {
+            self.qualifier(schema, qualifier)
+        } else if segment + 2 == last {
+            Some(self.schema_target(&parts[segment].name))
+        } else {
+            None
+        };
+        target
+            .map(|target| Choice {
+                via: (segment == last).then(|| qualifier.clone()),
+                target,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// The source of the statement that `qualifier` names: an alias, a table
+    /// name, a CTE, or a subquery alias, in the scope at the cursor and then
+    /// in the enclosing scopes.
+    fn scope_source(&self, qualifier: &str) -> Option<ScopeEntry<'a>> {
+        let analysis = self.analysis;
+        if let Some(sub) = analysis
+            .subqueries
+            .iter()
+            .find(|sub| self.same(&sub.name, qualifier))
+        {
+            return Some(ScopeEntry::Subquery(sub));
+        }
+        if let Some(source) = analysis
+            .sources
+            .iter()
+            .find(|source| self.same(source.qualifier(), qualifier))
+        {
+            return Some(ScopeEntry::Named(source, &analysis.visible_ctes));
+        }
+        if let Some(sub) = analysis
+            .outer_subqueries
+            .iter()
+            .find(|sub| self.same(&sub.name, qualifier))
+        {
+            return Some(ScopeEntry::Subquery(sub));
+        }
+        analysis
+            .outer_sources
+            .iter()
+            .find(|outer| self.same(outer.source.qualifier(), qualifier))
+            .map(|outer| ScopeEntry::Named(&outer.source, &outer.visible_ctes))
+    }
+
+    /// The qualifier in `qualifier.column`, or the relation in
+    /// `schema.relation.column`.
+    fn qualifier(&self, schema: Option<&str>, qualifier: &str) -> Option<Target> {
+        if schema.is_none() {
+            match self.scope_source(qualifier) {
+                Some(ScopeEntry::Subquery(sub)) => return self.local(sub, LocalKind::Subquery),
+                Some(ScopeEntry::Named(source, visible)) => {
+                    if source.schema.is_none()
+                        && let Some(cte) = self.cte(visible, &source.name)
+                    {
+                        return self.local(cte, LocalKind::Cte);
+                    }
+                    return Some(self.relation_target(source.schema.as_deref(), &source.name));
+                }
+                None => {}
+            }
+            if let Some(cte) = self.cte(&self.analysis.visible_ctes, qualifier) {
+                return self.local(cte, LocalKind::Cte);
+            }
+        }
+        Some(self.relation_target(schema, qualifier))
+    }
+
+    /// The column in `qualifier.column` or `schema.relation.column`.
+    fn qualified_column(
+        &self,
+        schema: Option<&str>,
+        qualifier: &str,
+        column: &str,
+    ) -> Option<Target> {
+        if schema.is_none() {
+            match self.scope_source(qualifier) {
+                Some(ScopeEntry::Subquery(sub)) => {
+                    return self.virtual_column(sub, column, 0);
+                }
+                Some(ScopeEntry::Named(source, visible)) => {
+                    return self.found(self.named_column(source, visible, column, 0), column);
+                }
+                None => {}
+            }
+            if let Some(cte) = self.cte(&self.analysis.visible_ctes, qualifier) {
+                return self.virtual_column(cte, column, 0);
+            }
+        }
+        self.found(self.catalog_column(schema, qualifier, column), column)
+    }
+
+    /// A qualified column. A table without cached columns still names the
+    /// column, so its table can show its columns.
+    fn found(&self, found: Found, column: &str) -> Option<Target> {
+        match found {
+            Found::Target(target) => Some(target),
+            Found::Missing => None,
+            Found::Unknown { schema, relation } => Some(Target::Column {
+                schema,
+                relation,
+                column: column.to_owned(),
+                cached: false,
+            }),
+        }
+    }
+
+    /// A column without a qualifier: every source of the scope at the
+    /// cursor that has it, or else of the enclosing scopes.
+    fn unqualified_column(&self, column: &str) -> Vec<Choice> {
+        let analysis = self.analysis;
+        let mut entries: Vec<ScopeEntry<'a>> = Vec::new();
+        if analysis.scope_order.is_empty() {
+            entries.extend(
+                analysis
+                    .sources
+                    .iter()
+                    .map(|source| ScopeEntry::Named(source, &analysis.visible_ctes)),
+            );
+            entries.extend(analysis.subqueries.iter().map(ScopeEntry::Subquery));
+        } else {
+            for entry in &analysis.scope_order {
+                match *entry {
+                    scope::ScopeSource::Named(index) => {
+                        if let Some(source) = analysis.sources.get(index) {
+                            entries.push(ScopeEntry::Named(source, &analysis.visible_ctes));
+                        }
+                    }
+                    scope::ScopeSource::Subquery(index) => {
+                        if let Some(sub) = analysis.subqueries.get(index) {
+                            entries.push(ScopeEntry::Subquery(sub));
+                        }
+                    }
+                }
+            }
+        }
+        let mut choices = self.owners(&entries, column);
+        if choices.is_empty() {
+            // A correlated subquery can use the columns of the query around it.
+            let outer: Vec<ScopeEntry<'a>> = analysis
+                .outer_sources
+                .iter()
+                .map(|outer| ScopeEntry::Named(&outer.source, &outer.visible_ctes))
+                .chain(analysis.outer_subqueries.iter().map(ScopeEntry::Subquery))
+                .collect();
+            choices = self.owners(&outer, column);
+        }
+        if choices.is_empty()
+            && let [ScopeEntry::Named(source, visible)] = entries.as_slice()
+            && let Found::Unknown { schema, relation } =
+                self.named_column(source, visible, column, 0)
+        {
+            // The only table of the statement, without cached columns.
+            choices.push(Choice {
+                via: Some(source.qualifier().to_owned()),
+                target: Target::Column {
+                    schema,
+                    relation,
+                    column: column.to_owned(),
+                    cached: false,
+                },
+            });
+        }
+        choices
+    }
+
+    /// The sources in `entries` that have `column`.
+    fn owners(&self, entries: &[ScopeEntry<'a>], column: &str) -> Vec<Choice> {
+        let mut choices: Vec<Choice> = Vec::new();
+        for entry in entries {
+            let (via, target) = match entry {
+                ScopeEntry::Subquery(sub) => {
+                    (sub.name.clone(), self.virtual_column(sub, column, 0))
+                }
+                ScopeEntry::Named(source, visible) => (
+                    source.qualifier().to_owned(),
+                    match self.named_column(source, visible, column, 0) {
+                        Found::Target(target) => Some(target),
+                        _ => None,
+                    },
+                ),
+            };
+            if let Some(target) = target
+                && !choices.iter().any(|choice| choice.target == target)
+            {
+                choices.push(Choice {
+                    via: Some(via),
+                    target,
+                });
+            }
+        }
+        choices
+    }
+
+    /// The column `column` of a named source: a CTE that `visible` has, or a
+    /// catalog relation.
+    fn named_column(
+        &self,
+        source: &Source,
+        visible: &[usize],
+        column: &str,
+        depth: usize,
+    ) -> Found {
+        if source.schema.is_none()
+            && let Some(cte) = self.cte(visible, &source.name)
+        {
+            return match self.virtual_column(cte, column, depth + 1) {
+                Some(target) => Found::Target(target),
+                None => Found::Missing,
+            };
+        }
+        self.catalog_column(source.schema.as_deref(), &source.name, column)
+    }
+
+    /// Where the CTE or subquery `relation` declares its column `column`:
+    /// its explicit column list, an item of its `SELECT` list, or, through
+    /// `*`, the column of one of its sources.
+    fn virtual_column(
+        &self,
+        relation: &VirtualRelation,
+        column: &str,
+        depth: usize,
+    ) -> Option<Target> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let local = |range: &Range<usize>, name: &str| Target::Local {
+            kind: LocalKind::Column,
+            name: name.to_owned(),
+            owner: Some(relation.name.clone()),
+            range: range.clone(),
+        };
+        if let Some(explicit) = &relation.explicit_columns
+            && let Some(index) = explicit.iter().position(|name| self.same(name, column))
+        {
+            return relation
+                .explicit_ranges
+                .get(index)
+                .map(|range| local(range, &explicit[index]));
+        }
+        for projection in &relation.projections {
+            match projection {
+                Projection::Column {
+                    name,
+                    range: Some(range),
+                    ..
+                } if self.same(name, column) => return Some(local(range, name)),
+                Projection::All => {
+                    for source in &relation.sources {
+                        if let Some(target) =
+                            self.source_ref_column(relation, source, column, depth)
+                        {
+                            return Some(target);
+                        }
+                    }
+                }
+                Projection::QualifiedAll { schema, qualifier } => {
+                    let source = relation.sources.iter().find(|source| match source {
+                        SourceRef::Subquery { alias, .. } => {
+                            schema.is_none() && self.same(alias, qualifier)
+                        }
+                        SourceRef::Named(named) => {
+                            self.same(named.qualifier(), qualifier)
+                                || self.same(&named.name, qualifier)
+                        }
+                    });
+                    if let Some(source) = source
+                        && let Some(target) =
+                            self.source_ref_column(relation, source, column, depth)
+                    {
+                        return Some(target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn source_ref_column(
+        &self,
+        relation: &VirtualRelation,
+        source: &SourceRef,
+        column: &str,
+        depth: usize,
+    ) -> Option<Target> {
+        match source {
+            SourceRef::Subquery { subquery, .. } => {
+                let sub = relation.subqueries.get(*subquery)?;
+                self.virtual_column(sub, column, depth + 1)
+            }
+            SourceRef::Named(named) => {
+                match self.named_column(named, &relation.visible_ctes, column, depth + 1) {
+                    Found::Target(target) => Some(target),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// A source in a scope.
+enum ScopeEntry<'a> {
+    /// A named relation or CTE, with the CTEs visible where it is named.
+    Named(&'a Source, &'a [usize]),
+    Subquery(&'a VirtualRelation),
+}

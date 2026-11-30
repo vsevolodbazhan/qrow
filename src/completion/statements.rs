@@ -1,7 +1,8 @@
 //! The statement at the cursor of an editor, found again after each edit
 //! or cursor move without a new read of the whole SQL.
 
-use super::{Request, request_in};
+use super::{Definition, Request, definition::definition_in, request_in};
+use crate::catalog::Catalog;
 use crate::model::DatabaseType;
 use crate::sql::{Kind, Tokens};
 use std::ops::Range;
@@ -65,6 +66,28 @@ impl Statements {
         let request = request_in(&self.sql, offset, self.database_type, statement);
         self.last = Some((offset, request.clone()));
         request
+    }
+
+    /// The definition at byte `offset` of `sql`, as [`super::definition`]
+    /// gives it.
+    pub fn definition(
+        &mut self,
+        sql: &str,
+        offset: usize,
+        catalog: Option<&Catalog>,
+        default_schema: &str,
+    ) -> Option<Definition> {
+        self.set_text(sql);
+        let offset = offset.min(sql.len());
+        let statement = self.statement_at(offset);
+        definition_in(
+            &self.sql,
+            offset,
+            self.database_type,
+            statement,
+            catalog,
+            default_schema,
+        )
     }
 
     /// Changes the text of the index to `sql`. Only the tokens before the

@@ -2,6 +2,7 @@ use super::*;
 use crate::catalog::{CatalogColumn, RelationEntry};
 use std::collections::BTreeMap;
 
+mod definition;
 mod reference;
 
 const NOW: u64 = 100_000;
