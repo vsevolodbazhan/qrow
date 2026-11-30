@@ -313,7 +313,9 @@ Shortcuts**.
 Both modes share one modal. Type `>` at the start of the search field to switch
 from Quick Jump to Commands. Delete `>` or click the mode button in the footer
 to switch back. Use **↑** and **↓** to move selection, **Enter** to open or run
-the selected row, and **Escape** to close the modal. You can change the
+the selected row, and **Escape** to close the modal. Both shortcuts work also
+while the **Show dbt details** sheet is open: the modal opens on top of the
+sheet. You can change the
 shortcuts of **Quick Jump** and **Command Palette** in **Settings →
 Shortcuts**.
 

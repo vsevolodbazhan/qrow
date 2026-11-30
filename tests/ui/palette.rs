@@ -351,11 +351,17 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
         profiles: vec![profile],
         ..Workspace::default()
     };
+    let saved_index = dir.path().join("dbt");
     let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+    // Quick Jump knows the dbt resource of a table after the parse of the
+    // manifest, which saves its index.
+    app.wait_until(cx, "the dbt index", TIMEOUT, |_, _| {
+        std::fs::read_dir(&saved_index).is_ok_and(|mut files| files.next().is_some())
+    });
 
     let model_id = dbt_manifest::model_id(1);
 
-    // Wait for the background dbt manifest parser to index the model.
+    // Search for the table of the model.
     app.press(cx, "secondary-k");
     app.wait_for(cx, "command-palette");
     type_in_palette(&app, cx, &model_table);
@@ -378,6 +384,13 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
     app.wait_until(cx, "dbt details sheet opened", TIMEOUT, |window, _| {
         label(window, "dbt-details-Unique ID").as_deref() == Some(model_id.as_str())
     });
+
+    // Quick Jump opens on top of the open sheet.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    app.press(cx, "escape");
+    app.wait_gone(cx, "command-palette");
+    app.wait_for(cx, "dbt-details-Unique ID");
 
     // A column of the table opens the dbt details at its definition.
     app.press(cx, "escape");

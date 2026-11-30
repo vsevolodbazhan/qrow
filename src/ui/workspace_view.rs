@@ -1799,6 +1799,20 @@ impl Render for WindowView {
                 this.content
                     .update(cx, |content, cx| content.request_user_quit(window, cx));
             }))
+            // The palette opens also from a side sheet, which is outside the
+            // workspace. It opens on top of the sheet.
+            .on_action(cx.listener(|this, action: &OpenQuickJump, window, cx| {
+                this.content.update(cx, |content, cx| {
+                    content.open_quick_jump(action, window, cx)
+                });
+            }))
+            .on_action(
+                cx.listener(|this, action: &OpenCommandPalette, window, cx| {
+                    this.content.update(cx, |content, cx| {
+                        content.open_command_palette(action, window, cx)
+                    });
+                }),
+            )
             // Settings opens also from a dialog, which is outside the workspace.
             .on_action(cx.listener(|this, action: &OpenSettings, window, cx| {
                 this.content

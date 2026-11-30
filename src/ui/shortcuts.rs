@@ -132,6 +132,9 @@ const INPUT: &str = "Input";
 /// them. A binding without a context would match at the deepest level and
 /// win over every nested binding.
 pub(crate) const WORKSPACE: &str = "Qrow";
+/// The key context of a side sheet, like the dbt details. The window draws
+/// sheets outside the workspace.
+const SHEET: &str = "Sheet";
 
 /// The default shortcut of a command.
 #[derive(Clone, Copy, Debug)]
@@ -630,7 +633,8 @@ fn base_commands() -> Vec<Command> {
             Application,
             Window,
             Keys("secondary-k"),
-            [(OpenQuickJump, None)]
+            // The dbt details sheet is outside the workspace.
+            [(OpenQuickJump, None), (OpenQuickJump, Some(SHEET))]
         ),
         command!(
             "command_palette",
@@ -638,7 +642,10 @@ fn base_commands() -> Vec<Command> {
             Application,
             Window,
             Keys("secondary-shift-p"),
-            [(OpenCommandPalette, None)]
+            [
+                (OpenCommandPalette, None),
+                (OpenCommandPalette, Some(SHEET))
+            ]
         ),
         command!(
             "activity",
