@@ -184,6 +184,22 @@ pub(super) struct SqlHover {
 }
 
 impl Qrow {
+    /// The window bounds of `range` of the text of the active SQL editor,
+    /// when it shows. For tests.
+    pub fn sql_text_bounds(&self, range: Range<usize>, cx: &App) -> Option<Bounds<Pixels>> {
+        self.tabs
+            .get(self.active)?
+            .input
+            .read(cx)
+            .range_to_bounds(&range)
+    }
+
+    /// Whether the window holds the loaded metadata cache of `profile`.
+    /// For tests.
+    pub fn catalog_loaded(&self, profile: Uuid) -> bool {
+        self.catalog.catalog(profile).is_some()
+    }
+
     /// The text of the dbt details box under the pointer. For tests.
     pub fn sql_hover_text(&self) -> Option<String> {
         self.sql_hover

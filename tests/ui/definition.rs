@@ -711,3 +711,83 @@ fn a_secondary_click_on_a_table_selects_it_in_the_tree(cx: &mut TestAppContext) 
     });
     wait_selected(&app, cx, long);
 }
+
+/// A long Trino tab, scrolled to its last statement, as in a real workspace.
+#[gpui_kit::test]
+fn a_secondary_click_works_at_the_end_of_a_long_trino_tab(cx: &mut TestAppContext) {
+    use gpui_kit::InputEvent as _;
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = offline_profile("trino");
+    profile.database_type = qrow::model::DatabaseType::Trino;
+    profile.trino_schema = "avia".into();
+    profile.catalog.refresh = qrow::model::CatalogRefresh::WhileConnected;
+    let mut catalog = Catalog::new(&profile);
+    catalog.apply_schemas(
+        vec!["avia".into(), "integrations".into()],
+        &CatalogSettings::default(),
+        1,
+    );
+    catalog.apply_relations("integrations", None, vec![table("bookings")], 1);
+    catalog.apply_columns(
+        "integrations",
+        Some("bookings"),
+        BTreeMap::from([("bookings".into(), vec![column("id")])]),
+        1,
+    );
+    storage::save_catalog(
+        &storage::catalog_cache_path(directory.path(), profile.id),
+        &catalog,
+    )
+    .unwrap();
+    let mut sql = String::new();
+    for line in 0..300 {
+        sql.push_str(&format!("-- Комментарий {line}\nselect {line};\n"));
+    }
+    sql.push_str("\nselect *\nfrom integrations.bookings;");
+    let tab = SavedTab {
+        sql: sql.clone(),
+        ..SavedTab::new(1, Some(profile.id))
+    };
+    let profile_id = profile.id;
+    let app = TestApp::launch_in(
+        cx,
+        directory,
+        Workspace {
+            tabs: vec![tab],
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+    );
+    // Focus the editor and put the cursor at the end, so the last line shows.
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-down");
+    app.wait_until(cx, "the metadata cache", TIMEOUT, |_, cx| {
+        app.qrow
+            .upgrade()
+            .is_some_and(|qrow| qrow.read(cx).catalog_loaded(profile_id))
+    });
+    let start = sql.rfind("bookings").unwrap();
+    let bounds = app
+        .qrow
+        .update(cx, |qrow, cx| qrow.sql_text_bounds(start..start + 8, cx))
+        .unwrap()
+        .expect("the name shows");
+    let position = bounds.center();
+    let modifiers = gpui_kit::Modifiers::secondary_key();
+    app.update(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    app.settle(cx);
+    secondary_click(&app, cx, position);
+    wait_selected(&app, cx, "bookings");
+}

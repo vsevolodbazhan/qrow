@@ -2409,11 +2409,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         let position = window.mouse_position();
-        let offset = self
-            .last_bounds
-            .as_ref()
-            .filter(|bounds| bounds.contains(&position))
-            .map(|_| self.index_for_mouse_position(position).0);
+        let offset = (self.last_bounds.is_some() && self.input_bounds.contains(&position))
+            .then(|| self.index_for_mouse_position(position).0);
         M::on_modifiers_changed(self, offset, event, window, cx);
         cx.notify();
     }
@@ -2424,12 +2421,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Check if mouse is within bounds
-        let within_bounds = self
-            .last_bounds
-            .as_ref()
-            .map(|bounds| bounds.contains(&event.position))
-            .unwrap_or(false);
+        // Check if mouse is within bounds. Qrow patch: the visible input, not
+        // `last_bounds`, whose origin moves up with the scroll while its
+        // height stays the visible height. Before, a scrolled editor took
+        // no hover over its visible lines, so Cmd-hover did nothing.
+        let within_bounds = self.last_bounds.is_some() && self.input_bounds.contains(&event.position);
 
         if !within_bounds {
             // Clear hover when mouse leaves the input

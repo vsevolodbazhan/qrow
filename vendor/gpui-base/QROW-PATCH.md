@@ -174,3 +174,10 @@ as one unit.
   Before, such a theme drew no underline at all. Qrow's One Dark and CM
   Twilight themes now have a `link_text` style; the fallback covers other
   themes. Painted styles cannot be read in tests, so check them on screen.
+- `src/input/base/state.rs`: a pointer move or a modifier key counts as over
+  the input when it is inside the visible input. Before, the check used the
+  text bounds, whose origin moves up with the scroll while their height stays
+  the visible height. A scrolled editor then took no hover over its visible
+  lines: no Cmd-hover underline, no Cmd-click, and no hover box. The Qrow UI
+  test `definition::a_secondary_click_works_at_the_end_of_a_long_trino_tab`
+  checks a scrolled editor.
