@@ -38,7 +38,7 @@ const AUTOMATIC: &str = "Automatic";
 const MANUAL: &str = "Manual";
 
 /// A dbt lookup with the project and the match mode that made it.
-type CachedLookup = (DbtProject, bool, Rc<DbtLookup>);
+type CachedLookup = (DbtProject, bool, Arc<DbtLookup>);
 
 /// The dbt worker and the state of each manifest.
 pub(super) struct DbtProjects {
@@ -227,7 +227,7 @@ impl Qrow {
 
     /// The dbt lookup of one connection, reusing the per-profile cache without
     /// rebuilding lookups for unrelated connections.
-    pub(super) fn dbt_lookup(&self, profile_id: Uuid) -> Option<Rc<DbtLookup>> {
+    pub(super) fn dbt_lookup(&self, profile_id: Uuid) -> Option<Arc<DbtLookup>> {
         let profile = self
             .profiles
             .iter()
@@ -243,7 +243,7 @@ impl Qrow {
         {
             return Some(lookup.clone());
         }
-        let lookup = Rc::new(DbtLookup::new(index, project, exact));
+        let lookup = Arc::new(DbtLookup::new(index, project, exact));
         cache.insert(profile.id, (project.clone(), exact, lookup.clone()));
         Some(lookup)
     }
@@ -251,9 +251,9 @@ impl Qrow {
     /// The dbt resources of the tables of each connection with a dbt index.
     /// A lookup is made again only when its index, project, or match mode
     /// changes.
-    pub(super) fn dbt_lookups(&self) -> HashMap<Uuid, Rc<DbtLookup>> {
+    pub(super) fn dbt_lookups(&self) -> HashMap<Uuid, Arc<DbtLookup>> {
         let mut cache = self.dbt.lookups.borrow_mut();
-        let lookups: HashMap<Uuid, Rc<DbtLookup>> = self
+        let lookups: HashMap<Uuid, Arc<DbtLookup>> = self
             .profiles
             .iter()
             .filter_map(|profile| {
@@ -267,7 +267,7 @@ impl Qrow {
                 {
                     return Some((profile.id, lookup.clone()));
                 }
-                let lookup = Rc::new(DbtLookup::new(index, project, exact));
+                let lookup = Arc::new(DbtLookup::new(index, project, exact));
                 cache.insert(profile.id, (project.clone(), exact, lookup.clone()));
                 Some((profile.id, lookup))
             })
@@ -695,7 +695,7 @@ pub(super) struct DbtLookup {
 }
 
 impl DbtLookup {
-    fn new(index: Arc<Index>, project: &DbtProject, exact: bool) -> Self {
+    pub(super) fn new(index: Arc<Index>, project: &DbtProject, exact: bool) -> Self {
         let mut relations = matching::relations(&index, project);
         if exact {
             relations = relations

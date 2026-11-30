@@ -2,12 +2,12 @@
 
 use crate::dbt_manifest::{self, Shape};
 use crate::support::{
-    MemoryCredentials, TestApp, elements, label, labelled, offline_profile, selected_tree_rows,
-    shows,
+    MemoryCredentials, TestApp, bounds_of, elements, label, labelled, offline_profile,
+    selected_tree_rows, shows,
 };
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Keystroke, Role, TestAppContext};
+use gpui_kit::{Keystroke, Role, SharedString, TestAppContext};
 use qrow::{
     catalog::{Catalog, CatalogColumn, RelationEntry, RelationKind},
     model::{
@@ -95,6 +95,14 @@ fn palette_options(window: &gpui_kit::Window) -> Vec<String> {
         .collect()
 }
 
+fn tree_rows(window: &gpui_kit::Window) -> Vec<String> {
+    elements(window)
+        .into_iter()
+        .filter(|el| el.role() == Some(Role::TreeItem))
+        .filter_map(|el| el.label().map(str::to_owned))
+        .collect()
+}
+
 fn type_in_palette(app: &TestApp, cx: &mut TestAppContext, text: &str) {
     app.update(cx, |window, cx| {
         window.input(text, cx);
@@ -132,6 +140,32 @@ fn quick_jump_searches_and_navigates_to_column_table_schema_tab_and_connection(
     app.press(cx, "secondary-b");
     app.wait_gone(cx, "sidebar-title");
 
+    // A table without a dbt model opens in the tree, expanded, with its
+    // columns visible.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "avia.bookings");
+    app.wait_until(cx, "table bookings listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == "bookings")
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_for(cx, "sidebar-title");
+    app.wait_until(cx, "table bookings selected", TIMEOUT, |window, _| {
+        selected_tree_rows(window)
+            .iter()
+            .any(|row| row.contains("bookings"))
+    });
+    app.wait_until(cx, "columns of bookings shown", TIMEOUT, |window, _| {
+        tree_rows(window)
+            .iter()
+            .any(|row| row.contains("gate_number"))
+    });
+    app.press(cx, "secondary-b");
+    app.wait_gone(cx, "sidebar-title");
+
     // Open Quick Jump with ⌘K / Ctrl+K and jump to a column via `table.column`.
     app.press(cx, "secondary-k");
     app.wait_for(cx, "command-palette");
@@ -143,7 +177,7 @@ fn quick_jump_searches_and_navigates_to_column_table_schema_tab_and_connection(
         |window, _| {
             selected_palette_options(window)
                 .iter()
-                .any(|text| text.contains("bookings.gate_number"))
+                .any(|text| text == "gate_number")
         },
     );
     app.press(cx, "enter");
@@ -271,6 +305,27 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
     std::fs::write(&manifest_path, &manifest_bytes).unwrap();
 
     let mut profile = offline_profile("Rivendell");
+    // The catalog has the table of model 1, so Quick Jump shows that table
+    // once, and Enter opens the model.
+    let model_schema = dbt_manifest::model_schema(1);
+    let model_table = dbt_manifest::model_alias(1);
+    let mut catalog = Catalog::new(&profile);
+    catalog.apply_schemas(vec![model_schema.clone()], &CatalogSettings::default(), 1);
+    catalog.apply_relations(
+        &model_schema,
+        None,
+        vec![RelationEntry {
+            name: model_table.clone(),
+            kind: RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    storage::save_catalog(
+        &storage::catalog_cache_path(dir.path(), profile.id),
+        &catalog,
+    )
+    .unwrap();
     profile.dbt = Some(DbtProject {
         manifest: manifest_path.to_string_lossy().into_owned(),
         refresh: DbtRefresh::Automatic,
@@ -284,21 +339,22 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
     };
     let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
 
-    let model_name = dbt_manifest::model_name(1);
     let model_id = dbt_manifest::model_id(1);
 
     // Wait for the background dbt manifest parser to index the model.
     app.press(cx, "secondary-k");
     app.wait_for(cx, "command-palette");
-    type_in_palette(&app, cx, &model_name);
+    type_in_palette(&app, cx, &model_table);
     app.wait_until(
         cx,
-        "dbt model listed in Quick Jump",
+        "table of the dbt model listed once as a dbt resource",
         TIMEOUT,
         |window, _| {
-            selected_palette_options(window)
+            palette_options(window)
                 .iter()
-                .any(|text| text.contains(&model_name))
+                .filter(|text| **text == model_table)
+                .count()
+                == 1
         },
     );
     app.press(cx, "enter");
@@ -475,7 +531,7 @@ fn switching_modes_inside_modal_and_custom_palette_shortcuts(cx: &mut TestAppCon
         cx,
         "footer switches back to Quick Jump",
         TIMEOUT,
-        |window, _| shows(window, "Commands (>)"),
+        |window, _| label(window, "palette-mode-switch").as_deref() == Some("Commands"),
     );
 
     // Pressing custom Command Palette shortcut switches directly to Commands mode;
@@ -722,7 +778,7 @@ fn quick_jump_runs_async_search_on_large_catalog_and_confirms_latest_query(
         |window, _| {
             selected_palette_options(window)
                 .iter()
-                .any(|text| text == "table_275.col_11")
+                .any(|text| text == "col_11")
         },
     );
     app.press(cx, "enter");
@@ -762,5 +818,82 @@ fn quick_jump_runs_async_search_on_large_catalog_and_confirms_latest_query(
         selected_tree_rows(window)
             .iter()
             .any(|row| row.contains("col_05"))
+    });
+}
+
+#[gpui_kit::test]
+fn quick_jump_rows_show_the_path_below_and_cut_long_names_with_a_tooltip(cx: &mut TestAppContext) {
+    let long = "invoices_partner_commission_adjustments_daily_snapshot_with_currency_rates_v2";
+    let dir = tempfile::tempdir().unwrap();
+    let rivendell = offline_profile("Rivendell");
+    let mut catalog = Catalog::new(&rivendell);
+    catalog.apply_schemas(vec!["billing".into()], &CatalogSettings::default(), 1);
+    catalog.apply_relations(
+        "billing",
+        None,
+        vec![RelationEntry {
+            name: long.into(),
+            kind: RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    let path = storage::catalog_cache_path(dir.path(), rivendell.id);
+    storage::save_catalog(&path, &catalog).unwrap();
+    let key = format!("rel:{}:billing:{long}", rivendell.id);
+
+    let workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(rivendell.id))],
+        profiles: vec![rivendell],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+    cx.simulate_window_resize(
+        app.window,
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(640.)),
+    );
+
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "invoices_partner");
+    let label_id: SharedString = format!("palette-label-{key}").into();
+    let path_id: SharedString = format!("palette-path-{key}-0").into();
+    app.wait_until(cx, "long relation listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == long)
+    });
+    app.wait_for(cx, label_id.clone());
+
+    app.update(cx, |window, _| {
+        let palette = bounds_of(window, "command-palette");
+        let name = bounds_of(window, &label_id);
+        let schema = bounds_of(window, &path_id);
+        // The name uses the width of the row, and ends inside the palette.
+        assert!(
+            name.size.width > palette.size.width / 2.,
+            "name {name:?} in {palette:?}"
+        );
+        assert!(
+            name.right() < palette.right(),
+            "name {name:?} in {palette:?}"
+        );
+        // The schema is on a second line, and starts at the left of the name.
+        assert!(schema.top() >= name.bottom(), "{schema:?} below {name:?}");
+        assert_eq!(schema.left(), name.left());
+    });
+
+    // The cut name shows in full on hover; the schema that fits does not.
+    app.hover(cx, label_id.clone());
+    cx.executor().advance_clock(Duration::from_millis(800));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("tooltip").is_some())
+    });
+    app.hover(cx, path_id.clone());
+    cx.executor().advance_clock(Duration::from_millis(800));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("tooltip").is_none())
     });
 }

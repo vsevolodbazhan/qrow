@@ -283,14 +283,25 @@ requests:
   dotted name such as `table.column` or `schema.table.column` to match columns
   and relations directly. Enter `table.` with a trailing dot to list columns of
   a matching table.
-- dbt resources from loaded manifests.
 - Open query tabs across all connections in the active workspace.
 - Connections and workspaces.
 
+Each result shows its name on the first line, with the column type for a
+column. The second line shows where the item is, for example
+`connection / schema / table`. The connection shows only when the workspace
+has more than one connection. The parts of the path that match the search are
+bold. A tag, such as **Active** or **Read-only**, shows the state of a tab,
+connection, or workspace. Hover over a cut name to see the full name.
+
+A table or view that a dbt model, seed, snapshot, or source builds shows its
+dbt kind, for example `dbt table`, in place of **Table**. Selecting it opens
+the **Show dbt details** sheet. A dbt resource without a table in the cached
+catalog does not show in Quick Jump.
+
 Selecting a schema, table, view, or column opens the Connections sidebar if it
 is hidden, expands the parent nodes, selects the row, and scrolls it into view.
-Selecting a dbt resource opens the **Show dbt details** sheet. Selecting a tab,
-connection, or workspace switches to it.
+A table or view also expands to show its columns. Selecting a tab, connection,
+or workspace switches to it.
 
 Press **⇧⌘P** (**Ctrl+Shift+P** on Linux and Windows) or select **View →
 Command palette…** to open the Command Palette. It searches available Qrow

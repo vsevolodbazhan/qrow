@@ -642,7 +642,7 @@ fn relation_matches(
 struct Builder<'a> {
     tree: &'a CatalogTree,
     /// The dbt resources of the tables of each connection.
-    dbt: &'a HashMap<Uuid, Rc<super::dbt::DbtLookup>>,
+    dbt: &'a HashMap<Uuid, Arc<super::dbt::DbtLookup>>,
     search: String,
     /// `search` as the parts of a qualified name.
     names: NameSearch,
@@ -1789,12 +1789,31 @@ impl Qrow {
                 self.catalog.expanded.insert(conn_id.clone());
                 self.catalog.collapsed.remove(&conn_id);
             }
-            CatalogTarget::Relation { schema, .. } => {
+            CatalogTarget::Relation {
+                schema, relation, ..
+            } => {
+                // Expand the table too, so that its columns show.
                 let s_id = schema_id(profile, schema);
+                let r_id = relation_id(profile, schema, relation);
                 self.catalog.expanded.insert(conn_id.clone());
                 self.catalog.expanded.insert(s_id.clone());
+                self.catalog.expanded.insert(r_id.clone());
                 self.catalog.collapsed.remove(&conn_id);
                 self.catalog.collapsed.remove(&s_id);
+                self.catalog.collapsed.remove(&r_id);
+                if self.catalog_warm(profile)
+                    && self
+                        .catalog
+                        .catalog(profile)
+                        .and_then(|catalog| catalog.relation(schema, relation))
+                        .is_some_and(|relation| relation.columns.is_none())
+                {
+                    self.refresh_catalog(
+                        profile,
+                        Scope::Relation(schema.clone(), relation.clone()),
+                        cx,
+                    );
+                }
             }
             CatalogTarget::Column {
                 schema, relation, ..
@@ -3240,7 +3259,7 @@ fn row_tooltip_view(text: &str, window: &mut Window, cx: &mut App) -> AnyView {
 
 /// A column type in lowercase, so that all connection types look the same.
 /// Quoted names, such as a PostgreSQL type `"MyEnum"`, keep their case.
-fn display_type(data_type: &str) -> String {
+pub(super) fn display_type(data_type: &str) -> String {
     let mut quote = None;
     data_type
         .chars()

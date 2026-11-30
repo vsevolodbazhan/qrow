@@ -6,12 +6,11 @@
 //! connections, workspaces, cached catalog schemas/tables/columns, dbt
 //! resources, and Qrow commands with their current shortcuts.
 
-use super::catalog_tree::CatalogTarget;
-use super::dbt::resource_label;
+use super::catalog_tree::{CatalogTarget, display_type};
+use super::dbt::DbtLookup;
 use super::shortcuts;
 use super::*;
 use crate::catalog::{Catalog, CatalogColumn, RelationKind};
-use crate::dbt::{Entry as DbtEntry, Index as DbtIndex, Kind as DbtKind};
 use crate::model::DatabaseType;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::tooltip::{ManagedTooltipExt as _, Tooltip};
@@ -21,6 +20,7 @@ use gpui_kit::component::{
     command::{Command, CommandGroup, CommandItem, CommandState},
     h_flex,
     kbd::Kbd,
+    tag::Tag,
     v_flex,
 };
 use std::{
@@ -44,7 +44,6 @@ const MAX_RESULTS: usize = 50;
 const SYNC_SEARCH_ITEM_LIMIT: usize = 250;
 
 /// Maximum items per catalog/dbt category when the Quick Jump query is empty.
-const EMPTY_DBT_LIMIT: usize = 8;
 const EMPTY_RELATION_LIMIT: usize = 10;
 const EMPTY_SCHEMA_LIMIT: usize = 8;
 
@@ -103,15 +102,21 @@ struct ConnectionItem {
     id: Uuid,
     name: String,
     database_type: DatabaseType,
+    /// Search text for the type, the database or host, and the read-only state.
     detail: String,
+    /// The database name, or the host when the database is empty.
+    location: Option<String>,
+    read_only: bool,
     active: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CatalogProfile {
     id: Uuid,
     name: String,
     active: bool,
+    /// The dbt resources of the tables of the connection.
+    dbt: Option<Arc<DbtLookup>>,
 }
 
 /// Connections that share one immutable `Arc<Catalog>`.
@@ -122,13 +127,6 @@ struct CatalogProfile {
 #[derive(Clone)]
 struct CatalogGroup {
     catalog: Arc<Catalog>,
-    profiles: Vec<CatalogProfile>,
-}
-
-/// Connections that share one immutable `Arc<DbtIndex>`.
-#[derive(Clone)]
-struct DbtGroup {
-    index: Arc<DbtIndex>,
     profiles: Vec<CatalogProfile>,
 }
 
@@ -149,7 +147,6 @@ struct PaletteSnapshot {
     workspaces: Vec<WorkspaceItem>,
     tabs: Vec<TabItem>,
     connections: Vec<ConnectionItem>,
-    dbt_groups: Vec<DbtGroup>,
     catalog_groups: Vec<CatalogGroup>,
     commands: Vec<CommandEntry>,
 }
@@ -159,12 +156,6 @@ impl PaletteSnapshot {
     /// well under a millisecond without spawning a background task.
     fn is_small(&self) -> bool {
         let mut count = 0usize;
-        for group in &self.dbt_groups {
-            count += group.index.entries().len();
-            if count > SYNC_SEARCH_ITEM_LIMIT {
-                return false;
-            }
-        }
         for group in &self.catalog_groups {
             for schema in group.catalog.schemas.values() {
                 if let Some(rels) = &schema.relations {
@@ -188,8 +179,14 @@ enum RowIcon {
     Table,
     View,
     Column,
-    Dbt,
     Command(shortcuts::Group),
+}
+
+/// One level of a row's location, such as a connection, schema, or table.
+#[derive(Clone, Debug, Default)]
+struct PathSegment {
+    text: SharedString,
+    highlights: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,7 +195,12 @@ struct PresentedItem {
     label: SharedString,
     monospace: bool,
     highlights: Vec<Range<usize>>,
-    subtitle: Option<SharedString>,
+    /// Muted text after the label, such as a column type or a command group.
+    detail: Option<SharedString>,
+    /// The location of the item, outermost level first, on a second line.
+    path: Vec<PathSegment>,
+    /// States such as "Active", shown as tags after the label.
+    tags: Vec<SharedString>,
     kind_label: Option<SharedString>,
     shortcut: Option<Keystroke>,
     action: PaletteAction,
@@ -411,115 +413,53 @@ impl PaletteView {
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
-        let leading = render_row_icon(item.icon, cx);
-        let label_text = item.label.clone();
-        let label_cut = Rc::new(Cell::new(false));
-        let label_highlights = item.highlights.clone();
-        let label_el = if item.highlights.is_empty() {
-            div().child(item.label.clone()).into_any_element()
-        } else {
-            let highlight_style = HighlightStyle {
+        let monospace = item.monospace;
+        // A bold run in a proportional font is wider than the regular run that
+        // text truncation measures, so only a monospace label turns bold.
+        let bold = monospace.then_some(FontWeight::SEMIBOLD);
+        let label = truncated_text(
+            format!("palette-label-{row_key}").into(),
+            item.label.clone(),
+            item.highlights.clone(),
+            HighlightStyle {
                 color: Some(theme.primary),
-                font_weight: Some(FontWeight::SEMIBOLD),
+                font_weight: bold,
                 ..HighlightStyle::default()
-            };
-            let highlights: Vec<(Range<usize>, HighlightStyle)> = item
-                .highlights
-                .iter()
-                .cloned()
-                .map(|range| (range, highlight_style))
-                .collect();
-            StyledText::new(item.label.clone())
-                .with_highlights(highlights)
-                .into_any_element()
-        };
+            },
+        );
 
-        h_flex()
-            .flex_1()
+        let first_line = h_flex()
+            .w_full()
             .min_w_0()
-            .pr_2()
+            .line_height(rems(1.25))
             .gap_2()
             .items_center()
-            .child(leading)
+            .child(render_row_icon(item.icon, cx))
             .child(
                 h_flex()
-                    .flex_1()
+                    .flex_initial()
                     .min_w_0()
                     .gap_2()
                     .items_baseline()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("palette-label-{row_key}")))
-                            .min_w_0()
-                            .when(item.subtitle.is_none(), |el| el.flex_1())
-                            .when(item.subtitle.is_some(), |el| el.flex_shrink_0().max_w_72())
-                            .overflow_hidden()
-                            .when(item.monospace, |el| el.font_family(mono_font.clone()))
-                            .managed_tooltip_when(
-                                {
-                                    let cut = label_cut.clone();
-                                    move || cut.get()
-                                },
-                                {
-                                    let text = label_text.clone();
-                                    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-                                },
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(label_el)
-                                    .on_prepaint(move |bounds, window, _| {
-                                        let width = measure_highlighted_width(
-                                            &label_text,
-                                            &label_highlights,
-                                            window,
-                                        );
-                                        label_cut.set(bounds.size.width + px(0.5) < width);
-                                    }),
-                            ),
-                    )
-                    .when_some(item.subtitle.clone(), |row, subtitle| {
-                        let subtitle_cut = Rc::new(Cell::new(false));
-                        let subtitle_for_tip = subtitle.clone();
-                        let subtitle_for_measure = subtitle.clone();
-                        row.child(
+                    .when(monospace, |el| el.font_family(mono_font.clone()))
+                    .child(label)
+                    .when_some(item.detail.clone(), |line, detail| {
+                        line.child(
                             div()
-                                .id(SharedString::from(format!("palette-subtitle-{row_key}")))
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_xs()
+                                .flex_none()
                                 .text_color(theme.muted_foreground)
-                                .managed_tooltip_when(
-                                    {
-                                        let cut = subtitle_cut.clone();
-                                        move || cut.get()
-                                    },
-                                    move |window, cx| {
-                                        Tooltip::new(subtitle_for_tip.clone()).build(window, cx)
-                                    },
-                                )
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(subtitle)
-                                        .on_prepaint(move |bounds, window, _| {
-                                            let width = measure_highlighted_width(
-                                                &subtitle_for_measure,
-                                                &[],
-                                                window,
-                                            );
-                                            subtitle_cut.set(bounds.size.width + px(0.5) < width);
-                                        }),
-                                ),
+                                .child(detail),
                         )
                     }),
             )
+            .children(item.tags.iter().map(|tag| {
+                Tag::secondary()
+                    .small()
+                    .flex_none()
+                    .child(tag.clone())
+                    .into_any_element()
+            }))
+            .child(div().flex_1())
             .when_some(item.shortcut.clone(), |row, keystroke| {
                 let text = Kbd::format(&keystroke);
                 row.child(
@@ -528,7 +468,7 @@ impl PaletteView {
                         .test_support()
                         .aria_label(text)
                         .flex_none()
-                        .child(Kbd::new(keystroke)),
+                        .child(Kbd::new(keystroke).outline()),
                 )
             })
             .when(item.shortcut.is_none(), |row| {
@@ -541,16 +481,138 @@ impl PaletteView {
                             .child(kind),
                     )
                 })
+            });
+
+        let path_style = HighlightStyle {
+            color: Some(theme.foreground),
+            font_weight: bold,
+            ..HighlightStyle::default()
+        };
+        let separator_color = theme.muted_foreground.opacity(0.6);
+        let mut path_children: Vec<AnyElement> = Vec::new();
+        for (ix, segment) in item.path.iter().enumerate() {
+            if ix > 0 {
+                path_children.push(
+                    div()
+                        .flex_none()
+                        .px_1p5()
+                        .text_color(separator_color)
+                        .child("/")
+                        .into_any_element(),
+                );
+            }
+            path_children.push(
+                truncated_text(
+                    format!("palette-path-{row_key}-{ix}").into(),
+                    segment.text.clone(),
+                    segment.highlights.clone(),
+                    path_style,
+                )
+                .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .pr_2()
+            .child(first_line)
+            .when(!path_children.is_empty(), |row| {
+                row.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .pl_6()
+                        .line_height(rems(1.))
+                        .items_center()
+                        .when(monospace, |el| el.font_family(mono_font.clone()))
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .children(path_children),
+                )
             })
             .into_any_element()
     }
 }
 
-/// Measure `text` in the current drawn font style, applying semibold weight to
+/// A keystroke that `Kbd` prints as written.
+fn literal_key(key: &str) -> Keystroke {
+    Keystroke {
+        key: key.to_owned(),
+        ..Keystroke::default()
+    }
+}
+
+/// Keys and the action they do, for the footer.
+fn footer_hint(keys: &[&str], action: &'static str) -> impl IntoElement {
+    h_flex()
+        .gap_1p5()
+        .items_center()
+        .child(
+            h_flex()
+                .gap_0p5()
+                .children(keys.iter().map(|key| Kbd::new(literal_key(key)).outline())),
+        )
+        .child(action)
+}
+
+/// Text that ends with an ellipsis when it does not fit, and then shows its
+/// full text in a tooltip.
+fn truncated_text(
+    id: SharedString,
+    text: SharedString,
+    highlights: Vec<Range<usize>>,
+    style: HighlightStyle,
+) -> impl IntoElement {
+    let cut = Rc::new(Cell::new(false));
+    let measure_text = text.clone();
+    let tooltip_text = text.clone();
+    let weight = style.font_weight;
+    let body = if highlights.is_empty() {
+        text.into_any_element()
+    } else {
+        let runs: Vec<(Range<usize>, HighlightStyle)> = highlights
+            .iter()
+            .cloned()
+            .map(|range| (range, style))
+            .collect();
+        StyledText::new(text)
+            .with_highlights(runs)
+            .into_any_element()
+    };
+    div()
+        .id(id)
+        .flex_initial()
+        .min_w_0()
+        .overflow_hidden()
+        .managed_tooltip_when(
+            {
+                let cut = cut.clone();
+                move || cut.get()
+            },
+            move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx),
+        )
+        .child(
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(body)
+                .on_prepaint(move |bounds, window, _| {
+                    let width =
+                        measure_highlighted_width(&measure_text, &highlights, weight, window);
+                    cut.set(bounds.size.width + px(0.5) < width);
+                }),
+        )
+        .test_support()
+}
+
+/// Measure `text` in the current drawn font style, applying `weight` to
 /// highlighted ranges so truncation detection matches the painted label.
 fn measure_highlighted_width(
     text: &SharedString,
     highlights: &[Range<usize>],
+    weight: Option<FontWeight>,
     window: &Window,
 ) -> Pixels {
     if text.is_empty() {
@@ -566,7 +628,9 @@ fn measure_highlighted_width(
         }
         if range.end > range.start {
             let mut run = style.to_run(range.end - range.start);
-            run.font.weight = FontWeight::SEMIBOLD;
+            if let Some(weight) = weight {
+                run.font.weight = weight;
+            }
             runs.push(run);
         }
         cursor = range.end;
@@ -611,10 +675,6 @@ fn render_row_icon(icon: RowIcon, cx: &App) -> AnyElement {
             .text_color(muted)
             .into_any_element(),
         RowIcon::Column => Icon::new(AssetIconName::Columns3)
-            .size_4()
-            .text_color(muted)
-            .into_any_element(),
-        RowIcon::Dbt => Icon::new(AssetIconName::ScrollText)
             .size_4()
             .text_color(muted)
             .into_any_element(),
@@ -722,8 +782,12 @@ impl Render for PaletteView {
             .footer(move |_, _, cx| {
                 let switch_view = weak_self.clone();
                 let (toggle_label, next_mode) = match mode {
-                    PaletteMode::QuickJump => ("Commands (>)", PaletteMode::Commands),
+                    PaletteMode::QuickJump => ("Commands", PaletteMode::Commands),
                     PaletteMode::Commands => ("Quick Jump", PaletteMode::QuickJump),
+                };
+                let open_label = match mode {
+                    PaletteMode::QuickJump => "Open",
+                    PaletteMode::Commands => "Run",
                 };
                 h_flex()
                     .id("palette-footer")
@@ -742,6 +806,9 @@ impl Render for PaletteView {
                             .ghost()
                             .xsmall()
                             .label(toggle_label)
+                            .when(mode == PaletteMode::QuickJump, |button| {
+                                button.child(Kbd::new(literal_key(">")).outline())
+                            })
                             .on_click(move |_, window, cx| {
                                 let _ = switch_view.update(cx, |view, cx| {
                                     view.set_mode(next_mode, window, cx);
@@ -749,10 +816,16 @@ impl Render for PaletteView {
                             }),
                     )
                     .child(
-                        div()
+                        h_flex()
+                            .gap_3()
+                            .items_center()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("↑↓ Navigate · ↵ Open · Esc Close"),
+                            .child(footer_hint(&["up", "down"], "Navigate"))
+                            .child(footer_hint(&["enter"], open_label))
+                            // `esc` is not a key name, so `Kbd` prints it as
+                            // written ("Esc") instead of the ⎋ glyph.
+                            .child(footer_hint(&["esc"], "Close")),
                     )
             });
 
@@ -983,27 +1056,31 @@ impl Qrow {
             .profiles
             .iter()
             .map(|profile| {
-                let mut parts = vec![profile.database_type.label().to_owned()];
-                if !profile.database.trim().is_empty() {
-                    parts.push(profile.database.clone());
-                } else if !profile.host.trim().is_empty() {
-                    parts.push(profile.host.clone());
+                let location = [profile.database.trim(), profile.host.trim()]
+                    .into_iter()
+                    .find(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let mut detail = profile.database_type.label().to_owned();
+                if let Some(location) = &location {
+                    detail.push(' ');
+                    detail.push_str(location);
                 }
                 if profile.read_only {
-                    parts.push("Read-only".to_owned());
+                    detail.push_str(" Read-only");
                 }
                 ConnectionItem {
                     id: profile.id,
                     name: profile.name.clone(),
                     database_type: profile.database_type,
-                    detail: parts.join(" · "),
+                    detail,
+                    location,
+                    read_only: profile.read_only,
                     active: active_profile == Some(profile.id),
                 }
             })
             .collect();
         connections.sort_by_key(|conn| !conn.active);
 
-        let mut dbt_groups: Vec<DbtGroup> = Vec::new();
         let mut catalog_groups: Vec<CatalogGroup> = Vec::new();
 
         for profile in &self.profiles {
@@ -1012,20 +1089,8 @@ impl Qrow {
                 id: profile.id,
                 name: profile.name.clone(),
                 active: is_active,
+                dbt: self.dbt_lookup(profile.id),
             };
-
-            if let Some(state) = self.dbt.state(profile.id)
-                && let Some(index) = state.index.as_ref()
-            {
-                if let Some(group) = dbt_groups.iter_mut().find(|g| Arc::ptr_eq(&g.index, index)) {
-                    group.profiles.push(prof_ref.clone());
-                } else {
-                    dbt_groups.push(DbtGroup {
-                        index: Arc::clone(index),
-                        profiles: vec![prof_ref.clone()],
-                    });
-                }
-            }
 
             if profile.catalog.browses()
                 && let Some(catalog) = self.catalog.catalog_arc(profile.id)
@@ -1046,10 +1111,6 @@ impl Qrow {
 
         // Put active-profile groups and profiles first so empty Quick Jump
         // previews and equal-score tie-breaking favor the active connection.
-        for group in &mut dbt_groups {
-            group.profiles.sort_by_key(|p| !p.active);
-        }
-        dbt_groups.sort_by_key(|g| !g.profiles.iter().any(|p| p.active));
         for group in &mut catalog_groups {
             group.profiles.sort_by_key(|p| !p.active);
         }
@@ -1131,7 +1192,6 @@ impl Qrow {
             workspaces,
             tabs,
             connections,
-            dbt_groups,
             catalog_groups,
             commands,
         })
@@ -1374,7 +1434,9 @@ impl PaletteSnapshot {
                         label: cmd.label.clone(),
                         monospace: false,
                         highlights: Vec::new(),
-                        subtitle: None,
+                        detail: None,
+                        path: Vec::new(),
+                        tags: Vec::new(),
                         kind_label: None,
                         shortcut: cmd.shortcut.clone(),
                         action: PaletteAction::Command(cmd.id),
@@ -1406,7 +1468,9 @@ impl PaletteSnapshot {
                         label: cmd.label.clone(),
                         monospace: false,
                         highlights,
-                        subtitle: Some(cmd.group_title.into()),
+                        detail: None,
+                        path: Vec::new(),
+                        tags: Vec::new(),
                         kind_label: None,
                         shortcut: cmd.shortcut.clone(),
                         action: PaletteAction::Command(cmd.id),
@@ -1485,107 +1549,6 @@ impl PaletteSnapshot {
                     score += 40;
                 }
                 top_k.push(score, 2, Candidate::Workspace(ws));
-            }
-        }
-
-        if is_cancelled(cancel) {
-            return None;
-        }
-
-        // 4. dbt resources (priority 3), grouped by shared Arc<DbtIndex>
-        for group in &self.dbt_groups {
-            let index = group.index.as_ref();
-            let prof_tok_scores: Vec<Vec<Option<i32>>> = if segments.is_empty() {
-                group
-                    .profiles
-                    .iter()
-                    .map(|p| {
-                        tokens
-                            .iter()
-                            .map(|tok| fuzzy_score_only(&p.name, tok, i32::MIN))
-                            .collect()
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            for (entry_ix, entry) in index.entries().iter().enumerate() {
-                if entry_ix & 0xff == 0 && is_cancelled(cancel) {
-                    return None;
-                }
-                let schema = index.symbol(entry.schema);
-                let package = index.symbol(entry.package);
-                let source_name = entry.source_name.map(|s| index.symbol(s));
-
-                if segments.len() == 2 {
-                    let direct = source_name.and_then(|src| {
-                        score_dotted_pair_only(&segments, src, &entry.name, 1_750, i32::MIN)
-                    });
-                    let qualified =
-                        score_dbt_label_dotted(&segments, schema, source_name, &entry.name, 1_650)
-                            .or_else(|| {
-                                score_dbt_label_dotted(
-                                    &segments,
-                                    package,
-                                    source_name,
-                                    &entry.name,
-                                    1_550,
-                                )
-                            })
-                            .or_else(|| {
-                                score_dotted_pair_only(
-                                    &segments,
-                                    schema,
-                                    &entry.identifier,
-                                    1_500,
-                                    i32::MIN,
-                                )
-                            });
-                    let best = match (direct, qualified) {
-                        (Some(a), Some(b)) => Some((a.max(b), a >= b)),
-                        (Some(a), None) => Some((a, true)),
-                        (None, Some(b)) => Some((b, false)),
-                        (None, None) => None,
-                    };
-                    if let Some((mut base_score, use_direct_dotted)) = best {
-                        if entry.kind == DbtKind::Model {
-                            base_score += 60;
-                        }
-                        for profile in &group.profiles {
-                            let score = base_score + if profile.active { 120 } else { 0 };
-                            top_k.push(
-                                score,
-                                3,
-                                Candidate::Dbt {
-                                    profile,
-                                    index,
-                                    entry,
-                                    use_direct_dotted,
-                                },
-                            );
-                        }
-                    }
-                } else if segments.is_empty() {
-                    let kind_bonus = if entry.kind == DbtKind::Model { 60 } else { 0 };
-                    let resource_kind = resource_label(index, entry);
-                    let kind_name = entry.kind.name();
-                    // Score entry fields once; combine per-profile name matches.
-                    score_dbt_plain_group(
-                        &tokens,
-                        group,
-                        &prof_tok_scores,
-                        index,
-                        entry,
-                        source_name,
-                        schema,
-                        package,
-                        kind_name,
-                        resource_kind,
-                        kind_bonus,
-                        &mut top_k,
-                    );
-                }
             }
         }
 
@@ -2101,23 +2064,17 @@ impl PaletteSnapshot {
             let items = self
                 .tabs
                 .iter()
-                .map(|tab| {
-                    let subtitle = match (&tab.profile_name, tab.active) {
-                        (Some(profile), true) => Some(format!("{profile} · Active").into()),
-                        (Some(profile), false) => Some(profile.clone().into()),
-                        (None, true) => Some("Active".into()),
-                        (None, false) => None,
-                    };
-                    PresentedItem {
-                        icon: RowIcon::Tab,
-                        label: tab.title.clone().into(),
-                        monospace: false,
-                        highlights: Vec::new(),
-                        subtitle,
-                        kind_label: None,
-                        shortcut: None,
-                        action: PaletteAction::Tab(tab.id),
-                    }
+                .map(|tab| PresentedItem {
+                    icon: RowIcon::Tab,
+                    label: tab.title.clone().into(),
+                    monospace: false,
+                    highlights: Vec::new(),
+                    detail: None,
+                    path: plain_path(tab.profile_name.as_deref()),
+                    tags: active_tag(tab.active, "Active"),
+                    kind_label: None,
+                    shortcut: None,
+                    action: PaletteAction::Tab(tab.id),
                 })
                 .collect();
             sections.push(PresentedSection {
@@ -2130,22 +2087,17 @@ impl PaletteSnapshot {
             let items = self
                 .connections
                 .iter()
-                .map(|conn| {
-                    let subtitle = if conn.active {
-                        format!("{} · Active", conn.detail)
-                    } else {
-                        conn.detail.clone()
-                    };
-                    PresentedItem {
-                        icon: RowIcon::Connection(conn.database_type),
-                        label: conn.name.clone().into(),
-                        monospace: false,
-                        highlights: Vec::new(),
-                        subtitle: Some(subtitle.into()),
-                        kind_label: None,
-                        shortcut: None,
-                        action: PaletteAction::Connection(conn.id),
-                    }
+                .map(|conn| PresentedItem {
+                    icon: RowIcon::Connection(conn.database_type),
+                    label: conn.name.clone().into(),
+                    monospace: false,
+                    highlights: Vec::new(),
+                    detail: None,
+                    path: plain_path(conn.location.as_deref()),
+                    tags: connection_tags(conn),
+                    kind_label: None,
+                    shortcut: None,
+                    action: PaletteAction::Connection(conn.id),
                 })
                 .collect();
             sections.push(PresentedSection {
@@ -2163,7 +2115,9 @@ impl PaletteSnapshot {
                     label: ws.name.clone().into(),
                     monospace: false,
                     highlights: Vec::new(),
-                    subtitle: ws.active.then(|| "Current".into()),
+                    detail: None,
+                    path: Vec::new(),
+                    tags: active_tag(ws.active, "Current"),
                     kind_label: None,
                     shortcut: None,
                     action: PaletteAction::Workspace(ws.id),
@@ -2172,58 +2126,6 @@ impl PaletteSnapshot {
             sections.push(PresentedSection {
                 heading: Some("Workspaces"),
                 items,
-            });
-        }
-
-        // O(EMPTY_DBT_LIMIT): groups and profiles are pre-ordered active-first;
-        // prefer models first, then other dbt resource kinds.
-        let mut dbt_items = Vec::with_capacity(EMPTY_DBT_LIMIT);
-        for want_model in [true, false] {
-            for group in &self.dbt_groups {
-                if dbt_items.len() >= EMPTY_DBT_LIMIT {
-                    break;
-                }
-                let index = group.index.as_ref();
-                for profile in &group.profiles {
-                    if dbt_items.len() >= EMPTY_DBT_LIMIT {
-                        break;
-                    }
-                    for entry in index.entries() {
-                        if (entry.kind == DbtKind::Model) != want_model {
-                            continue;
-                        }
-                        let label = dbt_display_label(index, entry);
-                        let schema = index.symbol(entry.schema);
-                        let subtitle = if self.multiple_connections {
-                            format!("{schema}.{} · {}", entry.identifier, profile.name)
-                        } else {
-                            format!("{schema}.{}", entry.identifier)
-                        };
-                        dbt_items.push(PresentedItem {
-                            icon: RowIcon::Dbt,
-                            label: label.into(),
-                            monospace: true,
-                            highlights: Vec::new(),
-                            subtitle: Some(subtitle.into()),
-                            kind_label: (entry.kind != DbtKind::Model)
-                                .then(|| entry.kind.name().into()),
-                            shortcut: None,
-                            action: PaletteAction::DbtResource {
-                                profile: profile.id,
-                                unique_id: entry.unique_id.to_string(),
-                            },
-                        });
-                        if dbt_items.len() >= EMPTY_DBT_LIMIT {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !dbt_items.is_empty() {
-            sections.push(PresentedSection {
-                heading: Some("dbt Models"),
-                items: dbt_items,
             });
         }
 
@@ -2236,28 +2138,24 @@ impl PaletteSnapshot {
                         continue;
                     };
                     for (rel_name, rel) in rels {
-                        let subtitle = if self.multiple_connections {
-                            format!("{schema_name} · {}", profile.name)
-                        } else {
-                            schema_name.clone()
-                        };
-                        let (icon, kind_label) = match rel.kind {
-                            RelationKind::Table => (RowIcon::Table, None),
-                            RelationKind::View => (RowIcon::View, Some("View".into())),
-                        };
+                        let (icon, kind_label, action) =
+                            relation_target(profile, schema_name, rel_name, rel.kind);
                         rel_items.push(PresentedItem {
                             icon,
                             label: rel_name.clone().into(),
                             monospace: true,
                             highlights: Vec::new(),
-                            subtitle: Some(subtitle.into()),
-                            kind_label,
+                            detail: None,
+                            path: catalog_path(
+                                self.multiple_connections,
+                                &[&profile.name, schema_name],
+                                Vec::new(),
+                            ),
+                            tags: Vec::new(),
+                            // The section heading names tables; only other kinds show.
+                            kind_label: (kind_label.as_ref() != "Table").then_some(kind_label),
                             shortcut: None,
-                            action: PaletteAction::Catalog(CatalogTarget::Relation {
-                                profile: profile.id,
-                                schema: schema_name.clone(),
-                                relation: rel_name.clone(),
-                            }),
+                            action,
                         });
                         if rel_items.len() >= EMPTY_RELATION_LIMIT {
                             break 'rels;
@@ -2283,9 +2181,9 @@ impl PaletteSnapshot {
                         label: schema_name.clone().into(),
                         monospace: true,
                         highlights: Vec::new(),
-                        subtitle: self
-                            .multiple_connections
-                            .then(|| profile.name.clone().into()),
+                        detail: None,
+                        path: catalog_path(self.multiple_connections, &[&profile.name], Vec::new()),
+                        tags: Vec::new(),
                         kind_label: None,
                         shortcut: None,
                         action: PaletteAction::Catalog(CatalogTarget::Schema {
@@ -2343,25 +2241,12 @@ fn min_third_segment_score(first: i32, second: i32, bonus: i32, cutoff: i32) -> 
         .saturating_sub(second)
 }
 
-fn dbt_display_label(index: &DbtIndex, entry: &DbtEntry) -> String {
-    match entry.source_name {
-        Some(source) => format!("{}.{}", index.symbol(source), entry.name),
-        None => entry.name.to_string(),
-    }
-}
-
 /// Borrowed candidate stored in the bounded Top-K heap so Quick Jump allocates
 /// zero `PresentedItem` strings or highlight vectors until the final winners.
 enum Candidate<'a> {
     Tab(&'a TabItem),
     Connection(&'a ConnectionItem),
     Workspace(&'a WorkspaceItem),
-    Dbt {
-        profile: &'a CatalogProfile,
-        index: &'a DbtIndex,
-        entry: &'a DbtEntry,
-        use_direct_dotted: bool,
-    },
     Schema {
         profile: &'a CatalogProfile,
         schema: &'a str,
@@ -2391,18 +2276,14 @@ impl Candidate<'_> {
         match self {
             Candidate::Tab(tab) => {
                 let highlights = primary_highlights(tokens, &tab.title);
-                let subtitle = match (&tab.profile_name, tab.active) {
-                    (Some(profile), true) => Some(format!("{profile} · Active").into()),
-                    (Some(profile), false) => Some(profile.clone().into()),
-                    (None, true) => Some("Active".into()),
-                    (None, false) => None,
-                };
                 PresentedItem {
                     icon: RowIcon::Tab,
                     label: tab.title.clone().into(),
                     monospace: false,
                     highlights,
-                    subtitle,
+                    detail: None,
+                    path: plain_path(tab.profile_name.as_deref()),
+                    tags: active_tag(tab.active, "Active"),
                     kind_label: Some("Tab".into()),
                     shortcut: None,
                     action: PaletteAction::Tab(tab.id),
@@ -2410,17 +2291,14 @@ impl Candidate<'_> {
             }
             Candidate::Connection(conn) => {
                 let highlights = primary_highlights(tokens, &conn.name);
-                let subtitle = if conn.active {
-                    format!("{} · Active", conn.detail)
-                } else {
-                    conn.detail.clone()
-                };
                 PresentedItem {
                     icon: RowIcon::Connection(conn.database_type),
                     label: conn.name.clone().into(),
                     monospace: false,
                     highlights,
-                    subtitle: Some(subtitle.into()),
+                    detail: None,
+                    path: plain_path(conn.location.as_deref()),
+                    tags: connection_tags(conn),
                     kind_label: Some("Connection".into()),
                     shortcut: None,
                     action: PaletteAction::Connection(conn.id),
@@ -2433,69 +2311,26 @@ impl Candidate<'_> {
                     label: ws.name.clone().into(),
                     monospace: false,
                     highlights,
-                    subtitle: ws.active.then(|| "Current".into()),
+                    detail: None,
+                    path: Vec::new(),
+                    tags: active_tag(ws.active, "Current"),
                     kind_label: Some("Workspace".into()),
                     shortcut: None,
                     action: PaletteAction::Workspace(ws.id),
                 }
             }
-            Candidate::Dbt {
-                profile,
-                index,
-                entry,
-                use_direct_dotted,
-            } => {
-                let label = dbt_display_label(index, entry);
-                let highlights = if segments.len() == 2 {
-                    if use_direct_dotted {
-                        entry
-                            .source_name
-                            .map(|src| {
-                                dotted_pair_highlights(segments, index.symbol(src), &entry.name)
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        fuzzy_score(&label, segments[1])
-                            .map(|(_, hl)| hl)
-                            .unwrap_or_default()
-                    }
-                } else {
-                    primary_highlights(tokens, &label)
-                };
-                let schema = index.symbol(entry.schema);
-                let subtitle = if multiple_connections {
-                    format!("{schema}.{} · {}", entry.identifier, profile.name)
-                } else {
-                    format!("{schema}.{}", entry.identifier)
-                };
-                PresentedItem {
-                    icon: RowIcon::Dbt,
-                    label: label.into(),
-                    monospace: true,
-                    highlights,
-                    subtitle: Some(subtitle.into()),
-                    kind_label: Some(format!("dbt {}", resource_label(index, entry)).into()),
-                    shortcut: None,
-                    action: PaletteAction::DbtResource {
-                        profile: profile.id,
-                        unique_id: entry.unique_id.to_string(),
-                    },
-                }
-            }
             Candidate::Schema { profile, schema } => {
-                let highlights = if segments.len() == 2 {
-                    fuzzy_score(schema, segments[1])
-                        .map(|(_, hl)| hl)
-                        .unwrap_or_default()
-                } else {
-                    primary_highlights(tokens, schema)
-                };
+                let chain = [profile.name.as_str(), schema];
+                let mut levels = chain_highlights(tokens, segments, &chain);
+                let highlights = levels.pop().unwrap_or_default();
                 PresentedItem {
                     icon: RowIcon::Schema,
                     label: schema.to_owned().into(),
                     monospace: true,
                     highlights,
-                    subtitle: multiple_connections.then(|| profile.name.clone().into()),
+                    detail: None,
+                    path: catalog_path(multiple_connections, &chain[..1], levels),
+                    tags: Vec::new(),
                     kind_label: Some("Schema".into()),
                     shortcut: None,
                     action: PaletteAction::Catalog(CatalogTarget::Schema {
@@ -2510,35 +2345,22 @@ impl Candidate<'_> {
                 relation,
                 kind,
             } => {
-                let highlights = if segments.len() == 2 {
-                    fuzzy_score(relation, segments[1])
-                        .map(|(_, hl)| hl)
-                        .unwrap_or_default()
-                } else {
-                    primary_highlights(tokens, relation)
-                };
-                let subtitle = if multiple_connections {
-                    format!("{schema} · {}", profile.name)
-                } else {
-                    schema.to_owned()
-                };
-                let (icon, kind_label) = match kind {
-                    RelationKind::Table => (RowIcon::Table, "Table"),
-                    RelationKind::View => (RowIcon::View, "View"),
-                };
+                let chain = [profile.name.as_str(), schema, relation];
+                let mut levels = chain_highlights(tokens, segments, &chain);
+                let highlights = levels.pop().unwrap_or_default();
+                let path = catalog_path(multiple_connections, &chain[..2], levels);
+                let (icon, kind_label, action) = relation_target(profile, schema, relation, kind);
                 PresentedItem {
                     icon,
                     label: relation.to_owned().into(),
                     monospace: true,
                     highlights,
-                    subtitle: Some(subtitle.into()),
-                    kind_label: Some(kind_label.into()),
+                    detail: None,
+                    path,
+                    tags: Vec::new(),
+                    kind_label: Some(kind_label),
                     shortcut: None,
-                    action: PaletteAction::Catalog(CatalogTarget::Relation {
-                        profile: profile.id,
-                        schema: schema.to_owned(),
-                        relation: relation.to_owned(),
-                    }),
+                    action,
                 }
             }
             Candidate::Column {
@@ -2548,25 +2370,17 @@ impl Candidate<'_> {
                 column,
                 column_ix,
             } => {
-                let highlights = if segments.len() == 2 {
-                    dotted_pair_highlights(segments, relation, &column.name)
-                } else if segments.len() == 3 {
-                    dotted_pair_highlights(&segments[1..3], relation, &column.name)
-                } else {
-                    column_plain_highlights(tokens, relation, &column.name)
-                };
-                let label = format!("{relation}.{}", column.name);
-                let subtitle = if multiple_connections {
-                    format!("{} · {schema} · {}", column.data_type, profile.name)
-                } else {
-                    format!("{} · {schema}", column.data_type)
-                };
+                let chain = [profile.name.as_str(), schema, relation, &column.name];
+                let mut levels = chain_highlights(tokens, segments, &chain);
+                let highlights = levels.pop().unwrap_or_default();
                 PresentedItem {
                     icon: RowIcon::Column,
-                    label: label.into(),
+                    label: column.name.clone().into(),
                     monospace: true,
                     highlights,
-                    subtitle: Some(subtitle.into()),
+                    detail: Some(display_type(&column.data_type).into()),
+                    path: catalog_path(multiple_connections, &chain[..3], levels),
+                    tags: Vec::new(),
                     kind_label: Some("Column".into()),
                     shortcut: None,
                     action: PaletteAction::Catalog(CatalogTarget::Column {
@@ -2686,159 +2500,6 @@ impl<'a> Token<'a> {
             .is_ascii()
             .then(|| raw.bytes().map(|b| b.to_ascii_lowercase()).collect());
         Self { raw, ascii_lower }
-    }
-}
-
-fn score_dbt_label_only(
-    source_name: Option<&str>,
-    name: &str,
-    token: &Token<'_>,
-    min_score: i32,
-) -> Option<i32> {
-    let Some(src) = source_name else {
-        return fuzzy_score_only(name, token, min_score);
-    };
-    let len = src.len() + 1 + name.len();
-    if len <= 128 && src.is_ascii() && name.is_ascii() {
-        let mut buf = [0u8; 128];
-        buf[..src.len()].copy_from_slice(src.as_bytes());
-        buf[src.len()] = b'.';
-        buf[src.len() + 1..len].copy_from_slice(name.as_bytes());
-        // Safety: `src`, `'.'`, and `name` are all valid ASCII/UTF-8.
-        let combined = std::str::from_utf8(&buf[..len]).expect("ASCII");
-        return fuzzy_score_only(combined, token, min_score);
-    }
-    let owned = format!("{src}.{name}");
-    fuzzy_score_only(&owned, token, min_score)
-}
-
-fn score_dbt_label_dotted(
-    segments: &[Token<'_>],
-    parent: &str,
-    source_name: Option<&str>,
-    name: &str,
-    bonus: i32,
-) -> Option<i32> {
-    let Some(src) = source_name else {
-        return score_dotted_pair_only(segments, parent, name, bonus, i32::MIN);
-    };
-    let len = src.len() + 1 + name.len();
-    if len <= 128 && src.is_ascii() && name.is_ascii() {
-        let mut buf = [0u8; 128];
-        buf[..src.len()].copy_from_slice(src.as_bytes());
-        buf[src.len()] = b'.';
-        buf[src.len() + 1..len].copy_from_slice(name.as_bytes());
-        let combined = std::str::from_utf8(&buf[..len]).expect("ASCII");
-        return score_dotted_pair_only(segments, parent, combined, bonus, i32::MIN);
-    }
-    let owned = format!("{src}.{name}");
-    score_dotted_pair_only(segments, parent, &owned, bonus, i32::MIN)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn score_dbt_plain_group<'a>(
-    tokens: &[Token<'_>],
-    group: &'a DbtGroup,
-    prof_tok_scores: &[Vec<Option<i32>>],
-    index: &'a DbtIndex,
-    entry: &'a DbtEntry,
-    source_name: Option<&str>,
-    schema: &str,
-    package: &str,
-    kind_name: &str,
-    resource_kind: &str,
-    kind_bonus: i32,
-    top_k: &mut TopK<Candidate<'a>>,
-) {
-    // Score each token against the entry's shared fields once.
-    let mut primary_scores: [Option<i32>; 8] = [None; 8];
-    let mut secondary_scores: [Option<i32>; 8] = [None; 8];
-    let use_stack = tokens.len() <= 8;
-    let mut extra_primary: Vec<Option<i32>> = Vec::new();
-    let mut extra_secondary: Vec<Option<i32>> = Vec::new();
-
-    for (t_ix, tok) in tokens.iter().enumerate() {
-        let p = score_dbt_label_only(source_name, &entry.name, tok, i32::MIN);
-        let s = if p.is_some() {
-            None
-        } else {
-            let mut best: Option<i32> = None;
-            for field in [
-                entry.identifier.as_ref(),
-                schema,
-                package,
-                "dbt",
-                kind_name,
-                resource_kind,
-            ] {
-                if !field.is_empty()
-                    && let Some(sc) = fuzzy_score_only(field, tok, i32::MIN)
-                {
-                    best = best_option(best, Some(sc));
-                }
-            }
-            for &tag in &entry.tags {
-                let tag_str = index.symbol(tag);
-                if !tag_str.is_empty()
-                    && let Some(sc) = fuzzy_score_only(tag_str, tok, i32::MIN)
-                {
-                    best = best_option(best, Some(sc));
-                }
-            }
-            best
-        };
-        if use_stack {
-            primary_scores[t_ix] = p;
-            secondary_scores[t_ix] = s;
-        } else {
-            extra_primary.push(p);
-            extra_secondary.push(s);
-        }
-    }
-
-    for (p_ix, profile) in group.profiles.iter().enumerate() {
-        let mut total = 0i32;
-        let mut matched_primary = false;
-        let mut ok = true;
-        for t_ix in 0..tokens.len() {
-            let p = if use_stack {
-                primary_scores[t_ix]
-            } else {
-                extra_primary[t_ix]
-            };
-            if let Some(sc) = p {
-                total += sc;
-                matched_primary = true;
-            } else {
-                let s = if use_stack {
-                    secondary_scores[t_ix]
-                } else {
-                    extra_secondary[t_ix]
-                };
-                let Some(best) = best_option(s, prof_tok_scores[p_ix][t_ix]) else {
-                    ok = false;
-                    break;
-                };
-                total += best - 2_000;
-            }
-        }
-        if !ok {
-            continue;
-        }
-        if matched_primary {
-            total += 400;
-        }
-        total += kind_bonus + if profile.active { 120 } else { 0 };
-        top_k.push(
-            total,
-            3,
-            Candidate::Dbt {
-                profile,
-                index,
-                entry,
-                use_direct_dotted: false,
-            },
-        );
     }
 }
 
@@ -3126,34 +2787,6 @@ fn score_fields(
     Some((total, merge_ranges(highlights)))
 }
 
-fn score_dotted_pair_only(
-    segments: &[Token<'_>],
-    parent: &str,
-    child: &str,
-    bonus: i32,
-    min_score: i32,
-) -> Option<i32> {
-    let (a, b) = (&segments[0], &segments[1]);
-    if a.raw.is_empty() && b.raw.is_empty() {
-        return None;
-    }
-    let parent_score = if a.raw.is_empty() {
-        0
-    } else {
-        fuzzy_score_only(parent, a, i32::MIN)?
-    };
-    let min_child = min_second_segment_score(parent_score, bonus, min_score);
-    let child_score = if b.raw.is_empty() {
-        if 3_000 < min_child {
-            return None;
-        }
-        3_000
-    } else {
-        fuzzy_score_only(child, b, min_child)?
-    };
-    Some((parent_score + child_score) / 2 + bonus)
-}
-
 fn primary_highlights(tokens: &[&str], primary: &str) -> Vec<Range<usize>> {
     let mut highlights = Vec::new();
     for &token in tokens {
@@ -3164,38 +2797,114 @@ fn primary_highlights(tokens: &[&str], primary: &str) -> Vec<Range<usize>> {
     merge_ranges(highlights)
 }
 
-fn dotted_pair_highlights(segments: &[&str], parent: &str, child: &str) -> Vec<Range<usize>> {
-    let mut combined = if segments[0].is_empty() {
-        Vec::new()
+/// Highlights for each level of `chain`: the outermost parent first, and the
+/// row label last. Dotted `segments` match the innermost levels. Each plain
+/// token highlights the label, or else the nearest parent that it matches.
+fn chain_highlights(tokens: &[&str], segments: &[&str], chain: &[&str]) -> Vec<Vec<Range<usize>>> {
+    let mut levels = vec![Vec::new(); chain.len()];
+    if segments.len() >= 2 {
+        if let Some(offset) = chain.len().checked_sub(segments.len()) {
+            for (ix, segment) in segments.iter().enumerate() {
+                if !segment.is_empty()
+                    && let Some((_, ranges)) = fuzzy_score(chain[offset + ix], segment)
+                {
+                    levels[offset + ix] = ranges;
+                }
+            }
+        }
     } else {
-        fuzzy_score(parent, segments[0])
-            .map(|(_, hl)| hl)
-            .unwrap_or_default()
-    };
-    let offset = parent.len() + 1;
-    if !segments[1].is_empty()
-        && let Some((_, child_hl)) = fuzzy_score(child, segments[1])
-    {
-        for range in child_hl {
-            combined.push((range.start + offset)..(range.end + offset));
+        for &token in tokens {
+            let found =
+                chain.iter().enumerate().rev().find_map(|(ix, text)| {
+                    fuzzy_score(text, token).map(|(_, ranges)| (ix, ranges))
+                });
+            if let Some((ix, ranges)) = found {
+                levels[ix].extend(ranges);
+            }
         }
     }
-    merge_ranges(combined)
+    levels.into_iter().map(merge_ranges).collect()
 }
 
-fn column_plain_highlights(tokens: &[&str], relation: &str, column: &str) -> Vec<Range<usize>> {
-    let offset = relation.len() + 1;
-    let mut highlights = Vec::new();
-    for &token in tokens {
-        if let Some((_, ranges)) = fuzzy_score(column, token) {
-            for range in ranges {
-                highlights.push((range.start + offset)..(range.end + offset));
-            }
-        } else if let Some((_, ranges)) = fuzzy_score(relation, token) {
-            highlights.extend(ranges);
-        }
+/// Path segments for a catalog item. `chain` starts with the connection name,
+/// which shows only when several connections are open.
+fn catalog_path(
+    multiple_connections: bool,
+    chain: &[&str],
+    highlights: Vec<Vec<Range<usize>>>,
+) -> Vec<PathSegment> {
+    let mut highlights = highlights.into_iter();
+    chain
+        .iter()
+        .map(|text| PathSegment {
+            text: (*text).to_owned().into(),
+            highlights: highlights.next().unwrap_or_default(),
+        })
+        .skip(usize::from(!multiple_connections))
+        .collect()
+}
+
+/// The icon, the kind, and the action of a table or view. A table that a dbt
+/// resource builds has the kind of the resource, such as "dbt table", and
+/// opens the dbt details. Other tables open in the Connections tree.
+fn relation_target(
+    profile: &CatalogProfile,
+    schema: &str,
+    relation: &str,
+    kind: RelationKind,
+) -> (RowIcon, SharedString, PaletteAction) {
+    let (icon, kind_label) = match kind {
+        RelationKind::Table => (RowIcon::Table, "Table"),
+        RelationKind::View => (RowIcon::View, "View"),
+    };
+    match profile
+        .dbt
+        .as_ref()
+        .and_then(|lookup| lookup.badge(schema, relation, None))
+    {
+        Some(badge) => (
+            icon,
+            badge.detail.into(),
+            PaletteAction::DbtResource {
+                profile: profile.id,
+                unique_id: badge.unique_id,
+            },
+        ),
+        None => (
+            icon,
+            kind_label.into(),
+            PaletteAction::Catalog(CatalogTarget::Relation {
+                profile: profile.id,
+                schema: schema.to_owned(),
+                relation: relation.to_owned(),
+            }),
+        ),
     }
-    merge_ranges(highlights)
+}
+
+fn plain_path(text: Option<&str>) -> Vec<PathSegment> {
+    text.map(|text| PathSegment {
+        text: text.to_owned().into(),
+        highlights: Vec::new(),
+    })
+    .into_iter()
+    .collect()
+}
+
+fn active_tag(active: bool, label: &'static str) -> Vec<SharedString> {
+    if active {
+        vec![label.into()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn connection_tags(conn: &ConnectionItem) -> Vec<SharedString> {
+    let mut tags = active_tag(conn.active, "Active");
+    if conn.read_only {
+        tags.push("Read-only".into());
+    }
+    tags
 }
 
 /// Allocation-free fuzzy scorer with branch-and-bound `min_score` pruning.
@@ -3643,7 +3352,7 @@ mod tests {
     use ::core::prelude::v1::test;
     use std::collections::BTreeMap;
 
-    fn sample_dbt_index() -> Arc<DbtIndex> {
+    fn sample_dbt_index() -> Arc<crate::dbt::Index> {
         let manifest = r#"{
             "metadata": { "dbt_schema_version": "https://schemas.getdbt.com/dbt/manifest/v12.json" },
             "nodes": {
@@ -3654,6 +3363,7 @@ mod tests {
                     "package_name": "jaffle",
                     "schema": "analytics",
                     "alias": "orders",
+                    "relation_name": "\"warehouse\".\"analytics\".\"orders\"",
                     "config": { "materialized": "table" },
                     "tags": ["finance"],
                     "original_file_path": "models/stg_orders.sql",
@@ -3731,6 +3441,15 @@ mod tests {
             id: p1,
             name: "Rivendell".into(),
             active: true,
+            dbt: Some(Arc::new(DbtLookup::new(
+                sample_dbt_index(),
+                &crate::model::DbtProject {
+                    manifest: "/synthetic/manifest.json".into(),
+                    refresh: crate::model::DbtRefresh::Automatic,
+                    schema_mapping: Vec::new(),
+                },
+                false,
+            ))),
         };
         PaletteSnapshot {
             multiple_connections: true,
@@ -3767,21 +3486,21 @@ mod tests {
                     id: p1,
                     name: "Rivendell".into(),
                     database_type: DatabaseType::Postgres,
-                    detail: "PostgreSQL · analytics".into(),
+                    detail: "PostgreSQL analytics".into(),
+                    location: Some("analytics".into()),
+                    read_only: false,
                     active: true,
                 },
                 ConnectionItem {
                     id: p2,
                     name: "Warehouse".into(),
                     database_type: DatabaseType::Trino,
-                    detail: "Trino · hive".into(),
+                    detail: "Trino hive Read-only".into(),
+                    location: Some("hive".into()),
+                    read_only: true,
                     active: false,
                 },
             ],
-            dbt_groups: vec![DbtGroup {
-                index: sample_dbt_index(),
-                profiles: vec![prof1.clone()],
-            }],
             catalog_groups: vec![CatalogGroup {
                 catalog: sample_catalog(p1),
                 profiles: vec![prof1],
@@ -3913,6 +3632,7 @@ mod tests {
                     id: p,
                     name: "Prod".into(),
                     active: true,
+                    dbt: None,
                 }],
             }],
             ..PaletteSnapshot::default()
@@ -3926,8 +3646,8 @@ mod tests {
         // Table `orders` ranks first, followed by earliest columns `orders_000`
         // onward (never displaced by later columns falling back to table score).
         assert_eq!(labels[0], "orders");
-        assert_eq!(labels[1], "orders.orders_000");
-        assert!(!labels.contains(&"orders.orders_109"));
+        assert_eq!(labels[1], "orders_000");
+        assert!(!labels.contains(&"orders_109"));
     }
 
     #[test]
@@ -3945,7 +3665,7 @@ mod tests {
         let sections = snap.search_quick_jump("orders.cust");
         assert_eq!(sections.len(), 1);
         let top = &sections[0].items[0];
-        assert_eq!(top.label.as_ref(), "orders.customer_id");
+        assert_eq!(top.label.as_ref(), "customer_id");
         assert!(matches!(
             top.action,
             PaletteAction::Catalog(CatalogTarget::Column { .. })
@@ -3958,18 +3678,110 @@ mod tests {
             trailing[0]
                 .items
                 .iter()
-                .any(|item| item.label.as_ref() == "orders.customer_id")
+                .any(|item| item.label.as_ref() == "customer_id")
         );
         assert!(
             trailing[0]
                 .items
                 .iter()
-                .any(|item| item.label.as_ref() == "orders.order_total")
+                .any(|item| item.label.as_ref() == "order_total")
         );
 
         // 3-segment schema.table.column match.
         let three = snap.search_quick_jump("an.ord.tot");
-        assert_eq!(three[0].items[0].label.as_ref(), "orders.order_total");
+        assert_eq!(three[0].items[0].label.as_ref(), "order_total");
+    }
+
+    fn path_texts(item: &PresentedItem) -> Vec<&str> {
+        item.path
+            .iter()
+            .map(|segment| segment.text.as_ref())
+            .collect()
+    }
+
+    fn highlighted<'a>(text: &'a str, ranges: &[Range<usize>]) -> Vec<&'a str> {
+        ranges.iter().map(|range| &text[range.clone()]).collect()
+    }
+
+    #[test]
+    fn quick_jump_rows_show_path_type_and_tags_without_dot_separators() {
+        let snap = sample_snapshot();
+
+        // A column shows its own name, a lowercase type, and its location.
+        let column = &snap.search_quick_jump("orders.cust")[0].items[0];
+        assert_eq!(column.label.as_ref(), "customer_id");
+        assert_eq!(column.detail.as_deref(), Some("bigint"));
+        assert_eq!(path_texts(column), ["Rivendell", "analytics", "orders"]);
+        assert_eq!(highlighted(&column.label, &column.highlights), ["cust"]);
+        assert_eq!(
+            highlighted(&column.path[2].text, &column.path[2].highlights),
+            ["orders"]
+        );
+
+        // A dotted schema segment highlights the schema in the path.
+        let relation = snap.search_quick_jump("analytics.orders")[0]
+            .items
+            .iter()
+            .find(|item| item.label.as_ref() == "orders")
+            .cloned()
+            .expect("relation row");
+        assert_eq!(path_texts(&relation), ["Rivendell", "analytics"]);
+        assert_eq!(
+            highlighted(&relation.path[1].text, &relation.path[1].highlights),
+            ["analytics"]
+        );
+        assert!(relation.path[0].highlights.is_empty());
+
+        // A plain token that only matches a parent highlights that parent.
+        let by_schema = snap.search_quick_jump("analytics")[0]
+            .items
+            .iter()
+            .find(|item| item.label.as_ref() == "orders")
+            .cloned()
+            .expect("relation found by schema");
+        assert!(by_schema.highlights.is_empty());
+        assert_eq!(
+            highlighted(&by_schema.path[1].text, &by_schema.path[1].highlights),
+            ["analytics"]
+        );
+
+        // States are tags, and a connection shows its database as its path.
+        let warehouse = &snap.search_quick_jump("Warehouse")[0]
+            .items
+            .iter()
+            .find(|item| matches!(item.action, PaletteAction::Connection(_)))
+            .cloned()
+            .expect("connection row");
+        assert_eq!(path_texts(warehouse), ["hive"]);
+        assert_eq!(warehouse.tags, [SharedString::from("Read-only")]);
+
+        let empty = snap.search_quick_jump("");
+        let tab = &empty[0].items[0];
+        assert_eq!(tab.label.as_ref(), "Daily Revenue");
+        assert_eq!(path_texts(tab), ["Rivendell"]);
+        assert_eq!(tab.tags, [SharedString::from("Active")]);
+
+        // No row joins its parts with a dot separator.
+        for query in ["", "orders", "analytics.orders", "an.ord.tot", "Rivendell"] {
+            for item in snap.search_quick_jump(query).iter().flat_map(|s| &s.items) {
+                let texts = item
+                    .path
+                    .iter()
+                    .map(|segment| segment.text.as_ref())
+                    .chain(item.detail.as_deref())
+                    .chain(item.tags.iter().map(|tag| tag.as_ref()));
+                for text in texts {
+                    assert!(!text.contains('·'), "{query:?}: {text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn display_type_lowercases_unquoted_names_only() {
+        assert_eq!(display_type("BIGINT"), "bigint");
+        assert_eq!(display_type("DECIMAL(10,2)"), "decimal(10,2)");
+        assert_eq!(display_type("\"MyEnum\""), "\"MyEnum\"");
     }
 
     #[test]
@@ -3987,18 +3799,35 @@ mod tests {
             snap.search_quick_jump("Finance")[0].items[0].action,
             PaletteAction::Workspace(_)
         ));
+        // A table that a dbt model builds is one row that opens the model.
+        let orders = &snap.search_quick_jump("analytics.orders")[0].items[0];
+        assert_eq!(orders.label.as_ref(), "orders");
+        assert_eq!(orders.kind_label.as_deref(), Some("dbt table"));
         assert!(matches!(
-            snap.search_quick_jump("stg_orders")[0].items[0].action,
-            PaletteAction::DbtResource { .. }
+            &orders.action,
+            PaletteAction::DbtResource { unique_id, .. } if unique_id == "model.jaffle.stg_orders"
         ));
+        // A table without a dbt resource opens in the tree.
+        let totals = &snap.search_quick_jump("order_totals")[0].items[0];
+        assert_eq!(totals.kind_label.as_deref(), Some("View"));
         assert!(matches!(
-            snap.search_quick_jump("shop.orders")[0].items[0].action,
-            PaletteAction::DbtResource { ref unique_id, .. } if unique_id == "source.warehouse.shop.orders"
-        ));
-        assert!(matches!(
-            snap.search_quick_jump("analytics.orders")[0].items[0].action,
+            totals.action,
             PaletteAction::Catalog(CatalogTarget::Relation { .. })
         ));
+        // dbt resources are not rows of their own, also when no table matches.
+        for query in ["stg_orders", "shop.orders", "raw_orders"] {
+            assert!(
+                snap.search_quick_jump(query)
+                    .iter()
+                    .flat_map(|section| &section.items)
+                    .all(|item| !matches!(
+                        &item.action,
+                        PaletteAction::DbtResource { unique_id, .. }
+                            if unique_id == "source.warehouse.shop.orders"
+                    )),
+                "{query}"
+            );
+        }
         assert!(matches!(
             snap.search_quick_jump("analytics")[0].items[0].action,
             PaletteAction::Catalog(CatalogTarget::Schema { .. })
@@ -4020,7 +3849,6 @@ mod tests {
                 "Tabs",
                 "Connections",
                 "Workspaces",
-                "dbt Models",
                 "Tables & Views",
                 "Schemas",
             ]
@@ -4079,21 +3907,25 @@ mod tests {
                         id: Uuid::new_v4(),
                         name: "kyuubi-analytics-s".into(),
                         active: true,
+                        dbt: None,
                     },
                     CatalogProfile {
                         id: Uuid::new_v4(),
                         name: "kyuubi-analytics-m".into(),
                         active: false,
+                        dbt: None,
                     },
                     CatalogProfile {
                         id: Uuid::new_v4(),
                         name: "kyuubi-analytics-xl".into(),
                         active: false,
+                        dbt: None,
                     },
                     CatalogProfile {
                         id: Uuid::new_v4(),
                         name: "kyuubi-analytics-xs".into(),
                         active: false,
+                        dbt: None,
                     },
                 ],
             }],
@@ -4110,7 +3942,7 @@ mod tests {
         let found = snap.search_quick_jump("events_42.metric_col_7");
         assert_eq!(found.len(), 1);
         assert!(found[0].items.len() <= MAX_RESULTS);
-        assert_eq!(found[0].items[0].label.as_ref(), "events_42.metric_col_7");
+        assert_eq!(found[0].items[0].label.as_ref(), "metric_col_7");
 
         // Stale cancellation token aborts immediately.
         let generation = AtomicU64::new(2);

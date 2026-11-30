@@ -12,7 +12,7 @@ the [end-to-end tests](testing.md#run-the-servers) belongs to the server fixture
 | [Application](../src/main.rs) | Select the user or demo environment and open the window. |
 | [UI entry points](../src/ui.rs) | Initialize GPUI Kit, themes, the SQL language, key bindings, and menus. Wrap the root view. |
 | [Shortcuts](../src/ui/shortcuts.rs) | List the commands that can have a shortcut and their defaults. Build the keymap from GPUI Kit's bindings and the user's changes, and set the menus again. The [Shortcuts page](../src/ui/shortcuts_page.rs) records and checks new shortcuts. |
-| [Command Palette and Quick Jump](../src/ui/palette.rs) | Provide offline fuzzy search over commands, workspaces, connections, query tabs, cached catalog schemas/tables/columns, and loaded dbt resources inside one modal. |
+| [Command Palette and Quick Jump](../src/ui/palette.rs) | Provide offline fuzzy search over commands, workspaces, connections, query tabs, and cached catalog schemas/tables/columns inside one modal. A table built by a loaded dbt resource opens its dbt details. |
 | [UI environment](../src/ui/environment.rs) | Select the data directory, workspace store, password and token stores, and trusted certificate authorities of a window. |
 | [Workspace controller](../src/ui.rs) | Coordinate tabs, editor state, workspace switching, worker events, Logs history, and commands. |
 | [Export](../src/export.rs) | Keep shared preview snapshots, write CSV, and publish complete files. |
