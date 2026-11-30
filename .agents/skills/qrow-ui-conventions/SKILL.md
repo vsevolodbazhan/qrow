@@ -71,7 +71,8 @@ Peer surfaces must look and behave the same.
   below the title. Actions go on a row below the text, aligned left with
   it. A toast shows only text that Qrow writes: the error of a database,
   the system, or a library goes to Activity, and the toast has **Show
-  activity**. Toasts hide after 5 seconds. Only toasts
+  activity**. The space below the buttons equals the space above the
+  title. Toasts hide after 5 seconds. Only toasts
   about a background export stay until the user closes them. Toasts start
   below the query tabs.
 - **Buttons, not links.** An action is a button, also in a status line or a

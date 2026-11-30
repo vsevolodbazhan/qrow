@@ -1,6 +1,6 @@
 use crate::support::*;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext};
+use gpui_kit::{ClipboardItem, Modifiers, MouseButton, TestAppContext, px};
 use std::time::Duration;
 
 fn demo(cx: &mut TestAppContext) -> TestApp {
@@ -444,6 +444,29 @@ fn all_rows_from_a_complete_preview_saves_without_a_worker(cx: &mut TestAppConte
         2250
     );
     assert_eq!(app.logs(cx).matches("Submitted query:").count(), before);
+}
+
+#[gpui_kit::test]
+fn completion_toast_spaces_its_lines_and_buttons(cx: &mut TestAppContext) {
+    let app = demo(cx);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Query 1.csv");
+    open(&app, cx);
+    app.click(cx, "export-save");
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    app.wait_for(cx, "reveal-export");
+    app.update(cx, |window, _| {
+        let toast = window.find("notification").bounds();
+        let title = window.find("export-complete-detail").bounds();
+        let reveal = window.find("reveal-export").bounds();
+        // The lines have a gap of 0.25 rem.
+        let filename = window.find("export-notification-filename").bounds();
+        assert_eq!(filename.top() - title.bottom(), px(3.5));
+        // The space below the buttons is more than the space above the
+        // line box of the title, because glyphs start below the top of
+        // their line box.
+        assert!(toast.bottom() - reveal.bottom() > title.top() - toast.top());
+    });
 }
 
 #[gpui_kit::test]
