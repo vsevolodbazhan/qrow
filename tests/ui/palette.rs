@@ -392,9 +392,24 @@ fn quick_jump_to_dbt_model_opens_dbt_details_sheet(cx: &mut TestAppContext) {
     app.wait_gone(cx, "command-palette");
     app.wait_for(cx, "dbt-details-Unique ID");
 
-    // A column of the table opens the dbt details at its definition.
-    app.press(cx, "escape");
-    app.wait_gone(cx, "dbt-details-Unique ID");
+    // A workspace command from the palette on top of the sheet runs in the
+    // workspace.
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(&app, cx, "new tab");
+    app.wait_until(cx, "New Tab listed", TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == "New Tab")
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+    app.wait_until(cx, "a second tab", TIMEOUT, |window, _| {
+        shows(window, "Close Query 2")
+    });
+
+    // A column of the table opens the dbt details at its definition. The
+    // new details take the place of the open sheet.
     app.press(cx, "secondary-k");
     app.wait_for(cx, "command-palette");
     type_in_palette(&app, cx, &format!("{model_table}.col_001"));

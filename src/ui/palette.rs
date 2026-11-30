@@ -1373,7 +1373,14 @@ impl Qrow {
             shortcuts::Scope::Composer
             | shortcuts::Scope::Window
             | shortcuts::Scope::App
-            | shortcuts::Scope::Dialog => {}
+            | shortcuts::Scope::Dialog => {
+                // A side sheet, like the dbt details, is outside the
+                // workspace, so its focus does not reach workspace commands.
+                // The sheet stays open.
+                if !self.focus.contains_focused(window, cx) {
+                    self.focus.focus(window, cx);
+                }
+            }
         }
 
         if let Some((action, _)) = cmd.targets().into_iter().next() {
