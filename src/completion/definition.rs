@@ -7,7 +7,7 @@
 //! expression, a derived subquery, or one of their columns is declared.
 
 use super::scope::{self, Projection, ScopeAnalysis, SourceRef, VirtualRelation};
-use super::{RELATION_WORDS, RESERVED, Source, Token, is_sorted_word};
+use super::{COLUMN_WORDS, RELATION_WORDS, RESERVED, Source, Token, is_sorted_word};
 use crate::catalog::{Catalog, Relation, Schema};
 use crate::model::DatabaseType;
 use crate::sql::{Kind, name_part, tokens_for};
@@ -93,6 +93,24 @@ fn name_of(token: &Token<'_>, database_type: DatabaseType) -> Option<String> {
     name_part(token.text, token.kind, database_type)
 }
 
+/// Whether a name right after `token` is an alias: `token` ends an
+/// expression, like a name, a number, a string, or `)`, and is not a word
+/// that an expression follows.
+fn ends_expression(token: &Token<'_>, database_type: DatabaseType) -> bool {
+    if token.is(&COLUMN_WORDS) || token.is(&["INTERVAL", "PARTITION", "RETURNING"]) {
+        return false;
+    }
+    match token.kind {
+        Kind::String | Kind::Number => true,
+        Kind::Plain => {
+            token.text == ")"
+                || token.text.starts_with(|c: char| c.is_ascii_digit())
+                || name_of(token, database_type).is_some()
+        }
+        _ => name_of(token, database_type).is_some(),
+    }
+}
+
 fn is_dot(token: &Token<'_>) -> bool {
     token.kind == Kind::Plain && token.text == "."
 }
@@ -148,13 +166,24 @@ pub(super) fn definition_in(
     {
         last += 2;
     }
-    let parts: Vec<Part> = (first..=last)
+    let mut parts: Vec<Part> = (first..=last)
         .step_by(2)
         .map(|index| Part {
             name: name_of(&tokens[index], database_type).unwrap_or_default(),
             range: tokens[index].range.clone(),
         })
         .collect();
+    // `b.*` and `schema.table.*`: the parts before the star qualify it.
+    if tokens.get(last + 1).is_some_and(is_dot)
+        && tokens
+            .get(last + 2)
+            .is_some_and(|token| token.kind == Kind::Plain && token.text == "*")
+    {
+        parts.push(Part {
+            name: String::new(),
+            range: tokens[last + 2].range.clone(),
+        });
+    }
     let segment = (at - first) / 2;
     let previous = first.checked_sub(1).map(|index| &tokens[index]);
     // A function call, like `count(` or `schema.function(`, but not the
@@ -171,8 +200,14 @@ pub(super) fn definition_in(
         token.is(&RELATION_WORDS) || (token.kind == Kind::Plain && token.text == "," && in_from)
     });
     // An alias after a table in FROM, like `b` in `FROM bookings b`, or
-    // after AS, like `total` in `SELECT sum(amount) AS total`.
-    if !relation && (in_from || previous.is_some_and(|token| token.is(&["AS"]))) {
+    // after AS, like `total` in `SELECT sum(amount) AS total`, or after an
+    // expression, like `total` in `SELECT amount total`.
+    if !relation
+        && (in_from
+            || previous.is_some_and(|token| token.is(&["AS"]))
+            || (parts.len() == 1
+                && previous.is_some_and(|token| ends_expression(token, database_type))))
+    {
         return None;
     }
     let analysis = scope::analyze(&tokens, offset, database_type);
@@ -535,6 +570,7 @@ impl<'a> Resolver<'a> {
             .outer_sources
             .iter()
             .map(|outer| outer.level)
+            .chain(analysis.outer_subqueries.iter().map(|sub| sub.outer_level))
             .collect();
         levels.sort_unstable();
         levels.dedup();
@@ -547,14 +583,13 @@ impl<'a> Resolver<'a> {
                 .iter()
                 .filter(|outer| outer.level == level)
                 .map(|outer| ScopeEntry::Named(&outer.source, &outer.visible_ctes))
-                .collect();
-            choices = self.owners(&outer, column);
-        }
-        if choices.is_empty() {
-            let outer: Vec<ScopeEntry<'a>> = analysis
-                .outer_subqueries
-                .iter()
-                .map(ScopeEntry::Subquery)
+                .chain(
+                    analysis
+                        .outer_subqueries
+                        .iter()
+                        .filter(|sub| sub.outer_level == level)
+                        .map(ScopeEntry::Subquery),
+                )
                 .collect();
             choices = self.owners(&outer, column);
         }

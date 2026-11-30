@@ -370,3 +370,52 @@ fn an_insert_target_with_a_column_list_is_a_relation() {
         [relation("avia", "bookings", true)]
     );
 }
+
+#[test]
+fn a_derived_table_of_a_nearer_query_wins_over_a_farther_table() {
+    let sql = "WITH b AS (SELECT 1 AS status) SELECT * FROM b WHERE EXISTS \
+               (SELECT * FROM (SELECT 2 AS status) s WHERE EXISTS (SELECT status))";
+    let at = sql.rfind("status").unwrap() + 1;
+    let marked = format!("{}|{}", &sql[..at], &sql[at..]);
+    assert_eq!(
+        targets(&marked),
+        [local(
+            LocalKind::Column,
+            "status",
+            Some("s"),
+            word(sql, "status", 1)
+        )]
+    );
+}
+
+#[test]
+fn the_qualifier_of_a_star_is_its_table_and_schema() {
+    assert_eq!(
+        targets("SELECT |b.* FROM avia.bookings b"),
+        [relation("avia", "bookings", true)]
+    );
+    assert_eq!(
+        targets("SELECT avia.book|ings.* FROM avia.bookings"),
+        [relation("avia", "bookings", true)]
+    );
+    assert_eq!(
+        targets("SELECT av|ia.bookings.* FROM avia.bookings"),
+        [schema("avia")]
+    );
+}
+
+#[test]
+fn an_alias_without_as_is_not_a_reference() {
+    assert_eq!(targets("SELECT amount sta|tus FROM avia.bookings"), []);
+    assert_eq!(targets("SELECT count(*) sta|tus FROM avia.bookings"), []);
+    assert_eq!(targets("SELECT 1 sta|tus FROM avia.bookings"), []);
+    // Words that an expression follows keep the column.
+    assert_eq!(
+        targets("SELECT DISTINCT sta|tus FROM avia.bookings"),
+        [column("bookings", "status", true)]
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.bookings ORDER BY sta|tus"),
+        [column("bookings", "status", true)]
+    );
+}

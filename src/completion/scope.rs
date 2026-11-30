@@ -76,6 +76,9 @@ pub struct VirtualRelation {
     pub visible_ctes: Vec<usize>,
     /// Derived subqueries referenced by `sources`.
     pub subqueries: Vec<VirtualRelation>,
+    /// For a subquery of an enclosing query block, as
+    /// [`OuterSource::level`] gives it. 0 elsewhere.
+    pub outer_level: usize,
 }
 
 /// One source in the cursor's active scope, preserving `FROM`/`JOIN` order.
@@ -688,6 +691,7 @@ impl<'a> Analyzer<'a> {
                 sources: Vec::new(),
                 visible_ctes: body_visible.clone(),
                 subqueries: Vec::new(),
+                outer_level: 0,
             });
 
             if track_cursor && self.active.is_none() && self.paren_contains_cursor(open, close_opt)
@@ -957,7 +961,12 @@ impl<'a> Analyzer<'a> {
                 ..outer
             }));
             let mut next_outer_subqueries = subqueries.clone();
-            next_outer_subqueries.extend(outer_subqueries.iter().cloned());
+            next_outer_subqueries.extend(outer_subqueries.iter().cloned().map(|sub| {
+                VirtualRelation {
+                    outer_level: sub.outer_level + 1,
+                    ..sub
+                }
+            }));
             for (open, close_opt) in nested_cursor_parens {
                 let close = close_opt.unwrap_or(end);
                 if self.descend_expression_paren(
@@ -1282,6 +1291,7 @@ impl<'a> Analyzer<'a> {
             sources,
             visible_ctes: body_visible,
             subqueries,
+            outer_level: 0,
         }
     }
 
