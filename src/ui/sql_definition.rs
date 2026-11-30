@@ -16,7 +16,7 @@ use super::commands::command_notice;
 use super::*;
 use crate::completion::{Choice, Definition, LocalKind, Target};
 use gpui_kit::assets::IconName as Icons;
-use gpui_kit::component::input::{DefinitionProvider, Position, Rope, RopeExt as _};
+use gpui_kit::component::input::{DefinitionProvider, HoverProvider, Position, Rope, RopeExt as _};
 use gpui_kit::component::{Icon, h_flex};
 use std::ops::Range;
 use std::rc::Rc;
@@ -66,10 +66,10 @@ impl DefinitionProvider for SqlDefinitions {
         let links = qrow
             .definition_in_tab(self.tab, &text.to_string(), offset)
             .filter(|(profile, definition)| {
-                definition
-                    .choices
-                    .iter()
-                    .any(|choice| qrow.reachable(*profile, &choice.target))
+                definition.choices.iter().any(|choice| {
+                    qrow.reachable(*profile, &choice.target)
+                        || qrow.dbt_resource(*profile, &choice.target).is_some()
+                })
             })
             .and_then(|(_, definition)| {
                 let range = lsp_types::Range {
@@ -87,7 +87,136 @@ impl DefinitionProvider for SqlDefinitions {
     }
 }
 
+impl HoverProvider for SqlDefinitions {
+    /// Shows the dbt details box of the table or column under the pointer
+    /// after the pointer rests on it. Qrow draws the box, so the editor gets
+    /// no hover of its own.
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
+        let Some(entity) = self.qrow.upgrade() else {
+            return Task::ready(Ok(None));
+        };
+        let qrow = entity.read(cx);
+        let tab = self.tab;
+        let hover = qrow
+            .definition_in_tab(tab, &text.to_string(), offset)
+            .and_then(|(profile, definition)| qrow.dbt_hover(tab, profile, &definition));
+        let weak = self.qrow.clone();
+        let Some(hover) = hover else {
+            // The pointer left the name: the box closes at once.
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| this.close_sql_hover(cx));
+            });
+            return Task::ready(Ok(None));
+        };
+        if qrow
+            .sql_hover
+            .as_ref()
+            .is_some_and(|shown| shown.tab == tab && shown.origin == hover.origin)
+        {
+            return Task::ready(Ok(None));
+        }
+        // The box shows when the pointer rests on the name. A move drops
+        // this task with the hover task of the editor.
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(HOVER_DELAY).await;
+            let _ = weak.update(cx, |this, cx| {
+                let Some(input) = this
+                    .tabs
+                    .iter()
+                    .find(|candidate| candidate.saved.id == hover.tab)
+                    .map(|tab| tab.input.clone())
+                else {
+                    return;
+                };
+                let text_revision = input.read(cx).text_revision();
+                this.sql_hover = Some(SqlHover {
+                    text_revision,
+                    ..hover
+                });
+                cx.notify();
+            });
+            Ok(None)
+        })
+    }
+}
+
+/// How long the pointer rests on a name before its dbt details box shows.
+const HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The dbt details box of a table or column under the pointer.
+pub(super) struct SqlHover {
+    tab: Uuid,
+    text_revision: u64,
+    origin: Range<usize>,
+    /// The start of the dbt description, as Markdown.
+    description: String,
+    markdown: std::cell::RefCell<Option<super::sql_completion::Description>>,
+}
+
 impl Qrow {
+    /// The text of the dbt details box under the pointer. For tests.
+    pub fn sql_hover_text(&self) -> Option<String> {
+        self.sql_hover
+            .as_ref()
+            .map(|hover| hover.description.clone())
+    }
+
+    pub(super) fn close_sql_hover(&mut self, cx: &mut Context<Self>) {
+        if self.sql_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The dbt details box below the hovered name of the active editor,
+    /// styled as the details box of the suggestions.
+    pub(super) fn sql_hover_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let hover = self.sql_hover.as_ref()?;
+        let tab = self.tabs.get(self.active)?;
+        if tab.saved.id != hover.tab || self.active_completion_open() {
+            return None;
+        }
+        let input = tab.input.read(cx);
+        if input.text_revision() != hover.text_revision {
+            return None;
+        }
+        let name = input.range_to_bounds(&hover.origin)?;
+        if !input.input_bounds().intersects(&name) {
+            return None;
+        }
+        let description =
+            super::sql_completion::markdown_state(&hover.markdown, &hover.description, cx);
+        let details = self.details_box(
+            "sql-hover",
+            "sql-hover-description",
+            hover.description.clone(),
+            None,
+            None,
+            Some(description),
+            window,
+            cx,
+        );
+        Some(
+            deferred(
+                anchored()
+                    .position(point(name.left(), name.bottom() + self.ui_px(4.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(details),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+            .into_any_element(),
+        )
+    }
+
     /// Give the editor of `tab` its definition provider and the hook that
     /// follows a ⌘-click.
     pub(super) fn install_definitions(
@@ -100,7 +229,11 @@ impl Qrow {
         let follow = qrow.clone();
         input.update(cx, |state, _| {
             let lsp = state.lsp_mut();
-            lsp.definition_provider = Some(Rc::new(SqlDefinitions { qrow, tab }));
+            lsp.definition_provider = Some(Rc::new(SqlDefinitions {
+                qrow: qrow.clone(),
+                tab,
+            }));
+            lsp.hover_provider = Some(Rc::new(SqlDefinitions { qrow, tab }));
             lsp.show_document = Some(Rc::new(move |params, window, cx| {
                 if params.uri.as_str() != DEFINITION_URI {
                     return false;
@@ -362,27 +495,101 @@ impl Qrow {
             );
             return;
         };
-        let choices: Vec<Choice> = definition
+        // A table that a dbt resource builds, and its columns, open the dbt
+        // details, as in Quick Jump. Other names go to the tree or the SQL.
+        let mut choices: Vec<(Choice, Option<String>)> = definition
             .choices
             .iter()
-            .filter(|choice| self.reachable(profile, &choice.target))
-            .cloned()
+            .filter_map(|choice| {
+                let unique_id = self.dbt_resource(profile, &choice.target);
+                (unique_id.is_some() || self.reachable(profile, &choice.target))
+                    .then(|| (choice.clone(), unique_id))
+            })
             .collect();
-        match choices.as_slice() {
-            [] => self.unreachable_notice(profile, &definition.name, window, cx),
-            [choice] => {
-                let target = choice.target.clone();
-                self.show_target(tab, profile, target, window, cx);
+        match choices.len() {
+            0 => self.unreachable_notice(profile, &definition.name, window, cx),
+            1 => {
+                let (choice, unique_id) = choices.remove(0);
+                match (unique_id, profile) {
+                    (Some(unique_id), Some(profile)) => {
+                        self.show_dbt_target(profile, &unique_id, &choice.target, window, cx);
+                    }
+                    _ => self.show_target(tab, profile, choice.target, window, cx),
+                }
             }
             _ => self.open_definition_chooser(
                 tab,
                 profile,
                 definition.origin.clone(),
-                choices.into_iter().map(|choice| (choice, None)).collect(),
+                choices,
                 window,
                 cx,
             ),
         }
+    }
+
+    /// The unique ID of the dbt resource that builds the table of `target`.
+    fn dbt_resource(&self, profile: Option<Uuid>, target: &Target) -> Option<String> {
+        let (schema, relation) = match target {
+            Target::Relation {
+                schema, relation, ..
+            }
+            | Target::Column {
+                schema, relation, ..
+            } => (schema, relation),
+            Target::Schema { .. } | Target::Local { .. } => return None,
+        };
+        let lookup = self.dbt_lookup(profile?)?;
+        Some(lookup.badge(schema, relation, None)?.unique_id)
+    }
+
+    /// The box with the dbt description of the name of `definition`: a
+    /// table that a dbt resource builds, or a column of it. A name without a
+    /// description, or a column of more than one such table, has no box.
+    fn dbt_hover(
+        &self,
+        tab: Uuid,
+        profile: Option<Uuid>,
+        definition: &Definition,
+    ) -> Option<SqlHover> {
+        let lookup = self.dbt_lookup(profile?)?;
+        let mut resources = definition.choices.iter().filter_map(|choice| {
+            let (schema, relation, column) = match &choice.target {
+                Target::Relation {
+                    schema, relation, ..
+                } => (schema, relation, None),
+                Target::Column {
+                    schema,
+                    relation,
+                    column,
+                    ..
+                } => (schema, relation, Some(column.as_str())),
+                Target::Schema { .. } | Target::Local { .. } => return None,
+            };
+            lookup.badge(schema, relation, None)?;
+            Some(
+                lookup
+                    .description(schema, relation, column)
+                    .map(str::to_owned),
+            )
+        });
+        let description = resources.next()??;
+        if resources.next().is_some() {
+            return None;
+        }
+        // The editor asks for the box while it updates, so the revision of
+        // its text is read when the box shows.
+        Some(SqlHover {
+            tab,
+            text_revision: 0,
+            origin: definition.origin.clone(),
+            description: super::dbt::summary(
+                &description,
+                super::sql_completion::DESCRIPTION_CHARS,
+            )
+            .0,
+            markdown: std::cell::RefCell::new(None),
+        })
     }
 
     /// Tell why a catalog name has no definition to show.

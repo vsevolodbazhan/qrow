@@ -240,31 +240,42 @@ fn a_column_of_two_tables_asks_which_table(cx: &mut TestAppContext) {
     app.wait_gone(cx, "definition-choice-0");
 }
 
-#[gpui_kit::test]
-fn show_dbt_details_opens_the_model_and_its_column(cx: &mut TestAppContext) {
+/// The table of the synthetic dbt model 1, with a long name that covers
+/// most of the first line of the editor.
+const DBT_TABLE: &str = "booking_facts_with_a_rather_long_name_that_covers_the_line";
+const DBT_DESCRIPTION: &str = "One row for each booking, in its last state.";
+
+/// A connection whose dbt model 1 builds [`DBT_TABLE`] with the columns
+/// `id` and `col_001`, and a table `plain` that no dbt resource builds.
+/// Returns the app and the schema.
+fn launch_dbt(cx: &mut TestAppContext) -> (TestApp, String) {
     let directory = tempfile::tempdir().unwrap();
-    let manifest = dbt_manifest::generate(&Shape {
+    let mut manifest: serde_json::Value = serde_json::from_slice(&dbt_manifest::generate(&Shape {
         models: 4,
         sources: 1,
         macros: 0,
         columns: 2,
         compiled: false,
         fusion: false,
-    });
+    }))
+    .unwrap();
+    let node = &mut manifest["nodes"][dbt_manifest::model_id(1)];
+    node["alias"] = DBT_TABLE.into();
+    node["description"] = DBT_DESCRIPTION.into();
+    node["columns"]["col_001"]["description"] = "The `cost` of a booking.".into();
     let target = directory.path().join("lake/target");
     std::fs::create_dir_all(&target).unwrap();
     let manifest_path = target.join("manifest.json");
-    std::fs::write(&manifest_path, &manifest).unwrap();
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let schema = dbt_manifest::model_schema(1);
-    let model = dbt_manifest::model_alias(1);
     let mut profile = offline_profile("Rivendell");
     let mut catalog = Catalog::new(&profile);
     catalog.apply_schemas(vec![schema.clone()], &CatalogSettings::default(), 1);
-    catalog.apply_relations(&schema, None, vec![table(&model), table("plain")], 1);
+    catalog.apply_relations(&schema, None, vec![table(DBT_TABLE), table("plain")], 1);
     catalog.apply_columns(
         &schema,
-        Some(&model),
-        BTreeMap::from([(model.clone(), vec![column("id"), column("col_001")])]),
+        Some(DBT_TABLE),
+        BTreeMap::from([(DBT_TABLE.into(), vec![column("id"), column("col_001")])]),
         1,
     );
     storage::save_catalog(
@@ -291,6 +302,160 @@ fn show_dbt_details_opens_the_model_and_its_column(cx: &mut TestAppContext) {
     app.wait_until(cx, "the dbt index", TIMEOUT, |_, _| {
         std::fs::read_dir(&saved_index).is_ok_and(|mut files| files.next().is_some())
     });
+    (app, schema)
+}
+
+/// Moves the pointer over the first line of the editor, inside
+/// [`DBT_TABLE`] after `SELECT * FROM schema.`, with `modifiers`.
+fn point_at_table(
+    app: &TestApp,
+    cx: &mut TestAppContext,
+    modifiers: gpui_kit::Modifiers,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    use gpui_kit::InputEvent as _;
+    let editor = app.update(cx, |window, _| window.find("sql-editor").bounds());
+    let position = gpui_kit::point(
+        editor.left() + gpui_kit::px(400.),
+        editor.top() + gpui_kit::px(12.),
+    );
+    app.update(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    position
+}
+
+fn secondary_click(
+    app: &TestApp,
+    cx: &mut TestAppContext,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+) {
+    use gpui_kit::InputEvent as _;
+    let modifiers = gpui_kit::Modifiers::secondary_key();
+    app.update(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+}
+
+/// Moves the pointer to the editor, left of the names of the first line.
+fn point_off_names(app: &TestApp, cx: &mut TestAppContext) {
+    use gpui_kit::InputEvent as _;
+    app.update(cx, |window, cx| {
+        let editor = window.find("sql-editor").bounds();
+        window.dispatch_event(
+            gpui_kit::MouseMoveEvent {
+                position: gpui_kit::point(
+                    editor.left() + gpui_kit::px(60.),
+                    editor.top() + gpui_kit::px(12.),
+                ),
+                pressed_button: None,
+                modifiers: gpui_kit::Modifiers::none(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_dbt_table_shows_its_description_and_opens_its_dbt_details(cx: &mut TestAppContext) {
+    let (app, schema) = launch_dbt(cx);
+    let model_id = dbt_manifest::model_id(1);
+    type_at(&app, cx, &format!("SELECT * FROM {schema}.{DBT_TABLE}"), 0);
+
+    // A hover shows the dbt description of the table.
+    point_at_table(&app, cx, gpui_kit::Modifiers::none());
+    app.pass_time(cx, Duration::from_millis(300));
+    let hover = |app: &TestApp, cx: &mut TestAppContext| {
+        app.qrow
+            .update(cx, |qrow, _| qrow.sql_hover_text())
+            .unwrap()
+    };
+    for _ in 0..50 {
+        if hover(&app, cx).is_some() {
+            break;
+        }
+        app.pass_time(cx, Duration::from_millis(100));
+    }
+    let text = hover(&app, cx).expect("a hover box");
+    // Only the description, without the name or the kind.
+    assert_eq!(text, DBT_DESCRIPTION);
+    // The box is drawn, with the look of the details box of the suggestions.
+    app.wait_for(cx, "sql-hover");
+    app.wait_for(cx, "sql-hover-description");
+    // A move off the name closes it.
+    point_off_names(&app, cx);
+    app.wait_gone(cx, "sql-hover");
+
+    // A ⌘-click with the hover box open opens the dbt details, as Quick
+    // Jump does.
+    let position = point_at_table(&app, cx, gpui_kit::Modifiers::secondary_key());
+    app.settle(cx);
+    secondary_click(&app, cx, position);
+    app.wait_until(cx, "the dbt details", TIMEOUT, |window, _| {
+        crate::support::label(window, "dbt-details-Unique ID").as_deref() == Some(model_id.as_str())
+    });
+    app.press(cx, "escape");
+    app.wait_gone(cx, "dbt-details-Unique ID");
+
+    // F12 on a column opens the details at the column.
+    type_at(
+        &app,
+        cx,
+        &format!("SELECT * FROM {schema}.{DBT_TABLE} m WHERE m.col_001"),
+        0,
+    );
+    app.press(cx, "f12");
+    app.wait_for(cx, "dbt-details-column-col_001");
+    app.update(cx, |window, _| {
+        assert!(window.find("dbt-details-column-col_001").visible());
+    });
+    app.press(cx, "escape");
+    app.wait_gone(cx, "dbt-details-column-col_001");
+
+    // A table without dbt goes to the tree. The pointer still rests on the
+    // dbt table, so its box is open until the pointer moves away.
+    point_off_names(&app, cx);
+    app.wait_gone(cx, "sql-hover");
+    type_at(&app, cx, &format!("SELECT * FROM {schema}.plain"), 0);
+    app.press(cx, "f12");
+    wait_selected(&app, cx, "plain");
+}
+
+#[gpui_kit::test]
+fn show_dbt_details_opens_the_model_and_its_column(cx: &mut TestAppContext) {
+    let (app, schema) = launch_dbt(cx);
+    let model = DBT_TABLE;
 
     // A column opens the details at the column.
     type_at(
@@ -453,4 +618,83 @@ mod hover {
         cx.run_until_parked();
         assert_eq!(*followed.borrow(), 1, "a released modifier does not follow");
     }
+}
+
+#[gpui_kit::test]
+fn a_secondary_click_on_a_table_selects_it_in_the_tree(cx: &mut TestAppContext) {
+    use gpui_kit::InputEvent as _;
+    use gpui_kit::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point, px,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = offline_profile("Warehouse");
+    profile.database = "avia".into();
+    let long = "a_table_with_a_rather_long_name_that_covers_the_line";
+    let mut catalog = Catalog::new(&profile);
+    catalog.apply_schemas(vec!["avia".into()], &CatalogSettings::default(), 1);
+    catalog.apply_relations("avia", None, vec![table(long)], 1);
+    storage::save_catalog(
+        &storage::catalog_cache_path(directory.path(), profile.id),
+        &catalog,
+    )
+    .unwrap();
+    let app = TestApp::launch_in(
+        cx,
+        directory,
+        Workspace {
+            tabs: vec![SavedTab::new(1, Some(profile.id))],
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+    );
+    type_at(&app, cx, &format!("SELECT * FROM avia.{long}"), 0);
+    // Wait for the cache that the focused editor loads.
+    app.wait_until(cx, "the cache", TIMEOUT, |window, _| {
+        tree_rows(window)
+            .iter()
+            .any(|row| row.contains("Warehouse"))
+    });
+    let editor = app.update(cx, |window, _| window.find("sql-editor").bounds());
+    let position = point(editor.left() + px(360.), editor.top() + px(12.));
+    app.update(cx, |window, cx| {
+        let modifiers = Modifiers::secondary_key();
+        window.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    app.settle(cx);
+    app.update(cx, |window, cx| {
+        let modifiers = Modifiers::secondary_key();
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    wait_selected(&app, cx, long);
 }

@@ -31,7 +31,7 @@ const MAX_WIDTH: f32 = 440.;
 const DETAILS_WIDTH: f32 = 260.;
 /// The longest description in the details box, in characters: about four
 /// lines. The box shows the start of the first paragraph.
-const DESCRIPTION_CHARS: usize = 140;
+pub(super) const DESCRIPTION_CHARS: usize = 140;
 /// The tallest description in the details box, in pixels, for Markdown with
 /// content of any height, like an image.
 const DESCRIPTION_HEIGHT: f32 = 120.;
@@ -96,7 +96,7 @@ pub(super) struct CompletionPopup {
 }
 
 /// The Markdown state of a description, kept while its text stays the same.
-struct Description {
+pub(super) struct Description {
     text: String,
     state: Entity<TextViewState>,
     _parsed: Subscription,
@@ -447,6 +447,11 @@ impl Qrow {
     }
 
     /// The popup of the active tab.
+    /// Whether the popup of the active tab is open.
+    pub(super) fn active_completion_open(&self) -> bool {
+        self.active_completion().is_some()
+    }
+
     fn active_completion(&self) -> Option<&CompletionPopup> {
         let tab = self.tabs.get(self.active)?.saved.id;
         self.completion.as_ref().filter(|popup| popup.tab == tab)
@@ -1316,12 +1321,39 @@ impl Qrow {
         let description = details
             .description
             .as_deref()
-            .map(|text| description_state(popup, text, cx));
+            .map(|text| markdown_state(&popup.description, text, cx));
+        Some(self.details_box(
+            "sql-completion-details",
+            "sql-completion-description",
+            details.label(),
+            details.name.as_deref(),
+            details.detail.as_deref(),
+            description,
+            window,
+            cx,
+        ))
+    }
+
+    /// The box beside the suggestions, and below a hovered name: a name in
+    /// bold code, a kind or type, and the start of a description as
+    /// Markdown.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn details_box(
+        &self,
+        id: &'static str,
+        description_id: &'static str,
+        label: String,
+        name: Option<&str>,
+        detail: Option<&str>,
+        description: Option<Entity<TextViewState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let code = self.settings.editor_font_family.clone();
         // The text width inside the box: its width less padding and border.
         let inner = self.ui_px(DETAILS_WIDTH - 2. * 12. - 2.);
-        let name_lines = details.name.as_deref().map(|name| {
+        let name_lines = name.map(|name| {
             let font = Font {
                 weight: FontWeight::BOLD,
                 ..font(code.clone())
@@ -1330,60 +1362,59 @@ impl Qrow {
                 text_width(window, text, &font, self.ui_px(13.))
             })
         });
-        let detail_lines = details.detail.as_deref().map(|detail| {
+        let detail_lines = detail.map(|detail| {
             let font = font(theme.font_family.clone());
             part_lines(detail, inner, |text| {
                 text_width(window, text, &font, self.ui_px(12.))
             })
         });
-        Some(
-            v_flex()
-                .id("sql-completion-details")
-                .test_support()
-                .role(Role::Note)
-                .aria_label(details.label())
-                .w(self.ui_px(DETAILS_WIDTH))
-                .px(self.ui_px(12.))
-                .py(self.ui_px(10.))
-                .gap(self.ui_px(6.))
-                .bg(theme.popover)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(theme.radius_lg)
-                .shadow_lg()
-                .text_size(self.ui_px(12.))
-                .text_color(theme.muted_foreground)
-                .children(name_lines.map(|lines| {
-                    v_flex()
-                        .w_full()
-                        .font_family(code.clone())
-                        .text_size(self.ui_px(13.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.popover_foreground)
-                        .children(lines.into_iter().map(|line| div().child(line)))
-                }))
-                .children(detail_lines.map(|lines| {
-                    v_flex()
-                        .w_full()
-                        .children(lines.into_iter().map(|line| div().child(line)))
-                }))
-                .children(description.map(|state| {
-                    div()
-                        .id("sql-completion-description")
-                        .test_support()
-                        .w_full()
-                        .max_h(self.ui_px(DESCRIPTION_HEIGHT))
-                        .overflow_hidden()
-                        .text_size(self.ui_px(13.))
-                        .text_color(theme.popover_foreground)
-                        .child(
-                            TextView::new(&state)
-                                .style(TextViewStyle::default().paragraph_gap(rems(0.)))
-                                .selectable(false),
-                        )
-                }))
-                .into_any_element(),
-        )
+        v_flex()
+            .id(id)
+            .test_support()
+            .role(Role::Note)
+            .aria_label(label)
+            .w(self.ui_px(DETAILS_WIDTH))
+            .px(self.ui_px(12.))
+            .py(self.ui_px(10.))
+            .gap(self.ui_px(6.))
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius_lg)
+            .shadow_lg()
+            .text_size(self.ui_px(12.))
+            .text_color(theme.muted_foreground)
+            .font_family(theme.font_family.clone())
+            .children(name_lines.map(|lines| {
+                v_flex()
+                    .w_full()
+                    .font_family(code.clone())
+                    .text_size(self.ui_px(13.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.popover_foreground)
+                    .children(lines.into_iter().map(|line| div().child(line)))
+            }))
+            .children(detail_lines.map(|lines| {
+                v_flex()
+                    .w_full()
+                    .children(lines.into_iter().map(|line| div().child(line)))
+            }))
+            .children(description.map(|state| {
+                div()
+                    .id(description_id)
+                    .test_support()
+                    .w_full()
+                    .max_h(self.ui_px(DESCRIPTION_HEIGHT))
+                    .overflow_hidden()
+                    .text_size(self.ui_px(13.))
+                    .text_color(theme.popover_foreground)
+                    .child(
+                        TextView::new(&state)
+                            .style(TextViewStyle::default().paragraph_gap(rems(0.)))
+                            .selectable(false),
+                    )
+            }))
+            .into_any_element()
     }
 }
 
@@ -1444,12 +1475,14 @@ fn part_lines(text: &str, width: Pixels, mut measure: impl FnMut(&str) -> Pixels
 
 /// The Markdown state of `text`, the description of the selected row. The
 /// popup keeps it while the text stays the same, so the text parses once.
-fn description_state(
-    popup: &CompletionPopup,
+/// The parsed Markdown of `text`, kept in `slot` while the text stays the
+/// same.
+pub(super) fn markdown_state(
+    slot: &RefCell<Option<Description>>,
     text: &str,
     cx: &mut Context<Qrow>,
 ) -> Entity<TextViewState> {
-    let mut description = popup.description.borrow_mut();
+    let mut description = slot.borrow_mut();
     if let Some(current) = description.as_ref()
         && current.text == text
     {

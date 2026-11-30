@@ -422,7 +422,11 @@ Each part of a dotted name has its own definition. In
 `avia.bookings.amount`, `avia` goes to the schema, `bookings` goes to the
 table, and `amount` goes to the column. An alias goes to its table.
 
-- A schema, table, view, or column of the
+- A table or view that a dbt model, seed, snapshot, or source builds, or a
+  column of it: the **Show dbt details** sheet opens, as from Quick Jump. For
+  a column, the **Columns** part opens, scrolls to the column, and shows it
+  with a highlight.
+- Another schema, table, view, or column of the
   [metadata copy](connections.md#browse-schemas): the Connections sidebar
   opens if it is hidden. The tree expands to the row, selects it, and scrolls
   it into view.
@@ -440,7 +444,13 @@ copy does not have, a notice tells you to refresh the metadata. Go to
 Definition does not read metadata while you hold ⌘.
 
 If the connection has a [dbt project](connections.md#attach-a-dbt-project),
-put the cursor on a table or column and press **⌥F12** (**Alt+F12** on Linux
+point to a table or column that a dbt resource builds. After a short pause, a
+box below the name shows the start of its dbt description, as the details box
+of the suggestions does. A name without a dbt description shows no box. The
+box closes when the pointer moves away, and on a key, a click, or a scroll.
+
+To open the dbt details of any table or column, put the cursor on it and press
+**⌥F12** (**Alt+F12** on Linux
 and Windows). You can also right-click it and select **Show dbt details**.
 The **Show dbt details** sheet opens for the dbt model, seed, snapshot, or
 source that builds the table. For a column, the **Columns** part opens and

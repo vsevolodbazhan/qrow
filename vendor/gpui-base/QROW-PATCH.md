@@ -169,3 +169,8 @@ as one unit.
   event reaches the editor only while it has the keyboard focus. The Qrow UI
   test `definition::hover::the_modifier_alone_underlines_and_a_click_follows`
   checks the press, the click, and the release.
+- `src/input/editor/lsp/definitions.rs`: a theme without a `link_text` syntax
+  style still underlines the Cmd-hovered symbol, in the color of its text.
+  Before, such a theme drew no underline at all. Qrow's One Dark and CM
+  Twilight themes now have a `link_text` style; the fallback covers other
+  themes. Painted styles cannot be read in tests, so check them on screen.

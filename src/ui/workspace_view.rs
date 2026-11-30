@@ -1515,6 +1515,7 @@ impl Qrow {
                     }),
             )
             .children(self.completion_overlay(window, cx))
+            .children(self.sql_hover_overlay(window, cx))
             .when_some(self.menu.as_ref(), |el, menu| {
                 el.child(
                     deferred(
@@ -1643,6 +1644,23 @@ impl Render for Qrow {
                         // GPUI Kit's Editor has no ID setter; tests find the
                         // editor through its container.
                         self.completion_keys(div().id("sql-editor"), cx)
+                            // The dbt details box of a hovered name closes
+                            // when the pointer leaves the editor, and on a
+                            // key, a click, or a scroll.
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if !hovered {
+                                    this.close_sql_hover(cx);
+                                }
+                            }))
+                            .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
+                                this.close_sql_hover(cx);
+                            }))
+                            .capture_any_mouse_down(cx.listener(
+                                |this, _: &MouseDownEvent, _, cx| this.close_sql_hover(cx),
+                            ))
+                            .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _, cx| {
+                                this.close_sql_hover(cx);
+                            }))
                             .overflow_hidden()
                             .key_context("SqlEditor")
                             .test_support()

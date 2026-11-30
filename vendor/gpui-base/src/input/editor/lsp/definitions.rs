@@ -224,7 +224,13 @@ impl InputBaseState<EditorMode> {
             return None;
         };
 
-        let mut highlight_style = editor.editor_style.highlight_styles.style("link_text")?;
+        // Qrow patch: a theme without a `link_text` style still underlines
+        // the symbol, in the color of its text.
+        let mut highlight_style = editor
+            .editor_style
+            .highlight_styles
+            .style("link_text")
+            .unwrap_or_default();
 
         highlight_style.underline = Some(UnderlineStyle {
             thickness: px(1.),

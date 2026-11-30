@@ -921,6 +921,8 @@ pub struct Qrow {
     completion_statements: Option<(Uuid, crate::completion::Statements)>,
     /// A Go to Definition that waits for the metadata cache to load.
     pending_definition: Option<sql_definition::PendingDefinition>,
+    /// The dbt details box of the table or column under the pointer.
+    sql_hover: Option<sql_definition::SqlHover>,
     store: Option<storage::DataStore>,
     settings_saver: Option<storage::SettingsSaver>,
     last_saved_settings: Option<Settings>,
@@ -1323,6 +1325,7 @@ impl Qrow {
             completion_reads: std::collections::HashMap::new(),
             completion_statements: None,
             pending_definition: None,
+            sql_hover: None,
             store,
             settings_saver,
             last_saved_settings,
