@@ -919,6 +919,8 @@ pub struct Qrow {
     /// for suggestions, so that a cursor move or an edit does not read the
     /// whole SQL again.
     completion_statements: Option<(Uuid, crate::completion::Statements)>,
+    /// A Go to Definition that waits for the metadata cache to load.
+    pending_definition: Option<sql_definition::PendingDefinition>,
     store: Option<storage::DataStore>,
     settings_saver: Option<storage::SettingsSaver>,
     last_saved_settings: Option<Settings>,
@@ -1320,6 +1322,7 @@ impl Qrow {
             completion: None,
             completion_reads: std::collections::HashMap::new(),
             completion_statements: None,
+            pending_definition: None,
             store,
             settings_saver,
             last_saved_settings,
@@ -2067,6 +2070,9 @@ impl Qrow {
             changed = true;
             if self.completion.is_some() {
                 self.update_completion(sql_completion::Trigger::Metadata, cx);
+            }
+            if self.pending_definition.is_some() {
+                self.follow_pending_definition(window, cx);
             }
         }
         self.sync_dbt();

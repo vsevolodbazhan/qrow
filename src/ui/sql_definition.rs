@@ -35,6 +35,16 @@ pub(super) enum Follow {
     Dbt,
 }
 
+/// A Go to Definition or Show dbt details that waits for the metadata
+/// cache of the connection, which loads in the background on first use.
+pub(super) struct PendingDefinition {
+    tab: Uuid,
+    profile: Uuid,
+    text_revision: u64,
+    offset: usize,
+    follow: Follow,
+}
+
 /// The definition provider of the editor of one query tab.
 struct SqlDefinitions {
     qrow: WeakEntity<Qrow>,
@@ -247,6 +257,7 @@ impl Qrow {
             .iter()
             .find(|candidate| candidate.saved.id == tab)
             .and_then(|tab| tab.saved.profile);
+        self.pending_definition = None;
         // The first use in a session reads the cache file on this computer.
         if let Some(profile) = profile
             && self
@@ -257,10 +268,81 @@ impl Qrow {
             self.ensure_catalog(profile);
         }
         let found = self.definition_in_tab(tab, sql, offset);
+        // A name in the SQL does not need the cache. Others wait until it
+        // loads, and then follow.
+        let local = found.as_ref().is_some_and(|(_, definition)| {
+            definition
+                .choices
+                .iter()
+                .any(|choice| matches!(choice.target, Target::Local { .. }))
+        });
+        if let Some(profile) = profile
+            && !local
+            && self.browsed_catalog(Some(profile)).is_none()
+            && self
+                .profiles
+                .iter()
+                .any(|candidate| candidate.id == profile && candidate.catalog.browses())
+            && let Some(input) = self
+                .tabs
+                .iter()
+                .find(|candidate| candidate.saved.id == tab)
+                .map(|tab| tab.input.clone())
+        {
+            self.pending_definition = Some(PendingDefinition {
+                tab,
+                profile,
+                text_revision: input.read(cx).text_revision(),
+                offset,
+                follow,
+            });
+            return;
+        }
         match follow {
             Follow::Definition => self.follow_definition(tab, found, window, cx),
             Follow::Dbt => self.follow_dbt(found, window, cx),
         }
+    }
+
+    /// Follow a waiting Go to Definition when the cache of its connection
+    /// has loaded and its SQL did not change.
+    pub(super) fn follow_pending_definition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_definition.as_ref() else {
+            return;
+        };
+        if self.browsed_catalog(Some(pending.profile)).is_none() {
+            return;
+        }
+        let Some(pending) = self.pending_definition.take() else {
+            return;
+        };
+        let Some(input) = self
+            .tabs
+            .iter()
+            .find(|candidate| candidate.saved.id == pending.tab)
+            .map(|tab| tab.input.clone())
+        else {
+            return;
+        };
+        let sql = {
+            let input = input.read(cx);
+            if input.text_revision() != pending.text_revision {
+                return;
+            }
+            input.value().to_string()
+        };
+        self.follow_at(
+            pending.tab,
+            &sql,
+            pending.offset,
+            pending.follow,
+            window,
+            cx,
+        );
     }
 
     fn follow_definition(

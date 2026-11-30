@@ -184,6 +184,25 @@ fn go_to_definition_selects_the_declaration_of_a_cte_and_its_column(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn go_to_definition_waits_for_the_metadata_cache_to_load(cx: &mut TestAppContext) {
+    // Without autocomplete, nothing loads the cache before the command.
+    let directory = tempfile::tempdir().unwrap();
+    let mut profile = offline_profile("Warehouse");
+    profile.database = "avia".into();
+    save_catalog(&directory, &profile);
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab::new(1, Some(profile.id))],
+        profiles: vec![profile],
+        ..Workspace::default()
+    };
+    workspace.settings.editor_autocomplete = false;
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    type_at(&app, cx, "SELECT * FROM avia.tickets t WHERE t.seat", 0);
+    app.press(cx, "f12");
+    wait_selected(&app, cx, "seat");
+}
+
+#[gpui_kit::test]
 fn a_column_of_two_tables_asks_which_table(cx: &mut TestAppContext) {
     let app = launch(cx);
     type_at(

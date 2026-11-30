@@ -357,7 +357,7 @@ fn a_correlated_column_belongs_to_the_nearest_query_that_has_it() {
     assert_eq!(
         targets(
             "SELECT * FROM avia.bookings b WHERE EXISTS (SELECT 1 FROM avia.flight_events e \
-             WHERE EXISTS (SELECT 1 FROM avia.flights f WHERE sta|tus = 'x'))"
+             WHERE EXISTS (SELECT 1 WHERE sta|tus = 'x'))"
         ),
         [column("flight_events", "status", true)]
     );
@@ -445,5 +445,35 @@ fn from_in_an_expression_is_not_a_from_clause() {
     assert_eq!(
         targets("SELECT * FROM (SELECT * FROM avia.book|ings) b"),
         [relation("avia", "bookings", true)]
+    );
+}
+
+#[test]
+fn a_table_without_cached_columns_keeps_the_column_out_of_outer_queries() {
+    assert_eq!(
+        targets("SELECT * FROM avia.bookings WHERE EXISTS (SELECT sta|tus FROM avia.fare_rules)"),
+        [column("fare_rules", "status", false)]
+    );
+}
+
+#[test]
+fn a_qualified_star_follows_the_alias_and_the_schema() {
+    assert_eq!(
+        targets(
+            "WITH c AS (SELECT bookings.* FROM avia.bookings b JOIN avia.flight_events bookings \
+             ON true) SELECT c.station|_code FROM c"
+        ),
+        [column("flight_events", "station_code", true)]
+    );
+    assert_eq!(
+        targets(
+            "WITH c AS (SELECT bookings.* FROM avia.bookings b JOIN avia.flight_events bookings \
+             ON true) SELECT c.amo|unt FROM c"
+        ),
+        []
+    );
+    assert_eq!(
+        targets("WITH c AS (SELECT avia.bookings.* FROM avia.bookings) SELECT c.amo|unt FROM c"),
+        [column("bookings", "amount", true)]
     );
 }

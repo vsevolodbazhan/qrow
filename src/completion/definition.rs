@@ -643,6 +643,12 @@ impl<'a> Resolver<'a> {
             }
         }
         let mut choices = self.owners(&entries, column);
+        // A table of this query without cached columns can have the column,
+        // so the column is not known to come from an enclosing query.
+        let unknown_here = entries.iter().any(|entry| {
+            matches!(entry, ScopeEntry::Named(source, visible)
+                if matches!(self.named_column(source, visible, column, 0), Found::Unknown { .. }))
+        });
         // A correlated subquery can use the columns of the queries around
         // it. The nearest query with the column wins.
         let mut levels: Vec<usize> = analysis
@@ -654,7 +660,7 @@ impl<'a> Resolver<'a> {
         levels.sort_unstable();
         levels.dedup();
         for level in levels {
-            if !choices.is_empty() {
+            if !choices.is_empty() || unknown_here {
                 break;
             }
             let outer: Vec<ScopeEntry<'a>> = analysis
@@ -803,10 +809,19 @@ impl<'a> Resolver<'a> {
                         SourceRef::Subquery { alias, .. } => {
                             schema.is_none() && self.same(alias, qualifier)
                         }
-                        SourceRef::Named(named) => {
-                            self.same(named.qualifier(), qualifier)
-                                || self.same(&named.name, qualifier)
-                        }
+                        // `alias.*` names the alias; `schema.table.*` and
+                        // `table.*` name a table without an alias.
+                        SourceRef::Named(named) => match schema {
+                            Some(schema) => {
+                                named.alias.is_none()
+                                    && named
+                                        .schema
+                                        .as_deref()
+                                        .is_some_and(|own| self.same(own, schema))
+                                    && self.same(&named.name, qualifier)
+                            }
+                            None => self.same(named.qualifier(), qualifier),
+                        },
                     });
                     if let Some(source) = source
                         && let Some(target) =
