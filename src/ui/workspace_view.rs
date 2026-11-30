@@ -587,7 +587,7 @@ impl Qrow {
 
     /// Switch the shown result between the transposed and the standard
     /// layout, and show it.
-    pub(super) fn transpose_result(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn transpose_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog_open() {
             return;
         }
@@ -595,6 +595,7 @@ impl Qrow {
         let table = tab.shown_result().table.clone();
         let data = table.read(cx).delegate();
         if data.columns.is_empty() {
+            super::commands::no_rows_notice("No results to transpose", window, cx);
             return;
         }
         let transposed = !data.transposed;
@@ -1257,9 +1258,13 @@ impl Qrow {
             .on_action(cx.listener(Self::run))
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::toggle_comment))
-            .on_action(
-                cx.listener(|this, _: &RunAndExport, window, cx| this.open_run_export(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &RunAndExport, window, cx| {
+                if this.tabs[this.active].busy {
+                    super::commands::running_notice(window, cx);
+                    return;
+                }
+                this.open_run_export(window, cx)
+            }))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::import_sql_file))
             .on_action(cx.listener(Self::paste_connection))

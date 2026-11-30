@@ -1435,6 +1435,9 @@ impl Qrow {
             return;
         };
 
+        // A target that shows only now gets the command in the next frame,
+        // when it is in the window.
+        let mut after_layout = false;
         // Ensure scoped commands reach their target surface when invoked from
         // the Command Palette without requiring the user to refocus it first.
         match cmd.scope {
@@ -1466,23 +1469,32 @@ impl Qrow {
                 }
             }
             shortcuts::Scope::Grid => {
-                if self.assistant_covers_workspace(cx)
-                    || self.activity.read(cx).is_open()
-                    || self.settings.results_minimized
-                    || self.tabs[self.active].panel.selected != Panel::Results
-                {
+                if self.assistant_covers_workspace(cx) || self.activity.read(cx).is_open() {
                     return;
                 }
                 let table = self.tabs[self.active].shown_result().table.clone();
                 if table.read(cx).delegate().columns.is_empty() {
+                    super::commands::no_rows_notice("No result rows", window, cx);
                     return;
                 }
+                // The command acts on the result table, so it shows first.
+                after_layout = self.settings.results_minimized
+                    || self.tabs[self.active].panel.selected != Panel::Results;
+                self.restore_results(cx);
+                self.tabs[self.active].panel.user_select(Panel::Results);
+                cx.notify();
                 if !table.read(cx).focus_handle(cx).contains_focused(window, cx) {
                     table.read(cx).focus_handle(cx).focus(window, cx);
                 }
             }
             shortcuts::Scope::Tree => {
                 if self.catalog.state.read(cx).selected_item().is_none() {
+                    super::commands::command_notice(
+                        "Nothing is selected in Connections",
+                        "Select a connection, schema, table, or column first.",
+                        window,
+                        cx,
+                    );
                     return;
                 }
                 let focus = self.catalog.state.read(cx).focus_handle(cx);
@@ -1504,7 +1516,11 @@ impl Qrow {
         }
 
         if let Some((action, _)) = cmd.targets().into_iter().next() {
-            window.dispatch_action(action, cx);
+            if after_layout {
+                window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
+            } else {
+                window.dispatch_action(action, cx);
+            }
         }
     }
 }

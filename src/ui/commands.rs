@@ -2,11 +2,54 @@
 //! shortcut in Settings. Each one does what its button or menu item does, on
 //! the active query tab and its shown result. A command whose target is out
 //! of view, under a dialog, Activity, or the maximized assistant, does
-//! nothing, because a shortcut acts on what the window shows.
+//! nothing, because a shortcut acts on what the window shows. A command that
+//! cannot act on the state that shows, like Export results without results,
+//! tells why in a [`command_notice`].
 
 use super::*;
 use crate::catalog::Scope;
 use catalog_tree::Node;
+
+/// The key of the notices of commands, so that a notice replaces the one
+/// before it instead of a stack of them.
+struct CommandNotice;
+
+/// Tell why a command did nothing: `title` names what is missing, and
+/// `detail` tells what to do.
+pub(super) fn command_notice(
+    title: &'static str,
+    detail: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::notification::NotificationType;
+    window.push_notification(
+        toast::notice(
+            NotificationType::Warning,
+            "command-notice",
+            title,
+            Some(detail.into()),
+        )
+        .id::<CommandNotice>(),
+        cx,
+    );
+}
+
+/// The notice of a command that cannot start while a query of the active
+/// tab runs.
+pub(super) fn running_notice(window: &mut Window, cx: &mut App) {
+    command_notice(
+        "A query is running",
+        "Wait until it finishes, or cancel it first.",
+        window,
+        cx,
+    );
+}
+
+/// The notice of a command that needs rows of a result.
+pub(super) fn no_rows_notice(title: &'static str, window: &mut Window, cx: &mut App) {
+    command_notice(title, "Run a query that returns rows first.", window, cx);
+}
 
 impl Qrow {
     /// True when the query tab, its editor, and its results are in view.
@@ -16,10 +59,26 @@ impl Qrow {
             && !self.activity.read(cx).is_open()
     }
 
-    pub(super) fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace_in_view(cx) {
-            self.cancel(cx);
+    pub(super) fn cancel_query(
+        &mut self,
+        _: &CancelQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace_in_view(cx) {
+            return;
         }
+        let tab = &self.tabs[self.active];
+        if !tab.busy && tab.sign_in_wait.is_none() {
+            command_notice(
+                "No query is running",
+                "Cancel stops the query that runs in the active tab.",
+                window,
+                cx,
+            );
+            return;
+        }
+        self.cancel(cx);
     }
 
     /// True when the keyboard focus is in the table of the shown result.
@@ -55,12 +114,23 @@ impl Qrow {
         }
         let tab = &self.tabs[self.active];
         let result = tab.shown_result();
+        if result.table.read(cx).delegate().columns.is_empty() {
+            no_rows_notice("No results to export", window, cx);
+            return;
+        }
         // Like the Export button: a cursor drain reads only the live result.
         let draining = tab.live == Some(result.id)
             && (tab.download.is_some() || tab.cursor == crate::worker::Cursor::Draining);
-        if !draining {
-            self.open_export(window, cx);
+        if draining {
+            command_notice(
+                "An export is running",
+                "Wait until the export of these results finishes.",
+                window,
+                cx,
+            );
+            return;
         }
+        self.open_export(window, cx);
     }
 
     pub(super) fn rename_active_tab(
@@ -99,6 +169,15 @@ impl Qrow {
         let Some(position) = visible.iter().position(|index| *index == self.active) else {
             return;
         };
+        if visible.len() < 2 {
+            command_notice(
+                "No other query tabs",
+                "Open another query tab to switch between tabs.",
+                window,
+                cx,
+            );
+            return;
+        }
         let next = (position as isize + step).rem_euclid(visible.len() as isize) as usize;
         if visible[next] != self.active {
             self.activate(visible[next], window, cx);
@@ -116,6 +195,15 @@ impl Qrow {
         }
         let tab = &self.tabs[self.active];
         let (tab_id, result_id) = (tab.saved.id, tab.shown_result().id);
+        if !tab.shown_result().pinned && tab.pinned_results() >= MAX_PINNED_RESULTS {
+            command_notice(
+                "Cannot pin more results",
+                format!("Unpin a result first. Up to {MAX_PINNED_RESULTS} results can be pinned."),
+                window,
+                cx,
+            );
+            return;
+        }
         self.toggle_result_pin(tab_id, result_id, window, cx);
     }
 
@@ -130,6 +218,15 @@ impl Qrow {
         }
         let tab = &self.tabs[self.active];
         let (tab_id, result_id) = (tab.saved.id, tab.shown_result().id);
+        if !tab.can_close_result(result_id) {
+            command_notice(
+                "Cannot close a running result",
+                "Wait until the query finishes, or cancel it first.",
+                window,
+                cx,
+            );
+            return;
+        }
         let focused = self.results_focused(window, cx);
         self.close_result(tab_id, result_id, window, cx);
         if focused {
@@ -162,6 +259,15 @@ impl Qrow {
         if !self.workspace_in_view(cx) {
             return;
         }
+        if self.tabs[self.active].results.len() < 2 {
+            command_notice(
+                "No other result tabs",
+                "Pin a result to keep it as a tab when the next query runs.",
+                window,
+                cx,
+            );
+            return;
+        }
         let focused = self.results_focused(window, cx);
         self.restore_results(cx);
         let tab = &mut self.tabs[self.active];
@@ -182,13 +288,22 @@ impl Qrow {
     pub(super) fn copy_shown_query(
         &mut self,
         _: &CopyQuery,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.workspace_in_view(cx) {
             return;
         }
         let tab = &self.tabs[self.active];
+        if tab.shown_result().sql.is_none() {
+            command_notice(
+                "No query to copy",
+                "Run a query first. Its result keeps the SQL that ran.",
+                window,
+                cx,
+            );
+            return;
+        }
         let (tab_id, result_id) = (tab.saved.id, tab.shown_result().id);
         self.copy_result_query(tab_id, result_id, cx);
     }
@@ -199,7 +314,7 @@ impl Qrow {
     pub(super) fn refresh_metadata(
         &mut self,
         _: &RefreshMetadata,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.dialog_open() {
@@ -225,8 +340,14 @@ impl Qrow {
             self.active_profile()
                 .map(|profile| (profile, Scope::Connection))
         });
-        if let Some((profile, scope)) = target {
-            self.refresh_catalog(profile, scope, cx);
+        match target {
+            Some((profile, scope)) => self.refresh_catalog(profile, scope, cx),
+            None => command_notice(
+                "No connection to refresh",
+                "Choose a connection for the tab, or select a schema in Connections.",
+                window,
+                cx,
+            ),
         }
     }
 
@@ -236,7 +357,16 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.settings.assistant.enabled || self.dialog_open() {
+        if self.dialog_open() {
+            return;
+        }
+        if !self.settings.assistant.enabled {
+            command_notice(
+                "The assistant is off",
+                "Turn it on in Settings → Assistant.",
+                window,
+                cx,
+            );
             return;
         }
         if !self.assistant_state.open {

@@ -316,6 +316,12 @@ Command palette…** to open the Command Palette. It searches available Qrow
 commands and shows each command's current shortcut from **Settings →
 Shortcuts**.
 
+A command that cannot act on the current state shows a notice that tells why
+and what to do, for example **Export Results** without results, **Cancel
+Query** without a running query, or **Copy Name** without a selected item in
+Connections. A shortcut of the command shows the same notice. A command whose
+target is under a dialog, Activity, or the maximized assistant does nothing.
+
 Both modes share one modal. Type `>` at the start of the search field to switch
 from Quick Jump to Commands. Delete `>` or click the mode button in the footer
 to switch back. Use **↑** and **↓** to move selection, **Enter** to open or run

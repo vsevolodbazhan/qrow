@@ -14,7 +14,7 @@ use qrow::{
         CatalogRefresh, CatalogSettings, DbtProject, DbtRefresh, Profile, SavedTab, SharedCatalog,
         Workspace,
     },
-    storage,
+    storage::{self, Credentials as _},
 };
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tempfile::TempDir;
@@ -1187,4 +1187,111 @@ fn smooth_palette_keeps_the_highlight_on_the_last_row_after_a_scroll(cx: &mut Te
         assert_eq!(highlight.top(), row.top(), "{highlight:?} on {row:?}");
         assert!(row.bottom() <= list.bottom(), "{row:?} in {list:?}");
     });
+}
+
+/// Runs the command `label` from the Command Palette.
+fn run_command(app: &TestApp, cx: &mut TestAppContext, label: &str) {
+    app.press(cx, "secondary-shift-p");
+    app.wait_for(cx, "command-palette");
+    type_in_palette(app, cx, label);
+    app.wait_until(cx, label, TIMEOUT, |window, _| {
+        selected_palette_options(window)
+            .iter()
+            .any(|text| text == label)
+    });
+    app.press(cx, "enter");
+    app.wait_gone(cx, "command-palette");
+}
+
+/// The title of the shown command notice.
+fn command_notice_title(window: &mut gpui_kit::Window) -> Option<String> {
+    window.try_find("command-notice")?;
+    window
+        .within("command-notice")
+        .find("title")
+        .label()
+        .map(str::to_owned)
+}
+
+#[gpui_kit::test]
+fn commands_that_cannot_act_on_the_state_tell_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    // A tab without a connection: no results, no query, and nothing to
+    // refresh. The assistant is off by default, so the palette hides its
+    // commands; a shortcut still reaches New Conversation.
+    let mut workspace = Workspace {
+        tabs: vec![SavedTab::new(1, None)],
+        ..Workspace::default()
+    };
+    workspace
+        .settings
+        .shortcuts
+        .insert("new_conversation".into(), Some("secondary-alt-n".into()));
+    let app = TestApp::launch_in(cx, dir, workspace, MemoryCredentials::default());
+
+    for (command, title) in [
+        ("Export Results", "No results to export"),
+        ("Cancel Query", "No query is running"),
+        ("Transpose Result", "No results to transpose"),
+        ("Copy Query", "No query to copy"),
+        ("Next Result Tab", "No other result tabs"),
+        ("Next Tab", "No other query tabs"),
+        ("Refresh Metadata", "No connection to refresh"),
+        ("Copy Cells", "No result rows"),
+        ("Copy Name", "Nothing is selected in Connections"),
+    ] {
+        run_command(&app, cx, command);
+        app.wait_until(cx, title, TIMEOUT, |window, _| {
+            command_notice_title(window).as_deref() == Some(title)
+        });
+        // A notice of a command shows with a type icon, as an alert.
+        app.update(cx, |window, _| {
+            assert_eq!(
+                window.find("command-notice").role(),
+                Some(Role::Alert),
+                "{command}"
+            );
+        });
+    }
+    app.press(cx, "secondary-alt-n");
+    app.wait_until(cx, "The assistant is off", TIMEOUT, |window, _| {
+        command_notice_title(window).as_deref() == Some("The assistant is off")
+    });
+}
+
+#[gpui_kit::test]
+fn commands_that_need_an_idle_tab_tell_why_while_a_query_runs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    // A server that never answers keeps the query busy while it connects.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rivendell = Profile {
+        host: "127.0.0.1".into(),
+        port: listener.local_addr().unwrap().port(),
+        ..offline_profile("Rivendell")
+    };
+    let credentials = MemoryCredentials::default();
+    credentials
+        .set_password(rivendell.id, "synthetic-password")
+        .unwrap();
+    let workspace = Workspace {
+        tabs: vec![SavedTab {
+            sql: "SELECT 1".into(),
+            ..SavedTab::new(1, Some(rivendell.id))
+        }],
+        profiles: vec![rivendell],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_in(cx, dir, workspace, credentials);
+
+    app.press(cx, "secondary-enter");
+    app.wait_label(cx, "Cancel");
+    app.press(cx, "secondary-enter");
+    app.wait_until(cx, "A query is running", TIMEOUT, |window, _| {
+        command_notice_title(window).as_deref() == Some("A query is running")
+    });
+    run_command(&app, cx, "Close Result");
+    app.wait_until(cx, "Cannot close a running result", TIMEOUT, |window, _| {
+        command_notice_title(window).as_deref() == Some("Cannot close a running result")
+    });
+    drop(listener);
 }

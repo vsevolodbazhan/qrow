@@ -2927,6 +2927,10 @@ impl Qrow {
         if self.assistant_covers_workspace(cx) {
             return;
         }
+        if self.form.is_none() && self.tabs[self.active].busy {
+            commands::running_notice(window, cx);
+            return;
+        }
         self.run_selected_query(window, cx);
     }
     fn run_selected_query(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
