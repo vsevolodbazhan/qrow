@@ -258,7 +258,7 @@ def suites_for_platform(system):
                          ((("cargo", "nextest", "run", "--no-default-features", "--test", "integration"),) if not linux else ()),
                   test_runs=1 if linux else 2),
             Suite("native-font", "macOS font and tooltip layout on the native main thread.", APP,
-                  (Step(("cargo", "run", "--locked", "--example", "tooltip-layout")),), platforms=MACOS_ONLY, explicit_only=True),
+                  (Step(("cargo", "run", "--locked", *ui_feature, "--example", "tooltip-layout")),), platforms=MACOS_ONLY, explicit_only=True),
             Suite("native-ui", "macOS branches of headless application assertions.", (*APP, "cargo-nextest"),
                   (nextest("binary(ui) & (test(=metadata::shortcuts_and_connection_fields_use_tooltip_parts) | test(=queries::activity_tooltips_keep_the_shortcut_above_unread_status) | test(=assistant_sql::appended_sql_keeps_earlier_queries_and_titles_the_conversation))", *ui_feature, "--test", "ui"),),
                   platforms=MACOS_ONLY, explicit_only=True),

@@ -145,7 +145,7 @@ required-features = ["ui-test"]
 [[example]]
 name = "tooltip-layout"
 path = "tests/native/tooltip_layout.rs"
-required-features = ["ui"]
+required-features = ["ui-test"]
 
 [patch.crates-io]
 # Pinned TCP ownership hook before TLS, plus a bounded HTTP/1 read buffer.

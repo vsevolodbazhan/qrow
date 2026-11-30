@@ -87,7 +87,7 @@ class NativePipelineTests(unittest.TestCase):
                 self.assertEqual("clippy-native" in calls["checked"][0], linted)
                 self.assertEqual(calls["cargo_target"], [None])
         calls = self.build_calls("macos-arm64", "macos-arm64")
-        self.assertEqual(calls["commands"][0][:4], ["cargo", "build", "--locked", "--example"])
+        self.assertEqual(calls["commands"][0][:6], ["cargo", "build", "--locked", "--features", "ui-test", "--example"])
         self.assertEqual(calls["copied"], [Path("target/debug/examples/tooltip-layout")])
         self.assertEqual({target.system for target in TARGETS.values() if target.name in native.platforms.LINT_TARGETS},
                          {"macos", "linux", "windows"})

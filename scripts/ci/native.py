@@ -90,7 +90,7 @@ def build(full, target_name=None):
         swift_target = ["-target", f"{SWIFT_ARCH[target.machine]}-apple-macos{macos_minimum()}"]
         # The font probe needs test-support. Reuse native-ui/e2e debug dependencies.
         commands = [
-            ["cargo", "build", "--locked", *cross_flags, "--example", "tooltip-layout"],
+            ["cargo", "build", "--locked", *cross_flags, "--features", "ui-test", "--example", "tooltip-layout"],
             ["swiftc", *swift_target, "tests/desktop/window_ready.swift", "-o", str(tools / "window-ready")],
             ["swiftc", *swift_target, "-warnings-as-errors", "tests/desktop/Driver.swift", "-o", "target/e2e-tools/native-driver"],
         ]

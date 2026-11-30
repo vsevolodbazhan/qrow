@@ -393,7 +393,7 @@ impl Service {
                         web_search,
                         move |id| thread_pids.replace(id),
                     )
-                    .map(Harness::Codex),
+                    .map(|harness| Harness::Codex(Box::new(harness))),
                     AssistantHarness::Claude => ClaudeHarness::launch_with_inbox(
                         &executable,
                         &directory,
@@ -401,7 +401,7 @@ impl Service {
                         thread_pids,
                         web_search,
                     )
-                    .map(Harness::Claude),
+                    .map(|harness| Harness::Claude(Box::new(harness))),
                 };
                 let mut harness = match launched {
                     Ok(harness) => harness,
