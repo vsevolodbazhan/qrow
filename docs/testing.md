@@ -834,8 +834,8 @@ After you package the app, check its size:
 uv run --locked python scripts/core/size.py
 ```
 
-The [size check](../scripts/core/size.py) allows 40 MiB for the executable
-and 15 MiB for the zipped bundle. Find the cause of an increase before you
+The [size check](../scripts/core/size.py) allows 44 MiB for the executable
+and 17 MiB for the zipped bundle. Find the cause of an increase before you
 change a budget.
 
 When you publish performance results, give the build, the hardware, the
