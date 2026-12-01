@@ -478,6 +478,23 @@ fn query_results_page_and_recover_after_a_sql_error(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn a_statement_without_a_result_set_shows_the_rows_it_changed(cx: &mut TestAppContext) {
+    let (workspace, credentials) = workspace("CREATE TEMP TABLE row_count (id int)");
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.click(cx, "run");
+    app.wait_status(cx, "Complete");
+    app.wait_label(cx, "Statement completed without a result set");
+    app.run_complete(cx, "INSERT INTO row_count SELECT generate_series(1, 50000)");
+    app.wait_label(cx, "50,000 rows affected");
+    app.run_complete(cx, "DELETE FROM row_count WHERE id = 1");
+    app.wait_label(cx, "1 row affected");
+    let logs = app.logs(cx);
+    assert!(logs.contains("Query finished on the server: 50,000 rows affected"));
+    assert!(logs.contains("Query finished on the server: 1 row affected"));
+}
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn cancel_a_query_and_reuse_its_tab(cx: &mut TestAppContext) {
     let (workspace, credentials) = workspace("SELECT pg_sleep(30)");
     let app = TestApp::launch_with(cx, workspace, credentials);

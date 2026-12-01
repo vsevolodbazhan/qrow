@@ -40,6 +40,7 @@ pub async fn simple_query(client: &InnerClient, query: &str) -> Result<SimpleQue
     Ok(SimpleQueryStream {
         responses,
         columns: None,
+        row_count: None,
     })
 }
 
@@ -74,7 +75,23 @@ pin_project! {
     pub struct SimpleQueryStream {
         responses: Responses,
         columns: Option<Arc<[SimpleColumn]>>,
+        row_count: Option<u64>,
     }
+}
+
+impl SimpleQueryStream {
+    /// The row count of the last completed command, when its command tag
+    /// has one. Tags such as `CREATE TABLE` have no row count.
+    pub fn row_count(&self) -> Option<u64> {
+        self.row_count
+    }
+}
+
+/// The row count at the end of a command tag such as `DELETE 3` or
+/// `INSERT 0 3`.
+fn tag_row_count(tag: &str) -> Option<u64> {
+    let (_, count) = tag.rsplit_once(' ')?;
+    count.parse().ok()
 }
 
 impl Stream for SimpleQueryStream {
@@ -85,9 +102,11 @@ impl Stream for SimpleQueryStream {
         match ready!(this.responses.poll_next(cx)?) {
             Message::CommandComplete(body) => {
                 let rows = extract_row_affected(&body)?;
+                *this.row_count = tag_row_count(body.tag().map_err(Error::parse)?);
                 Poll::Ready(Some(Ok(SimpleQueryMessage::CommandComplete(rows))))
             }
             Message::EmptyQueryResponse => {
+                *this.row_count = None;
                 Poll::Ready(Some(Ok(SimpleQueryMessage::CommandComplete(0))))
             }
             Message::RowDescription(body) => {

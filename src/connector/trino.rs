@@ -54,6 +54,8 @@ struct Page {
     stats: Option<Stats>,
     #[serde(default, deserialize_with = "raw::optional_text::<_, 1024>")]
     update_type: Option<String>,
+    /// The number of rows that a command changed, such as `INSERT`.
+    update_count: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -202,6 +204,7 @@ struct Operation {
     progress: Option<f64>,
     announced: bool,
     command: bool,
+    row_count: Option<u64>,
 }
 
 impl Operation {
@@ -226,6 +229,7 @@ impl Operation {
             progress: None,
             announced: false,
             command: false,
+            row_count: None,
         })
     }
 
@@ -283,6 +287,12 @@ impl Operation {
             return Ok(());
         }
         self.command |= page.update_type.is_some();
+        if let Some(count) = page
+            .update_count
+            .and_then(|count| u64::try_from(count).ok())
+        {
+            self.row_count = Some(count);
+        }
         if self.command {
             anyhow::ensure!(
                 self.columns.is_empty(),
@@ -792,6 +802,12 @@ impl Session for TrinoSession {
         self.operation
             .as_ref()
             .and_then(|operation| operation.progress)
+    }
+    fn row_count(&self) -> Option<u64> {
+        self.operation
+            .as_ref()
+            .filter(|operation| operation.command)
+            .and_then(|operation| operation.row_count)
     }
     fn execute_metadata(&mut self, request: &MetadataRequest) -> Result<Arc<dyn Cancellation>> {
         self.execute(&metadata_sql(&self.catalog, request))

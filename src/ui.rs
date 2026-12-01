@@ -2455,6 +2455,8 @@ impl Qrow {
                     tab.set_status("Fetching preview…");
                 }
             }
+            // The result table records the count in `query_event` above.
+            Event::RowCount(_) => {}
             Event::Rows(rows) => {
                 if let Some(table) = &live {
                     table.update(cx, |t, cx| {

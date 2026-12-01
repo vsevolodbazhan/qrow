@@ -212,6 +212,11 @@ pub trait Session: Send {
     fn progress_percentage(&self) -> Option<f64> {
         None
     }
+    /// The number of rows that a finished statement without a result set
+    /// changed, when the server reports it.
+    fn row_count(&self) -> Option<u64> {
+        None
+    }
     /// Whether the connector stopped retaining rows at a result limit.
     fn result_limited(&self) -> bool {
         false

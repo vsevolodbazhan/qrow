@@ -100,6 +100,8 @@ pub(super) struct Results {
     pub(super) exhausted: bool,
     pub(super) context: crate::export::Context,
     pub(super) rows: Rows,
+    /// The row count of a command without a result set, such as `DELETE`.
+    pub(super) row_count: Option<u64>,
 }
 
 pub(super) enum Rows {

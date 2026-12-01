@@ -202,6 +202,37 @@ fn settings_metadata_and_ddl_use_postgres_names_and_comments() -> Result<()> {
 
 #[test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn statements_without_a_result_set_report_the_rows_they_change() -> Result<()> {
+    let mut session = connect();
+    let mut row_count = |sql: &str| -> Result<Option<u64>> {
+        assert_eq!(
+            complete(&mut *session, sql)?,
+            Completion::Finished { has_results: false }
+        );
+        Ok(session.row_count())
+    };
+    assert_eq!(row_count("CREATE TEMP TABLE row_count (id int)")?, None);
+    assert_eq!(
+        row_count("INSERT INTO row_count SELECT generate_series(1, 1234)")?,
+        Some(1234)
+    );
+    assert_eq!(
+        row_count(
+            "DELETE FROM row_count WHERE id IN (SELECT id FROM row_count ORDER BY id LIMIT 1000)"
+        )?,
+        Some(1000)
+    );
+    assert_eq!(
+        row_count("UPDATE row_count SET id = id WHERE id > 2000")?,
+        Some(0)
+    );
+    complete(&mut *session, "SELECT count(*) FROM row_count")?;
+    assert_eq!(session.row_count(), None);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn read_only_sessions_reject_writes_on_the_server() -> Result<()> {
     let mut p = profile();
     p.read_only = true;

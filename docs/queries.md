@@ -57,7 +57,8 @@ During a multi-statement run, statements that do not return a result set (for
 example `BEGIN`, `COMMIT`, `SET`, `CREATE`, or `DROP`) do not replace an
 earlier result set from the same run. When several statements return a result
 set, the result tab shows the last one. When no statement returns a result set,
-the result tab shows a completion message. Only the final statement in the
+the result tab shows a completion message. Logs show the row count of each
+statement that reports one. Only the final statement in the
 selection can keep a live cursor for **Next page** or cursor export. An earlier
 result set keeps its first preview page and shows a **Partial** tag if more
 rows existed.
