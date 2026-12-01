@@ -177,6 +177,9 @@ impl Qrow {
         self.assistant_state
             .drafts
             .remove(&ComposerTarget::Tab(tab_id));
+        self.assistant_state
+            .draft_mentions
+            .remove(&ComposerTarget::Tab(tab_id));
         self.assistant_state.draft_modes.remove(&tab_id);
         self.assistant_state.new_conversation_tabs.remove(&tab_id);
         self.assistant_state.pending_forks.remove(&tab_id);
@@ -190,6 +193,7 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) {
         let mut searches = Vec::new();
+        let mut restore_forks: Vec<(String, Uuid, PendingFork, Option<String>)> = Vec::new();
         for (thread_id, run) in &mut self.assistant_state.runs {
             // Codex may not have the tool results of an active turn, with
             // their notes.
@@ -198,7 +202,12 @@ impl Qrow {
             {
                 conversation.sent_notes = Some(crate::assistant::notes::unknown());
             }
+            if let Some((tab_id, fork)) = run.pending_fork_restore.take() {
+                let pending_text = run.sent_messages.pop_front();
+                restore_forks.push((thread_id.clone(), tab_id, fork, pending_text));
+            }
             run.active_turn = None;
+            run.active_turn_prompt = None;
             run.pending_reply = false;
             run.target = None;
             run.pending_query = None;
@@ -210,6 +219,20 @@ impl Qrow {
             run.notes_read_while_pending = false;
             run.web_search_turn = None;
             searches.push((thread_id.clone(), std::mem::take(&mut run.web_searches)));
+        }
+        for (thread_id, tab_id, fork, pending_text) in restore_forks {
+            self.assistant_state.transcripts.remove(&thread_id);
+            self.assistant_state.unstarted_threads.remove(&thread_id);
+            self.assistant_state.runs.remove(&thread_id);
+            self.assistant
+                .conversations
+                .retain(|conversation| conversation.thread_id != thread_id);
+            if self.tabs.iter().any(|tab| tab.saved.id == tab_id) {
+                self.assistant_state.pending_forks.insert(tab_id, fork);
+                if let Some(text) = pending_text {
+                    self.restore_draft(ComposerTarget::Tab(tab_id), text, window, cx);
+                }
+            }
         }
         for (thread_id, cards) in searches {
             self.cancel_web_search_cards(&thread_id, &cards);
@@ -239,6 +262,13 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) {
         self.restore_draft(ComposerTarget::Tab(first.tab_id), first.text, window, cx);
+        if !first.mentions.is_empty() {
+            self.assistant_state
+                .draft_mentions
+                .entry(ComposerTarget::Tab(first.tab_id))
+                .or_default()
+                .extend(first.mentions);
+        }
         self.assistant_state
             .draft_modes
             .insert(first.tab_id, first.mode);

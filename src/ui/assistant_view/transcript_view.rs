@@ -320,20 +320,7 @@ fn message_entry(
                 let text = entry.text();
                 (!text.trim().is_empty()).then(|| text.to_owned())
             }
-            Speaker::Error => shown
-                .entries
-                .iter()
-                .position(|candidate| candidate.id == entry.id)
-                .and_then(|pos| {
-                    shown.entries[..pos]
-                        .iter()
-                        .rev()
-                        .find(|candidate| {
-                            candidate.speaker == Speaker::User
-                                && !candidate.text().trim().is_empty()
-                        })
-                        .map(|candidate| candidate.text().to_owned())
-                }),
+            Speaker::Error => entry.retry_prompt().map(str::to_owned),
             Speaker::Assistant | Speaker::Activity => None,
         }
     } else {
@@ -378,6 +365,7 @@ fn message_entry(
                 Button::new(format!("assistant-msg-copy-{entry_id}"))
                     .ghost()
                     .xsmall()
+                    .tab_stop(is_error)
                     .icon(IconName::Copy)
                     .accessibility_label(copy_label)
                     .tooltip(copy_label)
@@ -400,6 +388,7 @@ fn message_entry(
                     Button::new(format!("assistant-msg-retry-{entry_id}"))
                         .ghost()
                         .xsmall()
+                        .tab_stop(is_error)
                         .icon(AssetIconName::RefreshCw)
                         .when(is_error, |btn| btn.label("Retry"))
                         .accessibility_label("Retry")
@@ -414,6 +403,7 @@ fn message_entry(
                     Button::new(format!("assistant-msg-fork-{entry_id}"))
                         .ghost()
                         .xsmall()
+                        .tab_stop(false)
                         .icon(AssetIconName::GitBranch)
                         .accessibility_label("Fork conversation from here")
                         .tooltip("Fork conversation from here")
@@ -741,12 +731,17 @@ fn tool_entry(
                 ),
             )
             .on_click(on_qrow(handle, move |this, _, _, cx| {
-                if let Some(entry) = this
-                    .assistant_state
-                    .transcripts
-                    .get_mut(&thread)
-                    .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
-                {
+                let entry = if thread.is_empty() {
+                    this.active_tab_id()
+                        .and_then(|tab| this.assistant_state.pending_forks.get_mut(&tab))
+                        .and_then(|fork| fork.entries.iter_mut().find(|entry| entry.id == id))
+                } else {
+                    this.assistant_state
+                        .transcripts
+                        .get_mut(&thread)
+                        .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
+                };
+                if let Some(entry) = entry {
                     entry.toggle_expanded();
                     cx.notify();
                 }

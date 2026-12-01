@@ -157,7 +157,11 @@ pub(in crate::ui) struct AssistantPane {
     /// Cached shaped widths for composer selector labels keyed by
     /// `(label, font_family, rem_bits)`.
     label_widths: RefCell<HashMap<(String, SharedString, u32), Pixels>>,
-    _subscriptions: [Subscription; 2],
+    /// Selected row index in the `@` mention suggestion popover.
+    mention_selected: usize,
+    /// Active `@query` dismissed with `Esc`, kept suppressed until edited.
+    mention_dismissed: Option<(Range<usize>, String)>,
+    _subscriptions: [Subscription; 3],
 }
 
 impl AssistantPane {
@@ -205,6 +209,23 @@ impl AssistantPane {
             }),
             // The jump button follows the scroll position.
             cx.observe(&transcript, |_, _, cx| cx.notify()),
+            // Keep the `@` mention popover synced with typing and caret movement.
+            cx.observe(&composer, |pane, composer, cx| {
+                let text = composer.read(cx).value();
+                let cursor = composer.read(cx).cursor();
+                let active = active_mention_query(&text, cursor);
+                if let Some((dismissed_range, dismissed_query)) = &pane.mention_dismissed
+                    && active
+                        .as_ref()
+                        .is_none_or(|a| a.range != *dismissed_range || a.query != *dismissed_query)
+                {
+                    pane.mention_dismissed = None;
+                }
+                if active.is_none() {
+                    pane.mention_selected = 0;
+                }
+                cx.notify();
+            }),
         ];
         Self {
             qrow: qrow.downgrade(),
@@ -222,6 +243,8 @@ impl AssistantPane {
             composer_max_rows: COMPOSER_MIN_ROWS,
             layout_width: None,
             label_widths: RefCell::default(),
+            mention_selected: 0,
+            mention_dismissed: None,
             _subscriptions: subscriptions,
         }
     }
@@ -275,7 +298,60 @@ impl AssistantPane {
         self.rows = TranscriptRows::default();
         self.message_views = MessageViews::default();
         self.order_shift = 0;
+        self.mention_selected = 0;
+        self.mention_dismissed = None;
         self.transcript.update(cx, |list, cx| list.reset(0, cx));
+        cx.notify();
+    }
+
+    fn active_mention(
+        &self,
+        qrow: &Qrow,
+        displayed: Option<&str>,
+        cx: &App,
+    ) -> Option<(ActiveMention, Vec<ComposerMention>)> {
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let cursor = state.cursor();
+        let active = active_mention_query(&text, cursor)?;
+        if self
+            .mention_dismissed
+            .as_ref()
+            .is_some_and(|(range, query)| *range == active.range && *query == active.query)
+        {
+            return None;
+        }
+        let candidates = mention_candidates(qrow, displayed, &active.query);
+        (!candidates.is_empty()).then_some((active, candidates))
+    }
+
+    fn accept_mention(
+        &mut self,
+        range: Range<usize>,
+        mention: ComposerMention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = format!("{} ", mention.token);
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selected_range(range, cx);
+            composer.replace(replacement, window, cx);
+            composer.focus(window, cx);
+        });
+        let _ = self.qrow.update(cx, |qrow, _| {
+            if let Some(target) = qrow.assistant_state.composer_target.clone() {
+                let list = qrow
+                    .assistant_state
+                    .draft_mentions
+                    .entry(target)
+                    .or_default();
+                if !list.iter().any(|existing| existing.kind == mention.kind) {
+                    list.push(mention);
+                }
+            }
+        });
+        self.mention_selected = 0;
+        self.mention_dismissed = None;
         cx.notify();
     }
 
@@ -1046,23 +1122,179 @@ impl AssistantPane {
                         ),
                 )
             })
-            .child(
+            .child({
+                let mention_popup = (!signed_out && other_harness.is_none())
+                    .then(|| self.active_mention(qrow, displayed.as_deref(), cx))
+                    .flatten();
+                let selected_mention = mention_popup.as_ref().map_or(0, |(_, items)| {
+                    self.mention_selected.min(items.len().saturating_sub(1))
+                });
                 v_flex()
+                    .relative()
                     .flex_shrink_0()
                     .p_3()
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
+                    .when_some(mention_popup, |composer_box, (active, candidates)| {
+                        let range = active.range;
+                        composer_box.child(
+                            v_flex()
+                                .id("assistant-mention-popup")
+                                .test_support()
+                                .role(Role::ListBox)
+                                .aria_label("Mention suggestions")
+                                .absolute()
+                                .bottom_full()
+                                .left_3()
+                                .right_3()
+                                .mb_1()
+                                .max_h(qrow.ui_px(220.))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .gap_0p5()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().popover)
+                                .shadow_md()
+                                .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
+                                    let is_selected = idx == selected_mention;
+                                    let range = range.clone();
+                                    let icon = candidate.icon();
+                                    let label = candidate.label.clone();
+                                    let detail = candidate.detail.clone();
+                                    h_flex()
+                                        .id(format!("assistant-mention-item-{idx}"))
+                                        .test_support()
+                                        .role(Role::ListItem)
+                                        .aria_label(format!("{label} ({detail})"))
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(cx.theme().radius)
+                                        .cursor_pointer()
+                                        .when(is_selected, |row| row.bg(cx.theme().list_active))
+                                        .hover(|style| style.bg(cx.theme().list_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |pane, _, window, cx| {
+                                                cx.stop_propagation();
+                                                pane.accept_mention(
+                                                    range.clone(),
+                                                    candidate.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(
+                                            Icon::new(icon)
+                                                .xsmall()
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(detail),
+                                        )
+                                })),
+                        )
+                    })
                     .child(
                         // GPUI Kit's Textarea has no ID setter; tests find the
                         // message field through its container.
-                        div().id("assistant-composer").test_support().key_context("AssistantComposer").child(
-                            Textarea::new(&self.composer)
-                                .smooth_caret(qrow.settings.assistant_smooth_caret)
-                                .smooth_resize(qrow.settings.assistant_smooth_resize && qrow.assistant_state.resizing.is_none())
-                                .focus_ring(false)
-                                .w_full()
-                                .aria_label("Assistant Message")),
+                        div()
+                            .id("assistant-composer")
+                            .test_support()
+                            .key_context("AssistantComposer")
+                            .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
+                                let m = &event.keystroke.modifiers;
+                                if m.control || m.platform || m.alt || m.function || m.shift {
+                                    return;
+                                }
+                                let Some(qrow_entity) = pane.qrow.upgrade() else {
+                                    return;
+                                };
+                                let popup = {
+                                    let qrow = qrow_entity.read(cx);
+                                    let displayed = qrow.displayed_thread();
+                                    let other_harness = displayed
+                                        .as_deref()
+                                        .is_some_and(|thread| !qrow.conversation_runs(thread));
+                                    let signed_out = matches!(
+                                        qrow.assistant_state.status,
+                                        Status::SignInRequired
+                                    );
+                                    (!signed_out && !other_harness)
+                                        .then(|| pane.active_mention(qrow, displayed.as_deref(), cx))
+                                        .flatten()
+                                };
+                                let Some((active, candidates)) = popup else {
+                                    return;
+                                };
+                                match event.keystroke.key.as_str() {
+                                    "down" => {
+                                        pane.mention_selected =
+                                            (pane.mention_selected + 1) % candidates.len();
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        cx.notify();
+                                    }
+                                    "up" => {
+                                        pane.mention_selected = pane
+                                            .mention_selected
+                                            .checked_sub(1)
+                                            .unwrap_or(candidates.len() - 1);
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        cx.notify();
+                                    }
+                                    "enter" | "tab" => {
+                                        let idx = pane
+                                            .mention_selected
+                                            .min(candidates.len().saturating_sub(1));
+                                        let chosen = candidates[idx].clone();
+                                        pane.accept_mention(active.range, chosen, window, cx);
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                    }
+                                    "escape" => {
+                                        pane.mention_dismissed =
+                                            Some((active.range, active.query));
+                                        pane.mention_selected = 0;
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        cx.notify();
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .smooth_caret(qrow.settings.assistant_smooth_caret)
+                                    .smooth_resize(
+                                        qrow.settings.assistant_smooth_resize
+                                            && qrow.assistant_state.resizing.is_none(),
+                                    )
+                                    .focus_ring(false)
+                                    .w_full()
+                                    .aria_label("Assistant Message"),
+                            ),
                     )
                     .child(
                         h_flex().min_w_0().gap_1()
@@ -1206,8 +1438,8 @@ impl AssistantPane {
                                             })),
                                     )
                             )),
-                    ),
-            )))
+                    )
+            })))
             .when(show_threads, |panel| panel.child(self.thread_list(qrow, narrow, width, cx)))
     }
 }

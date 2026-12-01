@@ -1139,6 +1139,23 @@ fn stale_revision_and_selection_errors_include_live_editor_state() {
     assert_eq!(err.code, ToolErrorCode::StaleTarget);
     assert_eq!(err.current_editor_revision, Some(5));
     assert_eq!(err.current_selected_range, Some(10..18));
+
+    // Retrying with the refreshed revision and an explicit statement_range
+    // succeeds cleanly and executes the exact selected statement.
+    let plan = broker
+        .plan_run(
+            call(),
+            &RunRequest {
+                version: TOOL_SCHEMA_VERSION,
+                tab_id: tab,
+                connection_id: connection,
+                editor_revision: err.current_editor_revision.unwrap(),
+                statement_range: err.current_selected_range,
+            },
+            &doc,
+        )
+        .unwrap();
+    assert_eq!(plan.sql, "SELECT 2");
 }
 
 #[test]
@@ -1154,8 +1171,48 @@ fn build_fork_context_bounds_size_and_trims_oldest_messages_first() {
         ("Assistant", "newest answer"),
     ];
     let bounded = build_fork_context_with_limit(&messages, 120).unwrap();
-    assert!(bounded.len() <= 120);
+    assert!(serde_json::to_vec(&bounded).unwrap().len() <= 120);
     assert!(bounded.starts_with("[Earlier messages omitted due to length.]"));
     assert!(bounded.contains("newest answer"));
     assert!(!bounded.contains("oldest question"));
+
+    // Control characters, quotes, and multibyte characters stay within the
+    // JSON-encoded byte budget.
+    let escaped_text = "\"\n\t\x01é".repeat(40);
+    let bounded_escaped = build_fork_context_with_limit(&[("User", &escaped_text)], 160).unwrap();
+    assert!(serde_json::to_vec(&bounded_escaped).unwrap().len() <= 160);
+}
+
+#[test]
+fn mentioned_context_bounds_serialized_json_size() {
+    assert_eq!(MentionedContext::default().bound(1024), None);
+    let large = MentionedContext {
+        tables: vec![MentionedTable {
+            schema: "public".into(),
+            relation: "orders".into(),
+            kind: "table",
+            comment: Some("Orders fact table".into()),
+            dbt_model: Some("model.shop.orders".into()),
+            columns: (0..200)
+                .map(|idx| MentionedColumn {
+                    name: format!("column_{idx}"),
+                    data_type: "varchar(255)".into(),
+                    comment: Some("Long description text for column".into()),
+                })
+                .collect(),
+            columns_truncated: false,
+        }],
+        dbt_models: Vec::new(),
+        tabs: vec![MentionedTab {
+            id: Uuid::new_v4(),
+            title: "Sales".into(),
+            connection_name: Some("Warehouse".into()),
+            sql: "SELECT 1 ".repeat(1000),
+            sql_truncated: false,
+        }],
+        truncated: false,
+    };
+    let bounded = large.bound(1024).expect("should keep trimmed items");
+    assert!(bounded.truncated);
+    assert!(serde_json::to_vec(&bounded).unwrap().len() <= 1024);
 }

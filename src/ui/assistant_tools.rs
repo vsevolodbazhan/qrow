@@ -875,14 +875,6 @@ impl Qrow {
             let fits =
                 serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= MAX_TOOL_OUTPUT_BYTES);
             if fits || sql[page.clone()].chars().nth(1).is_none() {
-                // Reading the conversation tab refreshes selection target mid-turn
-                // when tab and connection identity stay unchanged.
-                if let Some(target) = &mut self.thread_run_mut(&call.thread_id).target
-                    && target.tab_id == args.tab_id
-                    && target.connection_id == tab_profile
-                {
-                    target.selected_range = selected_range;
-                }
                 return Ok(success(value));
             }
             limit = page.len() / 2;

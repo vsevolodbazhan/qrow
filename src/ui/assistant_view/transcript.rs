@@ -256,6 +256,8 @@ pub(in crate::ui) struct TranscriptEntry {
     pub tool: Option<ToolActivity>,
     pub detail: Option<String>,
     pub structured: Option<crate::assistant::transcripts::StoredToolDetail>,
+    /// Exact prompt that produced this turn error, when retrying is safe.
+    retry_prompt: Option<String>,
     expanded: bool,
     /// Counts the changes that can change the height of the entry.
     revision: u64,
@@ -275,11 +277,21 @@ impl TranscriptEntry {
             tool: None,
             detail: None,
             structured: None,
+            retry_prompt: None,
             expanded: false,
             revision: 0,
         };
         entry.set_text(text);
         entry
+    }
+
+    pub fn with_retry_prompt(mut self, prompt: Option<String>) -> Self {
+        self.retry_prompt = prompt.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    pub fn retry_prompt(&self) -> Option<&str> {
+        self.retry_prompt.as_deref()
     }
 
     /// The first part of a streamed reply. Its text shows step by step.
@@ -499,6 +511,7 @@ impl TranscriptEntry {
             tool,
             detail: self.detail.clone(),
             structured: self.structured.clone(),
+            retry_prompt: None,
             expanded: false,
             revision: 0,
         }

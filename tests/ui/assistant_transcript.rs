@@ -836,7 +836,7 @@ fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext
     let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
     app.open_assistant(cx);
 
-    // Trigger a failed turn, then click Retry on the error entry to recover.
+    // Trigger a failed turn, then click Retry specifically on the error entry.
     app.send(cx, "Fail once then succeed");
     app.wait_until(cx, "transient error entry", REPLY_TIMEOUT, |window, _| {
         crate::support::labels(window)
@@ -844,7 +844,24 @@ fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext
             .any(|label| label.contains("Transient test error"))
     });
     app.wait_idle(cx);
-    app.click_labelled(cx, "Retry");
+    let error_id = app.update(cx, |window, _| {
+        crate::support::elements(window)
+            .into_iter()
+            .filter_map(|el| {
+                let id = el.path().last().map(|id| format!("{id:?}"))?;
+                let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                let uuid = name.strip_prefix("assistant-entry-")?;
+                el.label()
+                    .is_some_and(|label| label.contains("Transient test error"))
+                    .then(|| uuid.to_owned())
+            })
+            .next()
+            .expect("error entry should exist")
+    });
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-msg-retry-{error_id}").into()),
+    );
     app.wait_reply(cx, "Recovered on retry");
     app.wait_idle(cx);
 
@@ -891,5 +908,57 @@ fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext
     // A second turn in the forked conversation does NOT re-send fork_context.
     app.send(cx, "Report fork context");
     app.wait_reply(cx, "No fork prefix");
+    app.wait_idle(cx);
+}
+
+#[gpui_kit::test]
+fn composer_at_mentions_popup_and_context_injection(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let profile = offline_profile("Warehouse");
+    let mut tab1 = SavedTab::new(1, Some(profile.id));
+    tab1.title = "Active Tab".into();
+    tab1.sql = "SELECT 1".into();
+    let mut tab2 = SavedTab::new(2, Some(profile.id));
+    tab2.title = "Revenue Report".into();
+    tab2.sql = "SELECT SUM(amount) FROM revenue".into();
+    let workspace = codex.workspace(Workspace {
+        tabs: vec![tab1, tab2],
+        profiles: vec![profile],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Typing `@tab:Rev` opens the mention popup.
+    app.type_message(cx, "Report mentioned items @tab:Rev");
+    app.wait_for(cx, "assistant-mention-popup");
+
+    // Pressing Escape dismisses the popup while keeping focus in the composer.
+    app.press(cx, "escape");
+    app.wait_until(cx, "mention popup dismissed", REPLY_TIMEOUT, |window, _| {
+        label(window, "assistant-mention-popup").is_none()
+    });
+
+    // Continuing to type without re-focusing proves Escape kept focus in the
+    // composer and re-opens the popup; Enter accepts the suggestion instead of
+    // submitting the message.
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, "enue", cx);
+    });
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "mention token inserted and popup closed",
+        REPLY_TIMEOUT,
+        |window, _| label(window, "assistant-mention-popup").is_none(),
+    );
+
+    // Pressing Enter again submits the message with `mentioned_items` attached.
+    app.press(cx, "enter");
+    app.wait_reply(
+        cx,
+        "Mentioned tabs=['Revenue Report'] sql=['SELECT SUM(amount) FROM revenue']",
+    );
     app.wait_idle(cx);
 }

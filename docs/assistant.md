@@ -166,6 +166,33 @@ Select the **Copy code** icon above a code block in an assistant reply to copy i
 contents. The copy keeps spaces and line breaks. It does not include the
 Markdown fences or the text around the block.
 
+Hover over a message in the transcript to show its quick actions:
+
+- **Copy message** copies the raw Markdown text of a message or error.
+- **Retry** sends the prompt again on an idle conversation. Failed turns also show
+  **Retry** directly on the error entry so you can rerun that turn without retyping.
+- **Fork conversation from here** opens a new query tab on the same connection, copies
+  the current tab SQL and the transcript up to that message, and sends a bounded
+  summary of that prior conversation on the first turn of the fork. Forking works the
+  same way across Codex and Claude Code.
+
+Type `@` in the message field to mention workspace resources directly:
+
+- Type `@` followed by a table or view name (for example `@public.orders`) to include
+  its cached columns, types, comments, and linked dbt model ID.
+- Type `@dbt:` followed by a dbt model, source, or seed name to include its description,
+  tags, tests, direct lineage, and documented columns.
+- Type `@tab:` followed by an open query tab title to include its connection and SQL.
+
+Use **Up** and **Down** to select a suggestion, **Enter** or **Tab** to insert it, and
+**Esc** to close the suggestion list without leaving the message field. Qrow bounds the
+injected `@` mention context to 32 KB per message.
+
+If you edit the SQL or move the selection in the query tab while the assistant works,
+Qrow does not overwrite your edit or run a different selection silently. Instead, Qrow
+reports the live revision and selection so the assistant can read the updated SQL and
+continue the turn.
+
 To copy text from the conversation, drag across it and press **⌘C**. When
 you drag past the top or bottom edge, the conversation scrolls. When you
 scroll while you hold the button, the selection continues to the text under

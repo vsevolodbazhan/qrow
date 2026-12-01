@@ -142,6 +142,12 @@ pub(in crate::ui) struct ThreadRun {
     /// The turn in which the assistant searched the web. Its queries wait
     /// for approval in every query mode.
     pub web_search_turn: Option<String>,
+    /// The exact user prompt of the currently active turn, bound to any
+    /// turn-completion error so Retry always resends that turn's prompt.
+    pub active_turn_prompt: Option<String>,
+    /// Backup of a pending fork promoted on `Created` until `TurnStarted`
+    /// confirms the harness accepted the first turn.
+    pub pending_fork_restore: Option<(Uuid, PendingFork)>,
 }
 
 /// A message that waits for the end of the running turn, with the
@@ -150,6 +156,7 @@ pub(in crate::ui) struct ThreadRun {
 pub(in crate::ui) struct QueuedMessage {
     pub entry: Uuid,
     pub text: String,
+    pub mentions: Vec<ComposerMention>,
 }
 
 /// Where a reply message starts in its transcript entry.
@@ -237,10 +244,13 @@ pub(in crate::ui) struct FirstMessage {
     pub mode: AssistantExecutionMode,
     /// Shows the message until the conversation has it.
     pub entry: TranscriptEntry,
+    /// `@` mentions picked in the composer for this first message.
+    pub mentions: Vec<ComposerMention>,
 }
 
 /// A forked conversation attached to a new query tab before its first message
 /// creates a remote harness thread.
+#[derive(Clone)]
 pub(in crate::ui) struct PendingFork {
     pub title: String,
     pub entries: Vec<TranscriptEntry>,
@@ -290,6 +300,8 @@ pub(in crate::ui) struct AssistantState {
     pub first_messages: VecDeque<FirstMessage>,
     /// Unsent messages outside the current composer target.
     pub drafts: BTreeMap<ComposerTarget, String>,
+    /// Resolved `@` mentions picked from the composer popup per draft target.
+    pub draft_mentions: BTreeMap<ComposerTarget, Vec<ComposerMention>>,
     /// The tab or closed conversation whose draft the composer shows.
     pub composer_target: Option<ComposerTarget>,
     /// Query modes of tabs that do not have a conversation yet.
@@ -346,6 +358,7 @@ impl AssistantState {
             loaded_threads: BTreeSet::new(),
             first_messages: VecDeque::new(),
             drafts: BTreeMap::new(),
+            draft_mentions: BTreeMap::new(),
             composer_target: None,
             draft_modes: BTreeMap::new(),
             new_conversation_tabs: BTreeSet::new(),

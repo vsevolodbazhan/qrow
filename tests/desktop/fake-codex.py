@@ -437,6 +437,21 @@ for line in sys.stdin:
             else:
                 finish_turn(thread_id, turn_id, "No fork prefix")
             continue
+        if message.startswith("Report mentioned items"):
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            mentioned = context.get("mentioned_items") or {}
+            tab_titles = [t.get("title", "") for t in mentioned.get("tabs", [])]
+            tab_sqls = [t.get("sql", "") for t in mentioned.get("tabs", [])]
+            table_names = [
+                f"{t.get('schema', '')}.{t.get('relation', '')}"
+                for t in mentioned.get("tables", [])
+            ]
+            finish_turn(
+                thread_id,
+                turn_id,
+                f"Mentioned tabs={tab_titles} sql={tab_sqls} tables={table_names}",
+            )
+            continue
         if message.startswith("Fail once then succeed"):
             fail_marker = os.path.join(state_dir, "fail-once-done")
             if not os.path.exists(fail_marker):
