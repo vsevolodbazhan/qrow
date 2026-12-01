@@ -366,6 +366,14 @@ fn exploration_group_row(
                 .is_some_and(|tool| tool.state == ToolState::Failed)
         })
         .count();
+    let all_cancelled = !entries.is_empty()
+        && entries.iter().all(|entry| {
+            entry
+                .tool
+                .as_ref()
+                .is_some_and(|tool| tool.state == ToolState::Cancelled)
+        });
+    let has_subjects = subjects.is_some();
     let accessible_label = match &subjects {
         Some(subjects) => format!("{title}: {subjects}"),
         None => title.clone(),
@@ -405,12 +413,7 @@ fn exploration_group_row(
                     .child(subjects),
             )
         })
-        .when(
-            entries
-                .iter()
-                .all(|e| e.tool.as_ref().and_then(|t| t.subject.as_ref()).is_none()),
-            |row| row.child(div().flex_1()),
-        )
+        .when(!has_subjects, |row| row.child(div().flex_1()))
         .when_some(running_step, |row, step| {
             row.child(div().flex_none().text_xs().child(step))
         })
@@ -422,6 +425,9 @@ fn exploration_group_row(
                     .text_color(destructive)
                     .child(format!("{failed_count} failed")),
             )
+        })
+        .when(failed_count == 0 && all_cancelled, |row| {
+            row.child(div().flex_none().text_xs().child("Cancelled"))
         });
     let header = Button::new(format!("assistant-explore-group-{anchor_id}"))
         .ghost()
@@ -708,51 +714,55 @@ fn structured_tool_detail(
             let current_tab_id = (!thread.is_empty())
                 .then(|| qrow.thread_tab_index(thread).map(|i| qrow.tabs[i].saved.id))
                 .flatten();
-            let can_jump = saved_tab_id
-                .is_some_and(|id| qrow.tabs.iter().any(|tab| tab.saved.id == id))
-                || current_tab_id.is_some();
-            let can_revert = !*reverted
-                && current_tab_id.is_some_and(|id| saved_tab_id.is_none_or(|saved| saved == id));
+            let can_jump = match saved_tab_id {
+                Some(id) => qrow.tabs.iter().any(|tab| tab.saved.id == id),
+                None => current_tab_id.is_some(),
+            };
+            let can_revert = !*reverted && saved_tab_id.is_some() && saved_tab_id == current_tab_id;
             v_flex()
                 .id(format!("assistant-tool-structured-{entry_id}"))
                 .test_support()
                 .px_2()
                 .pt_1p5()
                 .gap_1p5()
-                .child(
-                    v_flex()
-                        .id(format!("assistant-tool-diff-{entry_id}"))
-                        .test_support()
-                        .max_h_40()
-                        .overflow_y_scroll()
-                        .overflow_x_scroll()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().muted.opacity(0.35))
-                        .py_1()
-                        .font_family(qrow.settings.editor_font_family.clone())
-                        .text_xs()
-                        .children(diff_lines.into_iter().map(|line| {
-                            let (prefix, color, bg) = match line.kind {
-                                DiffLineKind::Added => ("+", success, Some(success.opacity(0.12))),
-                                DiffLineKind::Removed => {
-                                    ("-", destructive, Some(destructive.opacity(0.12)))
-                                }
-                                DiffLineKind::Context => (" ", cx.theme().foreground, None),
-                                DiffLineKind::Omitted => (" ", muted, None),
-                            };
-                            let text = if line.kind == DiffLineKind::Omitted {
-                                line.text
-                            } else {
-                                format!("{prefix} {}", line.text)
-                            };
-                            div()
-                                .px_2()
-                                .when_some(bg, |row, bg| row.bg(bg))
-                                .text_color(color)
-                                .whitespace_nowrap()
-                                .child(text)
-                        })),
-                )
+                .when(!diff_lines.is_empty(), |box_el| {
+                    box_el.child(
+                        v_flex()
+                            .id(format!("assistant-tool-diff-{entry_id}"))
+                            .test_support()
+                            .max_h_40()
+                            .overflow_y_scroll()
+                            .overflow_x_scroll()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().muted.opacity(0.35))
+                            .py_1()
+                            .font_family(qrow.settings.editor_font_family.clone())
+                            .text_xs()
+                            .children(diff_lines.into_iter().map(|line| {
+                                let (prefix, color, bg) = match line.kind {
+                                    DiffLineKind::Added => {
+                                        ("+", success, Some(success.opacity(0.12)))
+                                    }
+                                    DiffLineKind::Removed => {
+                                        ("-", destructive, Some(destructive.opacity(0.12)))
+                                    }
+                                    DiffLineKind::Context => (" ", cx.theme().foreground, None),
+                                    DiffLineKind::Omitted => (" ", muted, None),
+                                };
+                                let text = if line.kind == DiffLineKind::Omitted {
+                                    line.text
+                                } else {
+                                    format!("{prefix} {}", line.text)
+                                };
+                                div()
+                                    .px_2()
+                                    .when_some(bg, |row, bg| row.bg(bg))
+                                    .text_color(color)
+                                    .whitespace_nowrap()
+                                    .child(text)
+                            })),
+                    )
+                })
                 .child(
                     h_flex()
                         .gap_1p5()
@@ -802,9 +812,10 @@ fn structured_tool_detail(
             let expected_sql = Some(sql.clone());
             let jump_thread = thread.to_owned();
             let saved_tab_id = *tab_id;
-            let can_jump = saved_tab_id
-                .is_some_and(|id| qrow.tabs.iter().any(|tab| tab.saved.id == id))
-                || (!thread.is_empty() && qrow.thread_tab_index(thread).is_some());
+            let can_jump = match saved_tab_id {
+                Some(id) => qrow.tabs.iter().any(|tab| tab.saved.id == id),
+                None => !thread.is_empty() && qrow.thread_tab_index(thread).is_some(),
+            };
             v_flex()
                 .id(format!("assistant-tool-structured-{entry_id}"))
                 .test_support()
@@ -869,13 +880,14 @@ fn structured_tool_detail(
                 box_el.child(div().text_color(destructive).child(error.clone()))
             })
             .children(links.iter().enumerate().map(|(index, link)| {
-                let title = if link.title.trim().is_empty() {
-                    link.url.clone()
+                let raw_title = link.title.trim();
+                let url = link.url.trim().to_owned();
+                let title = if raw_title.is_empty() {
+                    url.clone()
                 } else {
-                    link.title.clone()
+                    raw_title.to_owned()
                 };
-                let url = link.url.clone();
-                let openable = url.starts_with("https://") || url.starts_with("http://");
+                let openable = is_openable_http_url(&url);
                 if openable {
                     let open_url = url.clone();
                     Button::new(format!("assistant-tool-link-{entry_id}-{index}"))
@@ -898,13 +910,34 @@ fn structured_tool_detail(
                         })
                         .into_any_element()
                 } else {
+                    let plain = if raw_title.is_empty() || raw_title == url {
+                        url
+                    } else {
+                        format!("{title} ({url})")
+                    };
                     div()
                         .text_color(muted)
                         .truncate()
-                        .child(format!("{title} ({url})"))
+                        .child(plain)
                         .into_any_element()
                 }
             }))
             .into_any_element(),
     }
+}
+
+/// Returns whether `url` is a syntactically safe `http` or `https` URL with a
+/// non-empty host and no whitespace or control characters.
+fn is_openable_http_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
 }

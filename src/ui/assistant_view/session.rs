@@ -80,8 +80,6 @@ pub(in crate::ui) struct PendingQuery {
     /// The assistant searched the web in this turn, so this query always waits
     /// for approval and hides conversation-wide escalation actions.
     pub held_after_web_search: bool,
-    /// The query tab's connection has read-only mode turned on.
-    pub connection_read_only: bool,
     /// Qrow's strict auto-run read-only check accepted this statement.
     pub sql_read_only: bool,
 }
@@ -784,7 +782,6 @@ mod tests {
             detached: false,
             first_row: 0,
             held_after_web_search: false,
-            connection_read_only: false,
             sql_read_only: true,
         }
     }

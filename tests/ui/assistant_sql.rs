@@ -478,7 +478,7 @@ fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) 
             Reply::page(json!({
                 "id": "q2",
                 "columns": [{ "name": "v", "type": "integer" }],
-                "data": [[2]],
+                "data": [[4242]],
                 "stats": { "state": "FINISHED" }
             })),
             Reply::page(json!({
@@ -543,8 +543,19 @@ fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) 
         },
     );
 
-    // Another read-only query now runs automatically without an approval card.
+    // Another read-only query now runs automatically without an approval card
+    // and returns its distinct server result (4242) to the UI.
     app.send(cx, "Run selected SQL without range");
+    app.wait_until(
+        cx,
+        "auto-run read-only query result 4242",
+        std::time::Duration::from_secs(10),
+        |window, _| {
+            crate::support::labels(window)
+                .iter()
+                .any(|label| label.contains("4242"))
+        },
+    );
     app.wait_idle(cx);
     app.update(cx, |window, _| {
         assert!(approval(window).is_none());

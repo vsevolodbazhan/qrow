@@ -594,16 +594,20 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let after_web_search = self.thread_run(thread_id).is_some_and(|run| {
-            run.pending_query.as_ref().is_some_and(|pending| {
-                pending.held_after_web_search
-                    || run.web_search_turn.as_deref() == Some(pending.call.turn_id.as_str())
-            })
+        let pending_call_id = self.thread_run(thread_id).and_then(|run| {
+            run.pending_query
+                .as_ref()
+                .filter(|pending| {
+                    !pending.approved
+                        && !pending.held_after_web_search
+                        && run.web_search_turn.as_deref() != Some(pending.call.turn_id.as_str())
+                })
+                .map(|pending| pending.call.call_id.clone())
         });
-        if after_web_search {
+        let Some(expected_call_id) = pending_call_id else {
             cx.notify();
             return;
-        }
+        };
         let target = ModeTarget::Thread(thread_id.to_owned());
         if mode != AssistantExecutionMode::RunAutomatically {
             self.set_mode(&target, mode, cx);
@@ -616,6 +620,7 @@ impl Qrow {
             let confirm = weak.clone();
             let target = target.clone();
             let thread = thread.clone();
+            let expected_call_id = expected_call_id.clone();
             alert.title("Run assistant queries automatically?")
                 .description("The assistant can run SQL that changes or deletes data and schema. Qrow cannot confirm that a statement is read-only.")
                 .footer(DialogFooter::new().justify_end()
@@ -625,8 +630,23 @@ impl Qrow {
                         .label("Run automatically")
                         .on_click(move |_, window, cx| {
                             let _ = confirm.update(cx, |this, cx| {
-                                this.set_mode(&target, AssistantExecutionMode::RunAutomatically, cx);
-                                this.approve_assistant_query(&thread, window, cx);
+                                let still_valid = this.thread_run(&thread).is_some_and(|run| {
+                                    run.pending_query.as_ref().is_some_and(|pending| {
+                                        !pending.approved
+                                            && pending.call.call_id == expected_call_id
+                                            && !pending.held_after_web_search
+                                            && run.web_search_turn.as_deref()
+                                                != Some(pending.call.turn_id.as_str())
+                                    })
+                                });
+                                if still_valid {
+                                    this.set_mode(
+                                        &target,
+                                        AssistantExecutionMode::RunAutomatically,
+                                        cx,
+                                    );
+                                    this.approve_assistant_query(&thread, window, cx);
+                                }
                             });
                             window.close_dialog(cx);
                         })))

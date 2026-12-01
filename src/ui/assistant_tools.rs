@@ -1097,7 +1097,6 @@ impl Qrow {
                 .profiles
                 .iter()
                 .find(|profile| profile.id == args.connection_id);
-            let connection_read_only = profile.is_some_and(|profile| profile.read_only);
             // Blocked SQL never asks for approval.
             if let Some(profile) = profile
                 && let Err(error) = profile.check_read_only(&plan.sql)
@@ -1159,7 +1158,6 @@ impl Qrow {
                 detached: false,
                 first_row: 0,
                 held_after_web_search: searched,
-                connection_read_only,
                 sql_read_only,
             });
             if approved {
@@ -1792,7 +1790,6 @@ impl Qrow {
                 detached: false,
                 first_row,
                 held_after_web_search: false,
-                connection_read_only: false,
                 sql_read_only: true,
             };
             self.thread_run_mut(&call.thread_id).pending_query = Some(pending);
@@ -2208,15 +2205,16 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = saved_tab_id
-            .and_then(|id| self.tabs.iter().position(|tab| tab.saved.id == id))
-            .or_else(|| self.thread_tab_index(thread_id));
+        let index = match saved_tab_id {
+            Some(id) => self.tabs.iter().position(|tab| tab.saved.id == id),
+            None => self.thread_tab_index(thread_id),
+        };
         let Some(index) = index else {
             window.push_notification(
                 crate::ui::toast::notice(
                     crate::ui::toast::NotificationType::Warning,
                     "assistant-jump-tab-closed",
-                    "The query tab for this conversation is closed.",
+                    "The original query tab is no longer open.",
                     None,
                 ),
                 cx,
@@ -2227,25 +2225,37 @@ impl Qrow {
             self.set_assistant_maximized(false, window, cx);
         }
         self.activate(index, window, cx);
+        let database_type = self.tab_database_type(self.tabs[index].saved.profile);
         let editor = self.tabs[index].input.clone();
         editor.update(cx, |editor, cx| {
             let current = editor.value();
-            let resolved = match (&range, expected_sql.as_deref()) {
-                (Some(range), Some(expected))
-                    if !expected.is_empty()
-                        && range.start <= range.end
-                        && current.get(range.clone()) == Some(expected) =>
-                {
-                    Some(range.clone())
-                }
-                (_, Some(expected)) if !expected.is_empty() => current
-                    .find(expected)
-                    .map(|start| start..start + expected.len()),
-                (Some(range), None)
-                    if range.start <= range.end && current.get(range.clone()).is_some() =>
-                {
-                    Some(range.clone())
-                }
+            let statements = crate::sql::statement_ranges_for(&current, database_type);
+            let resolved = match (&range, expected_sql.as_deref().map(str::trim)) {
+                (Some(range), Some(expected)) if !expected.is_empty() => statements
+                    .iter()
+                    .find(|stmt| {
+                        *stmt == range
+                            && current
+                                .get((*stmt).clone())
+                                .is_some_and(|text| text.trim() == expected)
+                    })
+                    .or_else(|| {
+                        statements.iter().find(|stmt| {
+                            current
+                                .get((*stmt).clone())
+                                .is_some_and(|text| text.trim() == expected)
+                        })
+                    })
+                    .cloned(),
+                (None, Some(expected)) if !expected.is_empty() => statements
+                    .iter()
+                    .find(|stmt| {
+                        current
+                            .get((*stmt).clone())
+                            .is_some_and(|text| text.trim() == expected)
+                    })
+                    .cloned(),
+                (Some(range), None) => statements.into_iter().find(|stmt| stmt == range),
                 _ => None,
             };
             if let Some(range) = resolved {
@@ -2295,7 +2305,7 @@ impl Qrow {
             );
             return;
         };
-        if saved_tab_id.is_some_and(|id| self.tabs[index].saved.id != id) {
+        if saved_tab_id != Some(self.tabs[index].saved.id) {
             window.push_notification(
                 crate::ui::toast::notice(
                     crate::ui::toast::NotificationType::Warning,

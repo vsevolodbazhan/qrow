@@ -396,7 +396,7 @@ to the text sent to Codex. Qrow omits that context from the conversation,
 including messages loaded from Codex history.
 
 Qrow has three SQL execution modes for each conversation (with the default set
-in **Settings… → Assistant → General → Default SQL Mode**):
+in **Settings… → Assistant → General → Query Execution**):
 
 - **Ask before running**: Qrow shows the exact syntax-highlighted SQL, tab,
   connection, and safety note before an assistant query starts. Select **Run**
@@ -408,7 +408,10 @@ in **Settings… → Assistant → General → Default SQL Mode**):
   as pure reads (`SELECT`, `WITH`, `VALUES`, `TABLE`, `FROM`, `SHOW`,
   `DESCRIBE`, `DESC`, or `EXPLAIN` without `ANALYZE`) without an approval card.
   Writes, transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`),
-  session commands (`SET`, `RESET`, `USE`), and `EXPLAIN ANALYZE` still wait for
+  session commands (`SET`, `RESET`, `USE`), `EXPLAIN ANALYZE`, row-locking
+  clauses (`FOR SHARE`, `FOR KEY SHARE`), Spark script transforms
+  (`TRANSFORM`/`MAP`/`REDUCE … USING`, `reflect`, `java_method`), and
+  PostgreSQL non-`E` string literals containing backslashes still wait for
   approval. On a writable connection, Qrow cannot detect database functions with
   side effects called from `SELECT`; make the connection
   [read-only](connections.md#make-a-connection-read-only) when you need
@@ -587,7 +590,9 @@ not end, for example because Qrow quit during the call, shows **Cancelled**.
 Qrow saves the copy about one second after a change, at the end of each turn,
 and at quit. Each copy is a file in `workspaces/<id>/assistant/transcripts/` in
 the [local data directory](workspace.md#saved-state). Only your user account can read it. A tool result in the
-copy can contain query rows. When a copy is larger than 8 MB, Qrow keeps its
+copy can contain query rows, and an SQL edit card can contain bounded before and
+after snapshots of the tab SQL (up to 32 KB combined) for its diff and revert
+view. When a copy is larger than 8 MB, Qrow keeps its
 newest part. Delete a conversation to delete its copy.
 
 Qrow keeps each conversation that you open in memory until the window

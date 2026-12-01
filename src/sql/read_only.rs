@@ -125,6 +125,23 @@ fn check_with(sql: &str, database_type: DatabaseType, strict_auto_run: bool) -> 
             !ambiguous(sql, previous.as_ref(), (&range, kind), database_type),
             "The connection is read-only. Qrow cannot confirm where a string or comment of this statement ends. {TURN_OFF}"
         );
+        if strict_auto_run
+            && database_type == DatabaseType::Postgres
+            && kind == Kind::String
+            && text.starts_with('\'')
+            && text.contains('\\')
+        {
+            let escaped_prefix = previous.as_ref().is_some_and(|(prev_range, prev_kind)| {
+                prev_range.end == range.start
+                    && *prev_kind == Kind::Plain
+                    && sql[prev_range.clone()].eq_ignore_ascii_case("e")
+            });
+            if !escaped_prefix {
+                anyhow::bail!(
+                    "Backslashes inside non-E Postgres string literals require approval because standard_conforming_strings may be off."
+                );
+            }
+        }
         previous = Some((range, kind));
         match kind {
             Kind::Separator => {
@@ -270,9 +287,16 @@ fn check_statement(
         if strict_auto_run {
             let option_len = rest.len().saturating_sub(body.len());
             let runs_statement = rest[..option_len].iter().any(|&(word, kind)| {
-                is_word(word, kind)
-                    && (word.eq_ignore_ascii_case("ANALYZE")
-                        || word.eq_ignore_ascii_case("ANALYSE"))
+                let name = if is_word(word, kind) {
+                    Some(word)
+                } else if matches!(kind, Kind::Identifier | Kind::String) {
+                    quoted_name(word)
+                } else {
+                    None
+                };
+                name.is_some_and(|name| {
+                    name.eq_ignore_ascii_case("ANALYZE") || name.eq_ignore_ascii_case("ANALYSE")
+                })
             });
             anyhow::ensure!(
                 !runs_statement,
@@ -327,6 +351,24 @@ fn check_statement(
         anyhow::bail!(
             "The connection is read-only, and {word} can change data or settings. {TURN_OFF}"
         );
+    }
+    if database_type == DatabaseType::Kyuubi
+        && words.iter().any(|w| w == "USING")
+        && words
+            .iter()
+            .any(|w| matches!(w.as_str(), "TRANSFORM" | "MAP" | "REDUCE"))
+    {
+        anyhow::bail!(
+            "The connection is read-only, and Spark script TRANSFORM/MAP/REDUCE USING can run external commands. {TURN_OFF}"
+        );
+    }
+    if strict_auto_run
+        && database_type == DatabaseType::Kyuubi
+        && words
+            .iter()
+            .any(|w| matches!(w.as_str(), "REFLECT" | "JAVA_METHOD"))
+    {
+        anyhow::bail!("Spark reflect/java_method calls require approval.");
     }
     if strict_auto_run
         && (words
@@ -605,6 +647,8 @@ mod tests {
                 "SELECT 1; COMMIT;",
                 "SELECT * FROM t FOR SHARE",
                 "SELECT * FROM t FOR KEY SHARE",
+                "EXPLAIN (\"analyze\" true) SELECT 1",
+                "EXPLAIN (\"ANALYSE\") SELECT 1",
             ] {
                 assert!(
                     check_auto_run(sql, database_type).is_err(),
@@ -612,5 +656,46 @@ mod tests {
                 );
             }
         }
+        // F1: Postgres backslash inside non-E string literal (standard_conforming_strings=off risk).
+        assert!(
+            check_auto_run(
+                "SELECT 'x\\' -- '; DROP TABLE t; --'",
+                DatabaseType::Postgres
+            )
+            .is_err()
+        );
+        assert!(check_auto_run("SELECT E'it\\'s'", DatabaseType::Postgres).is_ok());
+        // F2: Spark TRANSFORM / MAP / REDUCE USING and reflect/java_method.
+        for sql in [
+            "SELECT TRANSFORM(a) USING 'sh -c id' AS (b) FROM t",
+            "FROM t MAP a USING 'cat'",
+            "FROM t REDUCE a USING 'cat'",
+        ] {
+            assert!(check(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
+            assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
+        }
+        assert!(
+            check_auto_run(
+                "SELECT reflect('java.lang.Runtime', 'getRuntime')",
+                DatabaseType::Kyuubi
+            )
+            .is_err()
+        );
+        assert!(
+            check_auto_run(
+                "SELECT java_method('java.lang.Runtime', 'getRuntime')",
+                DatabaseType::Kyuubi
+            )
+            .is_err()
+        );
+        // JOIN ... USING and array TRANSFORM() without USING stay allowed.
+        assert!(check_auto_run("SELECT * FROM a JOIN b USING (id)", DatabaseType::Kyuubi).is_ok());
+        assert!(
+            check_auto_run(
+                "SELECT TRANSFORM(arr, x -> x + 1) FROM t",
+                DatabaseType::Kyuubi
+            )
+            .is_ok()
+        );
     }
 }

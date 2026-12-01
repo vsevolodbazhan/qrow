@@ -3,15 +3,52 @@
 use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_kit::component::input::Rope;
 use gpui_kit::{HighlightStyle, SharedString, StyledText};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::hash::{Hash as _, Hasher as _};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// Maximum SQL length highlighted synchronously with tree-sitter. Longer SQL
+/// falls back to plain text so rendering stays responsive.
+const MAX_HIGHLIGHT_SQL_BYTES: usize = 16 * 1024;
+const HIGHLIGHT_CACHE_CAPACITY: usize = 16;
+
+type HighlightCacheKey = (u64, usize, usize);
+type CachedHighlight = (HighlightCacheKey, Vec<(Range<usize>, HighlightStyle)>);
+
+thread_local! {
+    static HIGHLIGHT_CACHE: RefCell<VecDeque<CachedHighlight>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+fn cache_key(sql: &str, theme: &Arc<HighlightTheme>) -> HighlightCacheKey {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    sql.hash(&mut hasher);
+    (hasher.finish(), sql.len(), Arc::as_ptr(theme) as usize)
+}
+
 /// Builds syntax-highlighted `StyledText` for a read-only SQL snippet using
-/// GPUI Kit's tree-sitter SQL highlighter and the active highlight theme.
+/// GPUI Kit's tree-sitter SQL highlighter and the active highlight theme,
+/// cached by content and theme pointer and capped at `MAX_HIGHLIGHT_SQL_BYTES`.
 pub(super) fn highlighted_sql(sql: &str, theme: &Arc<HighlightTheme>) -> StyledText {
     let text = SharedString::from(sql.to_owned());
-    if sql.is_empty() {
+    if sql.is_empty() || sql.len() > MAX_HIGHLIGHT_SQL_BYTES {
         return StyledText::new(text);
+    }
+    let key = cache_key(sql, theme);
+    if let Some(styles) = HIGHLIGHT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, styles)| styles.clone())
+    }) {
+        return if styles.is_empty() {
+            StyledText::new(text)
+        } else {
+            StyledText::new(text).with_highlights(styles)
+        };
     }
     let mut highlighter = SyntaxHighlighter::new("sql");
     highlighter.update(None, &Rope::from_str(sql), None);
@@ -20,6 +57,13 @@ pub(super) fn highlighted_sql(sql: &str, theme: &Arc<HighlightTheme>) -> StyledT
         .into_iter()
         .filter(|(range, _)| range.start < range.end && range.end <= sql.len())
         .collect();
+    HIGHLIGHT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= HIGHLIGHT_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back((key, styles.clone()));
+    });
     if styles.is_empty() {
         StyledText::new(text)
     } else {

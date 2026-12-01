@@ -346,6 +346,28 @@ fn a_web_search_shows_as_a_card_and_holds_automatic_runs(cx: &mut TestAppContext
         "{:?}",
         claude.log()
     );
+
+    // Switching to AutoRunReadOnly still holds queries after a web search and
+    // hides conversation-wide escalation actions on the approval card.
+    app.click(cx, "assistant-send-mode");
+    app.wait_label(cx, "Auto-run read-only SQL");
+    app.click_labelled(cx, "Auto-run read-only SQL");
+    app.wait_until(
+        cx,
+        "Read-only auto mode selected",
+        REPLY_TIMEOUT,
+        |window, _| {
+            label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Read-only auto")
+        },
+    );
+    app.send(cx, "Search the web and write SELECT 1 into this tab");
+    app.wait_approval(cx, "Run in Query 1 on Synthetic? SELECT 1");
+    app.update(cx, |window, _| {
+        assert!(has(window, "assistant-approval-web-search"));
+        assert!(!has(window, "assistant-allow-conversation-mode"));
+    });
+    app.click(cx, "assistant-cancel-query");
+    app.wait_idle(cx);
 }
 
 #[gpui_kit::test]

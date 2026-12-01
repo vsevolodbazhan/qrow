@@ -847,11 +847,12 @@ impl AssistantPane {
                 |panel, pending| {
                     let tab = qrow.tabs.iter().find(|tab| tab.saved.id == pending.tab_id);
                     let tab_title = tab.map_or("Query tab", |tab| tab.saved.title.as_str());
-                    let connection = tab
+                    let profile = tab
                         .and_then(|tab| tab.saved.profile)
-                        .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id))
-                        .map_or("No connection", |profile| profile.name.as_str());
-                    let safety_note = if pending.connection_read_only {
+                        .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id));
+                    let connection = profile.map_or("No connection", |profile| profile.name.as_str());
+                    let connection_read_only = profile.is_some_and(|profile| profile.read_only);
+                    let safety_note = if connection_read_only {
                         "This connection is read-only."
                     } else if pending.sql_read_only {
                         "This statement looks read-only; functions with side effects cannot be checked."
@@ -883,14 +884,22 @@ impl AssistantPane {
                         &pending.sql,
                         &cx.theme().highlight_theme,
                     );
+                    let aria_sql = if pending.sql.len() > 4096 {
+                        let mut end = 4096;
+                        while !pending.sql.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!("{}…", &pending.sql[..end])
+                    } else {
+                        pending.sql.clone()
+                    };
                     panel.child(
                         v_flex()
                             .id("assistant-query-approval")
                             .test_support()
                             .role(Role::Alert)
                             .aria_label(format!(
-                                "Run in {tab_title} on {connection}? {}",
-                                pending.sql
+                                "Run in {tab_title} on {connection}? {aria_sql}"
                             ))
                             .p_3()
                             .gap_2()
