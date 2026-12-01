@@ -13,7 +13,7 @@ the [end-to-end tests](testing.md#run-the-servers) belongs to the server fixture
 | [UI entry points](../src/ui.rs) | Initialize GPUI Kit, themes, the SQL language, key bindings, and menus. Wrap the root view. |
 | [Shortcuts](../src/ui/shortcuts.rs) | List the commands that can have a shortcut and their defaults. Build the keymap from GPUI Kit's bindings and the user's changes, and set the menus again. The [Shortcuts page](../src/ui/shortcuts_page.rs) records and checks new shortcuts. |
 | [Command Palette and Quick Jump](../src/ui/palette.rs) | Provide offline fuzzy search over commands, workspaces, connections, query tabs, and cached catalog schemas/tables/columns inside one modal. A table built by a loaded dbt resource opens its dbt details. |
-| [Go to Definition](../src/ui/sql_definition.rs) | Follow a name of the SQL editor to its declaration in the SQL, its row in the schema tree, or its dbt details. The [resolver](../src/completion/definition.rs) uses the scope analysis of autocomplete. |
+| [Go to Definition](../src/ui/sql_definition.rs) | Follow a name of the SQL editor to its declaration in the SQL, its dbt details, or its row in the schema tree. Show in Schema Tree always selects the row. The [resolver](../src/completion/definition.rs) uses the scope analysis of autocomplete. |
 | [UI environment](../src/ui/environment.rs) | Select the data directory, workspace store, password and token stores, and trusted certificate authorities of a window. |
 | [Workspace controller](../src/ui.rs) | Coordinate tabs, editor state, workspace switching, worker events, Logs history, and commands. |
 | [Export](../src/export.rs) | Keep shared preview snapshots, write CSV, and publish complete files. |

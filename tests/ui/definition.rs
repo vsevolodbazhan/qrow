@@ -1,9 +1,10 @@
-//! Go to Definition and Show dbt details from the SQL editor.
+//! Go to Definition and Show in Schema Tree from the SQL editor.
 
 use crate::dbt_manifest::{self, Shape};
 use crate::support::{MemoryCredentials, TestApp, elements, offline_profile, selected_tree_rows};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Role, TestAppContext};
+use qrow::ui::ShowInSchemaTree;
 use qrow::{
     catalog::{Catalog, CatalogColumn, RelationEntry, RelationKind},
     model::{CatalogSettings, DbtProject, DbtRefresh, Profile, SavedTab, Workspace},
@@ -154,11 +155,21 @@ fn go_to_definition_selects_the_column_table_and_schema_in_the_tree(cx: &mut Tes
         notice_title(window).as_deref() == Some("No definition found")
     });
 
-    // A connection without a dbt project has no dbt details.
-    type_at(&app, cx, "SELECT * FROM avia.bookings", 0);
-    app.press(cx, "alt-f12");
-    app.wait_until(cx, "the dbt notice", TIMEOUT, |window, _| {
-        notice_title(window).as_deref() == Some("No dbt project")
+    // Show in Schema Tree selects the row, as Go to Definition does here.
+    type_at(&app, cx, "SELECT * FROM avia.tickets", 0);
+    app.dispatch(cx, ShowInSchemaTree);
+    wait_selected(&app, cx, "tickets");
+
+    // A name that the SQL declares has no row in the tree.
+    type_at(
+        &app,
+        cx,
+        "WITH recent AS (SELECT 1 AS id) SELECT id FROM recent",
+        0,
+    );
+    app.dispatch(cx, ShowInSchemaTree);
+    app.wait_until(cx, "the notice", TIMEOUT, |window, _| {
+        notice_title(window).as_deref() == Some("Not in the schema tree")
     });
 }
 
@@ -485,40 +496,29 @@ fn a_dbt_table_shows_its_description_and_opens_its_dbt_details(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn show_dbt_details_opens_the_model_and_its_column(cx: &mut TestAppContext) {
+fn show_in_schema_tree_selects_a_table_that_dbt_builds(cx: &mut TestAppContext) {
     let (app, schema) = launch_dbt(cx);
     let model = DBT_TABLE;
 
-    // A column opens the details at the column.
+    // Go to Definition opens the dbt details, Show in Schema Tree the row.
+    type_at(&app, cx, &format!("SELECT * FROM {schema}.{model}"), 0);
+    app.dispatch(cx, ShowInSchemaTree);
+    wait_selected(&app, cx, model);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("dbt-details-Unique ID").is_none());
+    });
+
+    // A column of it selects the column.
     type_at(
         &app,
         cx,
         &format!("SELECT * FROM {schema}.{model} m WHERE m.col_001"),
         0,
     );
-    app.press(cx, "alt-f12");
-    app.wait_for(cx, "dbt-details-column-col_001");
+    app.dispatch(cx, ShowInSchemaTree);
+    wait_selected(&app, cx, "col_001");
     app.update(cx, |window, _| {
-        assert!(window.find("dbt-details-column-col_001").visible());
-    });
-    app.press(cx, "escape");
-    app.wait_gone(cx, "dbt-details-column-col_001");
-
-    // The table opens the details of its model.
-    let model_id = dbt_manifest::model_id(1);
-    type_at(&app, cx, &format!("SELECT * FROM {schema}.{model}"), 0);
-    app.press(cx, "alt-f12");
-    app.wait_until(cx, "the dbt details", TIMEOUT, |window, _| {
-        crate::support::label(window, "dbt-details-Unique ID").as_deref() == Some(model_id.as_str())
-    });
-    app.press(cx, "escape");
-    app.wait_gone(cx, "dbt-details-Unique ID");
-
-    // A table that no dbt resource builds has no details.
-    type_at(&app, cx, &format!("SELECT * FROM {schema}.plain"), 0);
-    app.press(cx, "alt-f12");
-    app.wait_until(cx, "the notice", TIMEOUT, |window, _| {
-        notice_title(window).as_deref() == Some("No dbt resource found")
+        assert!(window.try_find("dbt-details-column-col_001").is_none());
     });
 }
 

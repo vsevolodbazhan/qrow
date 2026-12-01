@@ -1,11 +1,13 @@
-//! Go to Definition and Show dbt details in the SQL editor.
+//! Go to Definition and Show in Schema Tree in the SQL editor.
 //!
 //! [`crate::completion::definition`] finds what the name at the cursor
-//! refers to. This module follows it: a CTE, a subquery, or one of their
-//! columns moves the cursor to its declaration in the SQL; a schema, table,
-//! view, or column selects its row in the schema tree; Show dbt details
-//! opens the dbt resource of a table or column. A column that more than one
-//! table of the statement has opens a short list to choose from.
+//! refers to. Go to Definition follows it to where the name is defined: a
+//! CTE, a subquery, or one of their columns moves the cursor to its
+//! declaration in the SQL; a table that a dbt resource builds, or a column of
+//! it, opens the dbt details; another schema, table, view, or column selects
+//! its row in the schema tree. Show in Schema Tree always selects the row in
+//! the schema tree. A column that more than one table of the statement has
+//! opens a short list to choose from.
 //!
 //! The editor underlines the name under the pointer while ⌘ (Ctrl) is held,
 //! through its definition provider. A ⌘-click sends the location to the
@@ -28,14 +30,15 @@ const DEFINITION_URI: &str = "qrow:definition";
 /// What the user asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Follow {
-    /// Go to Definition: the declaration in the SQL, or the row in the
-    /// schema tree.
+    /// Go to Definition: the declaration in the SQL, the dbt details of a
+    /// table that dbt builds, or the row in the schema tree.
     Definition,
-    /// Show dbt details of the table or column.
-    Dbt,
+    /// Show in Schema Tree: the row in the schema tree, also of a table that
+    /// dbt builds.
+    Tree,
 }
 
-/// A Go to Definition or Show dbt details that waits for the metadata
+/// A Go to Definition or Show in Schema Tree that waits for the metadata
 /// cache of the connection, which loads in the background on first use.
 pub(super) struct PendingDefinition {
     tab: Uuid,
@@ -393,15 +396,15 @@ impl Qrow {
         self.follow_cursor(Follow::Definition, window, cx);
     }
 
-    /// Show dbt details of the table or column at the cursor of the active
-    /// editor.
-    pub(super) fn show_dbt_details_at_cursor(
+    /// Show the schema, table, or column at the cursor of the active editor
+    /// in the schema tree.
+    pub(super) fn show_in_schema_tree(
         &mut self,
-        _: &ShowDbtDetails,
+        _: &ShowInSchemaTree,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.follow_cursor(Follow::Dbt, window, cx);
+        self.follow_cursor(Follow::Tree, window, cx);
     }
 
     fn follow_cursor(&mut self, follow: Follow, window: &mut Window, cx: &mut Context<Self>) {
@@ -503,11 +506,11 @@ impl Qrow {
         }
         match follow {
             Follow::Definition => self.follow_definition(tab, found, window, cx),
-            Follow::Dbt => self.follow_dbt(tab, found, window, cx),
+            Follow::Tree => self.follow_tree(tab, found, window, cx),
         }
     }
 
-    /// Follow a waiting Go to Definition when the cache of its connection
+    /// Follow a waiting command when the cache of its connection
     /// has loaded and its SQL did not change.
     pub(super) fn follow_pending_definition(
         &mut self,
@@ -767,92 +770,56 @@ impl Qrow {
         self.reveal_catalog_target(reveal, window, cx);
     }
 
-    fn follow_dbt(
+    fn follow_tree(
         &mut self,
         tab: Uuid,
         found: Option<(Option<Uuid>, Definition)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The connection of the tab that asked, also when the command waited
-        // for the metadata cache.
-        let profile_id = self
-            .tabs
+        let not_in_tree = |window: &mut Window, cx: &mut App| {
+            command_notice(
+                "Not in the schema tree",
+                "Place the cursor on the name of a schema, table, or column.",
+                window,
+                cx,
+            )
+        };
+        let Some((profile, definition)) = found else {
+            not_in_tree(window, cx);
+            return;
+        };
+        // A name that the SQL declares has no row, even when it has the name
+        // of a table.
+        let catalog: Vec<Choice> = definition
+            .choices
             .iter()
-            .find(|candidate| candidate.saved.id == tab)
-            .and_then(|tab| tab.saved.profile);
-        let Some(profile) = profile_id.and_then(|id| self.profiles.iter().find(|p| p.id == id))
-        else {
-            command_notice(
-                "No connection",
-                "Choose a connection for the tab, then attach a dbt project to it.",
-                window,
-                cx,
-            );
-            return;
-        };
-        if profile.dbt.is_none() {
-            command_notice(
-                "No dbt project",
-                "Attach a dbt project to the connection in its settings.",
-                window,
-                cx,
-            );
+            .filter(|choice| !matches!(choice.target, Target::Local { .. }))
+            .cloned()
+            .collect();
+        if catalog.is_empty() {
+            not_in_tree(window, cx);
             return;
         }
-        let profile = profile.id;
-        let Some(lookup) = self.dbt_lookup(profile) else {
-            command_notice(
-                "The dbt project is not ready",
-                "Wait until the dbt manifest loads, then try again.",
-                window,
-                cx,
-            );
-            return;
-        };
-        let mut choices: Vec<(Choice, Option<String>)> = Vec::new();
-        let origin = found
-            .as_ref()
-            .map(|(_, definition)| definition.origin.clone());
-        for choice in found
-            .map(|(_, definition)| definition.choices)
-            .unwrap_or_default()
-        {
-            let (schema, relation) = match &choice.target {
-                Target::Relation {
-                    schema, relation, ..
-                }
-                | Target::Column {
-                    schema, relation, ..
-                } => (schema, relation),
-                Target::Schema { .. } | Target::Local { .. } => continue,
-            };
-            let Some(badge) = lookup.badge(schema, relation, None) else {
-                continue;
-            };
-            if !choices.iter().any(|(known, id)| {
-                id.as_deref() == Some(badge.unique_id.as_str()) && known.target == choice.target
-            }) {
-                choices.push((choice, Some(badge.unique_id)));
+        let mut choices: Vec<(Choice, Option<String>)> = catalog
+            .into_iter()
+            .filter(|choice| self.reachable(profile, &choice.target))
+            .map(|choice| (choice, None))
+            .collect();
+        match choices.len() {
+            0 => self.unreachable_notice(profile, &definition.name, window, cx),
+            1 => {
+                let (choice, _) = choices.remove(0);
+                self.show_target(tab, profile, choice.target, window, cx);
             }
-        }
-        match (choices.len(), origin) {
-            (0, _) | (_, None) => command_notice(
-                "No dbt resource found",
-                "Place the cursor on a table or column that a dbt model, seed, snapshot, or \
-                 source builds.",
+            _ => self.open_definition_chooser(
+                tab,
+                profile,
+                definition.origin.clone(),
+                choices,
                 window,
                 cx,
             ),
-            (1, _) => {
-                let (choice, unique_id) = choices.remove(0);
-                if let Some(unique_id) = unique_id {
-                    self.show_dbt_target(profile, &unique_id, &choice.target, window, cx);
-                }
-            }
-            (_, Some(origin)) => {
-                self.open_definition_chooser(tab, Some(profile), origin, choices, window, cx);
-            }
         }
     }
 
