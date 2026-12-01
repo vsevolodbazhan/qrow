@@ -349,7 +349,9 @@ does.
 
 When the catalog does not have the data, and a tab of the connection has a
 live session, Qrow reads it before it answers: the schemas of a connection
-that Qrow never read, the tables of a schema, or the columns of a table. This
+that Qrow never read, the tables of a schema, or the columns of a table.
+**Search catalog** reads only a missing schema list; it skips schemas and
+tables that are not loaded and reports their counts instead of reading them. This
 opens a separate session, like a refresh in the sidebar. Qrow returns the
 requested data as soon as it is available. If a refresh fails before the data
 is available, the tool returns the refresh error.

@@ -151,7 +151,6 @@ struct RowsInput {
 #[serde(deny_unknown_fields)]
 struct PinResultsInput {
     version: u32,
-    #[allow(dead_code)]
     tab_id: Uuid,
     #[serde(default)]
     result_id: Option<u64>,
@@ -678,11 +677,39 @@ impl Qrow {
         let (connection, notes) = self.conversation_connection_notes(&call.thread_id);
         let notes = notes.to_owned();
         let (_, record) = crate::assistant::notes::for_message(None, connection, &notes);
-        let context = self.assistant_context(
+        let mut context = self.assistant_context(
             &call.thread_id,
             crate::assistant::notes::ContextNotes::Send(notes),
             cx,
         );
+        // Ensure pinned_results never push workspace-read-context over the
+        // 64 KiB tool output cap when SQL, catalog, and dbt context are large.
+        let removed_pinned = serde_json::to_vec(&context)
+            .is_ok_and(|bytes| bytes.len() > MAX_TOOL_OUTPUT_BYTES)
+            && context
+                .get_mut("selected_tab")
+                .and_then(Value::as_object_mut)
+                .and_then(|selected_tab| selected_tab.remove("pinned_results"))
+                .is_some();
+        if removed_pinned
+            && let Some(tab) = self
+                .thread_tab_index(&call.thread_id)
+                .map(|index| &self.tabs[index])
+        {
+            let base_bytes =
+                serde_json::to_vec(&context).map_or(MAX_TOOL_OUTPUT_BYTES, |b| b.len());
+            let budget = MAX_TOOL_OUTPUT_BYTES
+                .saturating_sub(base_bytes.saturating_add(64))
+                .min(crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES);
+            let bounded = tab.pinned_result_summaries_bounded(budget, cx);
+            if !bounded.is_empty()
+                && let Some(selected_tab) = context
+                    .get_mut("selected_tab")
+                    .and_then(Value::as_object_mut)
+            {
+                selected_tab.insert("pinned_results".into(), json!(bounded));
+            }
+        }
         let result = success(context);
         // Codex has the notes only when it gets the result.
         if result.success {
@@ -1339,21 +1366,33 @@ impl Qrow {
             .find(|tab| tab.saved.id == args.tab_id)
             .ok_or_else(|| failure("invalid_arguments", "The query tab was not found."))?;
         let (columns, rows) = tab.live_rows(cx);
-        let pinned_results = tab.pinned_result_summaries(cx);
-        Ok(success(
-            json!({"version": 1, "tab_id": args.tab_id, "status": tab.status_label(),
+        let mut content = json!({"version": 1, "tab_id": args.tab_id, "status": tab.status_label(),
             "running": tab.busy, "cancelling": tab.cancelling,
             "columns": columns,
             "downloaded_rows": rows.row_count(), "more_rows_available": tab.more,
-            "pinned_results": pinned_results,
-            "latest_error": tab.output.latest_error().map(|entry| bound_text(&entry.text).0)}),
-        ))
+            "pinned_results": [],
+            "latest_error": tab.output.latest_error().map(|entry| bound_text(&entry.text).0)});
+        let base_bytes = serde_json::to_vec(&content).map_or(MAX_TOOL_OUTPUT_BYTES, |b| b.len());
+        let budget = MAX_TOOL_OUTPUT_BYTES
+            .saturating_sub(base_bytes.saturating_add(64))
+            .min(crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES);
+        let total_pinned = tab.pinned_results();
+        let pinned_results = tab.pinned_result_summaries_bounded(budget, cx);
+        if pinned_results.len() < total_pinned {
+            content["pinned_results_truncated"] = json!(true);
+        }
+        content["pinned_results"] = json!(pinned_results);
+        Ok(success(content))
     }
 
     fn tool_results(&self, call: &ToolCall, cx: &App) -> Result<ToolResult, ToolResult> {
         let mut args: RowsInput = parse(call.arguments.clone())?;
         version(args.version)?;
-        args.tab_id = self.tool_tab_id(call, args.tab_id);
+        // Result IDs are per-tab (starting at 1 in every tab), so never fall
+        // back to the conversation tab when a caller requests a specific result_id.
+        if args.result_id.is_none() {
+            args.tab_id = self.tool_tab_id(call, args.tab_id);
+        }
         if self.tool_target(call).is_none() {
             return Err(failure("no_action_target", "Wait for a new user message."));
         }
@@ -1420,6 +1459,12 @@ impl Qrow {
         version(args.version)?;
         let index = self.tool_tab_index(call)?;
         let tab_id = self.tabs[index].saved.id;
+        if args.tab_id != tab_id {
+            return Err(failure(
+                "invalid_arguments",
+                "You can pin results only in the query tab of this conversation.",
+            ));
+        }
         let target = self
             .tool_target(call)
             .ok_or_else(|| failure("no_action_target", "Wait for a new user message."))?;

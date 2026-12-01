@@ -101,44 +101,99 @@ pub fn bound_pinned_sql(sql: &str) -> String {
     format!("{}…", &sql[..end])
 }
 
-/// Bounds pinned result summaries to `MAX_PINNED_RESULTS_SUMMARY_BYTES` while
-/// always preserving every pinned result's ID, title, and row counts.
+/// Bounds pinned result summaries to `MAX_PINNED_RESULTS_SUMMARY_BYTES` of
+/// JSON-encoded output while preserving every pinned result's ID, title, and
+/// row counts whenever they fit.
 pub fn bound_pinned_result_summaries(
+    summaries: Vec<PinnedResultSummary>,
+) -> Vec<PinnedResultSummary> {
+    bound_pinned_result_summaries_to(summaries, MAX_PINNED_RESULTS_SUMMARY_BYTES)
+}
+
+/// Bounds pinned result summaries so their serialized JSON fits within
+/// `max_bytes`. Kept column names are always a contiguous prefix.
+pub fn bound_pinned_result_summaries_to(
     mut summaries: Vec<PinnedResultSummary>,
+    max_bytes: usize,
 ) -> Vec<PinnedResultSummary> {
     if summaries.is_empty() {
         return summaries;
     }
-    let per_result_budget = (MAX_PINNED_RESULTS_SUMMARY_BYTES / summaries.len()).max(256);
-    let mut total_bytes = 0usize;
-    for summary in &mut summaries {
-        let base_bytes = summary.title.len() + 128;
-        let remaining_total = MAX_PINNED_RESULTS_SUMMARY_BYTES.saturating_sub(total_bytes);
+    if max_bytes < 2 {
+        return Vec::new();
+    }
+    let json_len = |value: &PinnedResultSummary| {
+        serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    };
+    let encoded_str = |text: &str| serde_json::to_vec(text).map_or(usize::MAX, |bytes| bytes.len());
+
+    let per_result_budget = (max_bytes.saturating_sub(2) / summaries.len()).max(1);
+    let mut total_bytes = 2usize; // "[]"
+    let mut kept = Vec::with_capacity(summaries.len());
+
+    for mut summary in summaries.drain(..) {
+        let separator = usize::from(!kept.is_empty());
+        let remaining_total = max_bytes.saturating_sub(total_bytes.saturating_add(separator));
         let budget = per_result_budget.min(remaining_total);
+
+        let all_columns = std::mem::take(&mut summary.columns);
+        let original_sql = summary.sql.take();
+        let base_bytes = json_len(&summary);
+        if base_bytes > remaining_total {
+            continue;
+        }
         let mut used = base_bytes;
 
-        if let Some(sql) = summary.sql.as_ref() {
-            if used + sql.len() <= budget {
-                used += sql.len();
-            } else {
-                summary.sql = None;
+        if let Some(sql) = original_sql {
+            // Account for ,"sql": plus the JSON-encoded string.
+            let sql_cost = 7usize.saturating_add(encoded_str(&sql));
+            if used.saturating_add(sql_cost) <= budget {
+                used += sql_cost;
+                summary.sql = Some(sql);
             }
         }
 
         let mut kept_columns = Vec::new();
-        for column in summary.columns.drain(..) {
-            let cost = column.len() + 4;
-            if used + cost <= budget {
+        // Reserve space for ,"columns_truncated":true in case we truncate.
+        const TRUNCATED_FLAG_BYTES: usize = 25;
+        let mut first_column = true;
+        for column in all_columns {
+            let cost = encoded_str(&column).saturating_add(usize::from(!first_column));
+            if used
+                .saturating_add(cost)
+                .saturating_add(TRUNCATED_FLAG_BYTES)
+                <= budget
+            {
                 used += cost;
                 kept_columns.push(column);
+                first_column = false;
             } else {
                 summary.columns_truncated = true;
+                break;
             }
         }
         summary.columns = kept_columns;
-        total_bytes = total_bytes.saturating_add(used);
+
+        let actual = json_len(&summary);
+        if total_bytes.saturating_add(separator).saturating_add(actual) > max_bytes {
+            summary.columns.clear();
+            summary.columns_truncated = true;
+            summary.sql = None;
+            let minimal = json_len(&summary);
+            if total_bytes
+                .saturating_add(separator)
+                .saturating_add(minimal)
+                > max_bytes
+            {
+                continue;
+            }
+            total_bytes += separator + minimal;
+        } else {
+            total_bytes += separator + actual;
+        }
+        kept.push(summary);
     }
-    summaries
+    kept
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

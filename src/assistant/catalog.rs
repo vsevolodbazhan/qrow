@@ -357,13 +357,14 @@ impl Reader<'_> {
             node: &'a Relation,
             fetched_at: Option<u64>,
             stale: bool,
-            matched_columns: Vec<(&'a str, String)>,
+            matched_columns: Vec<(&'a str, &'a str)>,
             matched_columns_truncated: bool,
         }
 
         let mut hits: Vec<Match<'_>> = Vec::new();
         let mut unloaded_relation_schemas: usize = 0;
         let mut unloaded_column_relations: usize = 0;
+        let mut any_stale = stale(catalog.fetched_at, settings, now);
 
         for (schema_name, schema_node) in &catalog.schemas {
             if !settings.shows(schema_name) {
@@ -376,6 +377,8 @@ impl Reader<'_> {
                 unloaded_relation_schemas += 1;
                 continue;
             };
+            let schema_stale = stale(schema_node.fetched_at, settings, now);
+            any_stale |= schema_stale;
             for (relation_name, relation_node) in relations {
                 let node = relation_node.as_ref();
                 if options.kind.is_some_and(|want| node.kind != want) {
@@ -396,20 +399,13 @@ impl Reader<'_> {
                             unloaded_column_relations += 1;
                             continue;
                         };
+                        any_stale |= stale(node.fetched_at, settings, now);
                         let mut matched = Vec::new();
-                        let mut matched_bytes = 0usize;
                         let mut truncated = false;
                         for column in columns.iter() {
                             if glob_match(col_pattern, &column.name) {
-                                let data_type = cut(&column.data_type, MAX_TYPE_BYTES);
-                                let entry_bytes = column.name.len() + data_type.len() + 48;
-                                if matched.len() < MAX_SEARCH_MATCHED_COLUMNS
-                                    && (matched.is_empty()
-                                        || matched_bytes + entry_bytes
-                                            <= MAX_SEARCH_MATCHED_COLUMNS_BYTES)
-                                {
-                                    matched_bytes += entry_bytes;
-                                    matched.push((column.name.as_str(), data_type));
+                                if matched.len() < MAX_SEARCH_MATCHED_COLUMNS {
+                                    matched.push((column.name.as_str(), column.data_type.as_str()));
                                 } else {
                                     truncated = true;
                                     break;
@@ -428,7 +424,7 @@ impl Reader<'_> {
                 } else {
                     schema_node.fetched_at
                 };
-                let match_stale = stale(schema_node.fetched_at, settings, now)
+                let match_stale = schema_stale
                     || (column_pattern.is_some() && stale(node.fetched_at, settings, now));
                 hits.push(Match {
                     schema: schema_name.as_str(),
@@ -442,10 +438,52 @@ impl Reader<'_> {
             }
         }
 
-        let any_stale =
-            stale(catalog.fetched_at, settings, now) || hits.iter().any(|hit| hit.stale);
+        let build_hit = |hit: &Match<'_>, include_columns: bool| {
+            let mut entry = json!({
+                "schema": hit.schema,
+                "relation": hit.relation,
+                "kind": kind(hit.node.kind),
+                "comment": short(hit.node.comment.as_deref()),
+                "columns_loaded": hit.node.columns.is_some(),
+                "fetched_at": hit.fetched_at,
+                "stale": hit.stale,
+            });
+            if column_pattern.is_some() {
+                if !include_columns {
+                    entry["matched_columns"] = json!([]);
+                    entry["matched_columns_truncated"] = json!(true);
+                } else {
+                    let mut columns_json = Vec::new();
+                    let mut encoded_bytes = 2usize;
+                    let mut truncated = hit.matched_columns_truncated;
+                    for &(name, raw_type) in &hit.matched_columns {
+                        let col_val = json!({
+                            "name": name,
+                            "data_type": cut(raw_type, MAX_TYPE_BYTES),
+                        });
+                        let col_bytes =
+                            serde_json::to_vec(&col_val).map_or(usize::MAX, |bytes| bytes.len());
+                        let sep = usize::from(!columns_json.is_empty());
+                        if encoded_bytes.saturating_add(sep).saturating_add(col_bytes)
+                            <= MAX_SEARCH_MATCHED_COLUMNS_BYTES
+                        {
+                            encoded_bytes += sep + col_bytes;
+                            columns_json.push(col_val);
+                        } else {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    entry["matched_columns"] = json!(columns_json);
+                    if truncated {
+                        entry["matched_columns_truncated"] = json!(true);
+                    }
+                }
+            }
+            entry
+        };
 
-        Ok(bounded_page(&hits, offset, limit, |page, next| {
+        let make_page = |page: &[Match<'_>], next: Option<usize>, include_columns: bool| {
             json!({
                 "fetched_at": catalog.fetched_at,
                 "stale": any_stale,
@@ -459,29 +497,21 @@ impl Reader<'_> {
                 "unloaded_column_relations": unloaded_column_relations,
                 "offset": offset,
                 "next_offset": next,
-                "matches": page.iter().map(|hit| {
-                    let mut entry = json!({
-                        "schema": hit.schema,
-                        "relation": hit.relation,
-                        "kind": kind(hit.node.kind),
-                        "comment": short(hit.node.comment.as_deref()),
-                        "columns_loaded": hit.node.columns.is_some(),
-                        "fetched_at": hit.fetched_at,
-                        "stale": hit.stale,
-                    });
-                    if column_pattern.is_some() {
-                        entry["matched_columns"] = json!(hit.matched_columns.iter().map(|(name, data_type)| json!({
-                            "name": name,
-                            "data_type": data_type,
-                        })).collect::<Vec<_>>());
-                        if hit.matched_columns_truncated {
-                            entry["matched_columns_truncated"] = json!(true);
-                        }
-                    }
-                    entry
-                }).collect::<Vec<_>>(),
+                "matches": page
+                    .iter()
+                    .map(|hit| build_hit(hit, include_columns))
+                    .collect::<Vec<_>>(),
             })
-        }))
+        };
+
+        let mut value = bounded_page(&hits, offset, limit, |page, next| {
+            make_page(page, next, true)
+        });
+        if !fits(&value) && offset < hits.len() {
+            let next = (offset + 1 < hits.len()).then_some(offset + 1);
+            value = make_page(&hits[offset..offset + 1], next, false);
+        }
+        Ok(value)
     }
 }
 
@@ -1305,6 +1335,88 @@ mod tests {
                 .unwrap()
                 .len()
                 < 10
+        );
+
+        // Stale metadata that yields zero matches still reports stale: true.
+        let empty = reader(&catalog, MEMBER, &settings())
+            .search(
+                &SearchOptions {
+                    relation_pattern: Some("*missing*"),
+                    ..SearchOptions::default()
+                },
+                0,
+                DEFAULT_PAGE,
+            )
+            .unwrap();
+        assert_eq!(empty["match_count"], 0);
+        assert_eq!(empty["stale"], true);
+
+        // Control-character types that expand 6x in JSON still fit and never stall pagination.
+        let mut escaped_catalog = Catalog::empty(uuid::Uuid::nil(), None);
+        escaped_catalog.apply_schemas(vec!["s".into()], &CatalogSettings::default(), fresh_at);
+        escaped_catalog.apply_relations(
+            "s",
+            None,
+            vec![
+                RelationEntry {
+                    name: "a".into(),
+                    kind: RelationKind::Table,
+                    comment: None,
+                },
+                RelationEntry {
+                    name: "b".into(),
+                    kind: RelationKind::Table,
+                    comment: None,
+                },
+            ],
+            fresh_at,
+        );
+        let control_type = "\x01".repeat(7_000);
+        escaped_catalog.apply_columns(
+            "s",
+            None,
+            BTreeMap::from([
+                (
+                    "a".into(),
+                    vec![
+                        CatalogColumn {
+                            name: "c1".into(),
+                            data_type: control_type.clone(),
+                            comment: None,
+                        },
+                        CatalogColumn {
+                            name: "c2".into(),
+                            data_type: control_type,
+                            comment: None,
+                        },
+                    ],
+                ),
+                (
+                    "b".into(),
+                    vec![CatalogColumn {
+                        name: "c1".into(),
+                        data_type: "INT".into(),
+                        comment: None,
+                    }],
+                ),
+            ]),
+            fresh_at,
+        );
+        let escaped_page = reader(&escaped_catalog, MEMBER, &settings())
+            .search(
+                &SearchOptions {
+                    column_pattern: Some("c*"),
+                    ..SearchOptions::default()
+                },
+                0,
+                DEFAULT_PAGE,
+            )
+            .unwrap();
+        assert!(fits(&escaped_page));
+        assert_eq!(escaped_page["match_count"], 2);
+        assert_eq!(
+            escaped_page["matches"][0]["matched_columns_truncated"],
+            true
         );
     }
 }

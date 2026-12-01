@@ -553,10 +553,12 @@ impl Tab {
         ))
     }
 
-    /// Summaries of the pinned result tabs kept in this query tab, bounded so
-    /// wide schemas never overflow workspace context or `query-read-status`.
-    fn pinned_result_summaries(
+    /// Summaries of the pinned result tabs kept in this query tab, bounded to
+    /// `max_bytes` of JSON-encoded output so wide schemas never overflow tool
+    /// responses or workspace context.
+    fn pinned_result_summaries_bounded(
         &self,
+        max_bytes: usize,
         cx: &App,
     ) -> Vec<crate::assistant::broker::PinnedResultSummary> {
         let summaries = self
@@ -583,7 +585,19 @@ impl Tab {
                 }
             })
             .collect();
-        crate::assistant::broker::bound_pinned_result_summaries(summaries)
+        crate::assistant::broker::bound_pinned_result_summaries_to(summaries, max_bytes)
+    }
+
+    /// Summaries of the pinned result tabs kept in this query tab under the
+    /// default workspace-context budget.
+    fn pinned_result_summaries(
+        &self,
+        cx: &App,
+    ) -> Vec<crate::assistant::broker::PinnedResultSummary> {
+        self.pinned_result_summaries_bounded(
+            crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES,
+            cx,
+        )
     }
 
     /// The result tab can fetch more rows from the server.

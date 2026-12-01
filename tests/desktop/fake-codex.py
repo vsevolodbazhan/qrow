@@ -970,6 +970,63 @@ for line in sys.stdin:
                 "result_id": int(result_id_str),
                 "title": title,
             }, pinned)
+        elif message == "Check pinned status and error paths":
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            other_tab_id = "00000000-0000-0000-0000-000000000099"
+            checks = {}
+
+            def checked_wrong_tab_pin(success, result):
+                checks["wrong_tab_pin"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    (
+                        f"status_pinned={checks['status_pinned']} "
+                        f"missing_result={checks['missing_result']} "
+                        f"wrong_tab_read={checks['wrong_tab_read']} "
+                        f"empty_title={checks['empty_title']} "
+                        f"long_title={checks['long_title']} "
+                        f"wrong_tab_pin={checks['wrong_tab_pin']}"
+                    ),
+                )
+
+            def checked_long_title(success, result):
+                checks["long_title"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-pin-results", {
+                    "version": 1, "tab_id": other_tab_id, "result_id": 1, "title": "Other",
+                }, checked_wrong_tab_pin)
+
+            def checked_empty_title(success, result):
+                checks["empty_title"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-pin-results", {
+                    "version": 1, "tab_id": tab["id"], "title": "x" * 61,
+                }, checked_long_title)
+
+            def checked_wrong_tab_read(success, result):
+                checks["wrong_tab_read"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-pin-results", {
+                    "version": 1, "tab_id": tab["id"], "title": "   ",
+                }, checked_empty_title)
+
+            def checked_missing_result(success, result):
+                checks["missing_result"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-read-results", {
+                    "version": 1, "tab_id": other_tab_id, "result_id": 1, "offset": 0, "count": 5,
+                }, checked_wrong_tab_read)
+
+            def checked_status(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Status failed: {result}")
+                    return
+                checks["status_pinned"] = ",".join(r["title"] for r in result.get("pinned_results", []))
+                call_tool(thread_id, turn_id, "query-read-results", {
+                    "version": 1, "tab_id": tab["id"], "result_id": 999, "offset": 0, "count": 5,
+                }, checked_missing_result)
+
+            call_tool(thread_id, turn_id, "query-read-status", {
+                "version": 1, "tab_id": tab["id"],
+            }, checked_status)
         elif message.startswith("Read the latest execution logs"):
             context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
 

@@ -425,6 +425,46 @@ fn pinned_result_summaries_preserve_ids_and_rows_under_shared_budget() {
 }
 
 #[test]
+fn pinned_result_summaries_preserve_prefix_order_and_respect_json_escaping() {
+    let prefix = bound_pinned_result_summaries_to(
+        vec![PinnedResultSummary {
+            id: 1,
+            title: "T".into(),
+            columns: vec!["id".into(), "x".repeat(400), "amount".into()],
+            columns_truncated: false,
+            downloaded_rows: 1,
+            more_rows_available: false,
+            sql: None,
+        }],
+        300,
+    );
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(prefix[0].columns, vec!["id"]);
+    assert!(prefix[0].columns_truncated);
+
+    // Control characters expand 6x in JSON; encoded size must still stay within budget.
+    let escaped: Vec<PinnedResultSummary> = (1..=10)
+        .map(|id| PinnedResultSummary {
+            id,
+            title: format!("P{id}"),
+            columns: (0..10).map(|_| "\x01".repeat(140)).collect(),
+            columns_truncated: false,
+            downloaded_rows: 5,
+            more_rows_available: false,
+            sql: Some("\x01".repeat(200)),
+        })
+        .collect();
+    let bounded = bound_pinned_result_summaries(escaped);
+    let encoded = serde_json::to_vec(&bounded).unwrap();
+    assert!(
+        encoded.len() <= MAX_PINNED_RESULTS_SUMMARY_BYTES,
+        "encoded escaped summaries were {} bytes",
+        encoded.len()
+    );
+    assert_eq!(bounded.len(), 10);
+}
+
+#[test]
 fn edits_apply_atomically_in_any_input_order() {
     let (tab, connection) = ids();
     let broker = ToolBroker::new(Some(target(tab, connection)));

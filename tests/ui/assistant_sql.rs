@@ -385,6 +385,16 @@ fn assistant_pins_and_reads_pinned_result_tabs(cx: &mut TestAppContext) {
     app.send(cx, "Pin duplicate title");
     app.wait_reply(cx, "Duplicate pin: invalid_arguments");
     app.wait_idle(cx);
+
+    // query-read-status surfaces pinned_results, unknown result_id fails with
+    // result_unavailable, wrong tab_id with result_id does not fall back, and
+    // empty/overlong/wrong-tab pin requests are rejected.
+    app.send(cx, "Check pinned status and error paths");
+    app.wait_reply(
+        cx,
+        "status_pinned=Baseline missing_result=result_unavailable wrong_tab_read=invalid_arguments empty_title=invalid_arguments long_title=invalid_arguments wrong_tab_pin=invalid_arguments",
+    );
+    app.wait_idle(cx);
 }
 
 #[gpui_kit::test]
