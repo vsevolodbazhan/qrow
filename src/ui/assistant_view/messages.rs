@@ -402,7 +402,10 @@ impl Qrow {
                 .with_mentions(mentions.clone())
                 .appearing(cx.background_executor().now())
         });
-        let entry_id = shown_entry.as_ref().map(|entry| entry.id);
+        let entry_id = shown_entry.as_ref().map(|entry| entry.id).or_else(|| {
+            self.thread_run(thread_id)
+                .and_then(|run| run.starting_entry)
+        });
         let run = self.thread_run_mut(thread_id);
         run.target = new_target;
         run.unread = None;

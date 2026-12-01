@@ -343,12 +343,23 @@ fn message_entry(
     };
     let is_error = entry.speaker == Speaker::Error;
     let is_user = entry.speaker == Speaker::User;
+    let starts_with_code_block = !is_user && entry.text().trim_start().starts_with("```");
+    let popover_bg = cx.theme().popover.opacity(0.94);
+    let border_color = cx.theme().border;
     let retry_mentions = entry.mentions().to_vec();
     let style_action = move |button: Button| {
         if is_error {
             button
+        } else if is_user {
+            button
+                .opacity(0.0)
+                .group_hover("assistant-msg", |style| style.opacity(1.0))
+                .focus_visible(|style| style.opacity(1.0))
         } else {
             button
+                .bg(popover_bg)
+                .border_1()
+                .border_color(border_color)
                 .opacity(0.0)
                 .group_hover("assistant-msg", |style| style.opacity(1.0))
                 .focus_visible(|style| style.opacity(1.0))
@@ -361,6 +372,15 @@ fn message_entry(
             .flex_shrink_0()
             .gap_0p5()
             .when(is_error, |row| row.pt_0p5().gap_1())
+            .when(!is_error && is_user, |row| {
+                row.w(qrow.ui_px(66.)).justify_end()
+            })
+            .when(!is_error && !is_user && starts_with_code_block, |row| {
+                row.absolute().bottom_0p5().right_1()
+            })
+            .when(!is_error && !is_user && !starts_with_code_block, |row| {
+                row.absolute().top_0p5().right_1()
+            })
             .child(style_action(
                 Button::new(format!("assistant-msg-copy-{entry_id}"))
                     .ghost()
@@ -466,8 +486,8 @@ fn message_entry(
             .children(actions)
             .into_any_element()
     } else if is_user {
-        // Reserve a dedicated left rail beside right-aligned user messages so
-        // actions never overlap text and add zero vertical height.
+        // Reserve a fixed-width left rail beside right-aligned user messages so
+        // actions never overlap text or shift wrapping when Retry toggles.
         h_flex()
             .group("assistant-msg")
             .flex_shrink_0()
@@ -479,16 +499,16 @@ fn message_entry(
             .child(div().flex_1().min_w_0().child(message))
             .into_any_element()
     } else {
-        // Reserve a dedicated right rail beside assistant replies so actions
-        // never cover reply text, code-block Copy buttons, or drag-selection.
-        h_flex()
+        // Keep assistant replies at full transcript width (wide tables and
+        // alignment checks depend on full width) and reveal hover/focus actions
+        // at the unobstructed corner.
+        v_flex()
+            .relative()
             .group("assistant-msg")
             .flex_shrink_0()
             .w_full()
             .min_w_0()
-            .items_start()
-            .gap_1()
-            .child(div().flex_1().min_w_0().child(message))
+            .child(message)
             .children(actions)
             .into_any_element()
     }

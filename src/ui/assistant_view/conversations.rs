@@ -286,6 +286,7 @@ impl Qrow {
             run.active_turn = None;
             run.active_turn_prompt = None;
             run.active_turn_mentions.clear();
+            run.starting_entry = None;
             run.pending_reply = false;
             run.target = None;
             run.pending_query = None;

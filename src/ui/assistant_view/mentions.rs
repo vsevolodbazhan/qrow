@@ -110,9 +110,11 @@ fn needs_quoting(value: &str) -> bool {
 }
 
 /// Consumes a double-quoted segment starting at `quoted_slice[0] == '"'`,
-/// returning `(unescaped_value, total_consumed_bytes)` when terminated by a
-/// closing `"` followed by either end-of-input or a mention terminator.
-fn parse_quoted_segment(slice: &str) -> Option<(String, usize)> {
+/// returning `(unescaped_value, total_consumed_bytes, valid_boundary)`.
+/// When a closing `"` exists but is followed by a non-terminator suffix,
+/// `valid_boundary` is `false` so callers can skip past the closing quote
+/// without re-scanning text inside the rejected title.
+fn scan_quoted_segment(slice: &str) -> Option<(String, usize, bool)> {
     let inner = slice.strip_prefix('"')?;
     let mut value = String::new();
     let mut escaped = false;
@@ -125,10 +127,8 @@ fn parse_quoted_segment(slice: &str) -> Option<(String, usize)> {
         } else if ch == '"' {
             let consumed = 1 + idx + 1;
             let next = slice[consumed..].chars().next();
-            if next.is_none_or(is_mention_terminator) {
-                return Some((value, consumed));
-            }
-            return None;
+            let valid = next.is_none_or(|ch| is_mention_terminator(ch) || ch == '.');
+            return Some((value, consumed, valid));
         } else {
             value.push(ch);
         }
@@ -160,16 +160,25 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
             return None;
         }
     }
-    let tail = &text[caret..];
-    let tail_len = if tail.starts_with('"') {
-        parse_quoted_segment(tail).map_or(0, |(_, consumed)| consumed)
+    // Compute full token end from `@` so completing inside a scope prefix like
+    // `@t|ab:"Monthly Sales"` replaces the entire old token including the quote.
+    let after_at = &text[at + 1..];
+    let (_, after_scope) = parse_scope_prefix(after_at);
+    let scope_len = after_at.len() - after_scope.len();
+    let token_end = if after_scope.starts_with('"') {
+        scan_quoted_segment(after_scope).map_or(caret, |(_, consumed, _)| {
+            (at + 1 + scope_len + consumed).max(caret)
+        })
     } else {
-        tail.char_indices()
+        let tail = &text[caret..];
+        let tail_len = tail
+            .char_indices()
             .find(|&(_, ch)| is_mention_terminator(ch))
-            .map_or(tail.len(), |(idx, _)| idx)
+            .map_or(tail.len(), |(idx, _)| idx);
+        caret + tail_len
     };
     Some(ActiveMention {
-        range: at..caret + tail_len,
+        range: at..token_end,
         query: prefix[at + 1..].to_owned(),
     })
 }
@@ -487,8 +496,16 @@ fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
         let (scope, after_prefix) = parse_scope_prefix(rest);
         let (raw_value, consumed_after_prefix, trimmed_end_offset) =
             if after_prefix.starts_with('"') {
-                if let Some((value, consumed)) = parse_quoted_segment(after_prefix) {
-                    (value, consumed, consumed)
+                if let Some((value, consumed, valid)) = scan_quoted_segment(after_prefix) {
+                    if valid {
+                        (value, consumed, consumed)
+                    } else {
+                        // Skip past the rejected quoted span so inner `@...` text
+                        // is never re-parsed as a separate mention.
+                        let prefix_len = rest.len() - after_prefix.len();
+                        i = start + prefix_len + consumed;
+                        continue;
+                    }
                 } else {
                     i = start;
                     continue;
@@ -625,22 +642,23 @@ pub(super) fn resolve_mentions(
             }),
             ParsedToken::Tab(raw) => {
                 // Support `#<6-hex>` disambiguated tab tokens (from duplicate titles)
-                // as well as uniquely matching tab titles.
+                // as well as uniquely matching tab titles. Reject ambiguous matches.
                 if let Some((title_part, tag)) = raw.rsplit_once('#')
                     && tag.len() == 6
                     && tag.chars().all(|c| c.is_ascii_hexdigit())
                 {
                     let tag_lower = tag.to_ascii_lowercase();
-                    qrow.tabs
-                        .iter()
-                        .find(|tab| {
-                            tab.saved.title.eq_ignore_ascii_case(title_part)
-                                && short_tab_tag(tab.saved.id) == tag_lower
-                        })
-                        .map(|tab| MentionKind::Tab {
+                    let mut matches = qrow.tabs.iter().filter(|tab| {
+                        tab.saved.title.eq_ignore_ascii_case(title_part)
+                            && short_tab_tag(tab.saved.id) == tag_lower
+                    });
+                    match (matches.next(), matches.next()) {
+                        (Some(tab), None) => Some(MentionKind::Tab {
                             tab_id: tab.saved.id,
                             title: tab.saved.title.clone(),
-                        })
+                        }),
+                        _ => None,
+                    }
                 } else {
                     // Only resolve manually typed tab titles when the title uniquely
                     // identifies a single open tab so duplicate titles cannot attach
@@ -938,8 +956,17 @@ mod tests {
         let edited = parse_inline_mentions("Check @tab:Salesforce and contact@public.analytics.io");
         assert_eq!(edited.len(), 1);
         assert_eq!(edited[0].raw_token, "@tab:Salesforce");
-        // Quoted token with trailing non-terminator suffix is rejected.
-        assert!(parse_inline_mentions("Check @tab:\"Monthly Sales\"suffix").is_empty());
+        // Quoted token with trailing non-terminator suffix is rejected and its
+        // inner text is skipped instead of exposing an embedded mention.
+        assert!(parse_inline_mentions("Check @tab:\"Monthly @tab:Other\"suffix").is_empty());
+        // Sentence-ending period after a closing quote stays valid.
+        assert_eq!(
+            parse_inline_mentions("Check @tab:\"Monthly Sales\"."),
+            vec![ParsedSpan {
+                raw_token: "@tab:\"Monthly Sales\"".into(),
+                token: ParsedToken::Tab("Monthly Sales".into()),
+            }]
+        );
         // Special terminator characters in tab names round-trip via quoting.
         let token = format_tab_token("Sales?", None);
         assert_eq!(token, "@tab:\"Sales?\"");
