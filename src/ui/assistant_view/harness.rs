@@ -594,6 +594,16 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let after_web_search = self.thread_run(thread_id).is_some_and(|run| {
+            run.pending_query.as_ref().is_some_and(|pending| {
+                pending.held_after_web_search
+                    || run.web_search_turn.as_deref() == Some(pending.call.turn_id.as_str())
+            })
+        });
+        if after_web_search {
+            cx.notify();
+            return;
+        }
         let target = ModeTarget::Thread(thread_id.to_owned());
         if mode != AssistantExecutionMode::RunAutomatically {
             self.set_mode(&target, mode, cx);

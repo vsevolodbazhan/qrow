@@ -51,6 +51,11 @@ impl Qrow {
         };
         let run = self.thread_run_mut(&thread_id);
         run.web_search_turn = Some(turn_id.clone());
+        if let Some(pending) = &mut run.pending_query
+            && pending.call.turn_id == turn_id
+        {
+            pending.held_after_web_search = true;
+        }
         let card = if matches!(status, WebSearchStatus::Running) {
             run.web_searches.get(&id).copied()
         } else {

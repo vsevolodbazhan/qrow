@@ -414,6 +414,7 @@ mod tests {
         )
         .with_detail("Query tab: Query 1\nResult:\n42 rows".into())
         .with_structured(crate::assistant::transcripts::StoredToolDetail::SqlRun {
+            tab_id: None,
             sql: "SELECT count(*) FROM bookings".into(),
             statement_start: Some(0),
             statement_end: Some(29),

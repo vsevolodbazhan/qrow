@@ -69,6 +69,8 @@ pub struct StoredWebLink {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoredToolDetail {
     SqlEdit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<Uuid>,
         before_sql: String,
         after_sql: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,6 +81,8 @@ pub enum StoredToolDetail {
         reverted: bool,
     },
     SqlRun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<Uuid>,
         sql: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         statement_start: Option<usize>,
@@ -518,6 +522,7 @@ mod tests {
             },
         );
         edit_tool.structured = Some(StoredToolDetail::SqlEdit {
+            tab_id: Some(Uuid::new_v4()),
             before_sql: "SELECT 1".into(),
             after_sql: "SELECT 1;\nSELECT 2".into(),
             statement_start: Some(10),
@@ -533,6 +538,7 @@ mod tests {
             },
         );
         run_tool.structured = Some(StoredToolDetail::SqlRun {
+            tab_id: Some(Uuid::new_v4()),
             sql: "SELECT 2".into(),
             statement_start: Some(10),
             statement_end: Some(18),

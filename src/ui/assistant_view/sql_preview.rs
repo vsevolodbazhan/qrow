@@ -133,16 +133,29 @@ pub(super) fn compact_line_diff(before: &str, after: &str) -> Vec<DiffLine> {
             j += 1;
         }
     } else {
-        for &line in old_mid {
+        let half = (MAX_DIFF_LINES / 2).saturating_sub(4).max(1);
+        for &line in old_mid.iter().take(half) {
             raw.push(DiffLine {
                 kind: DiffLineKind::Removed,
                 text: line.to_owned(),
             });
         }
-        for &line in new_mid {
+        if old_mid.len() > half {
+            raw.push(DiffLine {
+                kind: DiffLineKind::Omitted,
+                text: format!("… {} more removed lines …", old_mid.len() - half),
+            });
+        }
+        for &line in new_mid.iter().take(half) {
             raw.push(DiffLine {
                 kind: DiffLineKind::Added,
                 text: line.to_owned(),
+            });
+        }
+        if new_mid.len() > half {
+            raw.push(DiffLine {
+                kind: DiffLineKind::Omitted,
+                text: format!("… {} more added lines …", new_mid.len() - half),
             });
         }
     }
@@ -200,5 +213,21 @@ mod tests {
     #[::core::prelude::v1::test]
     fn identical_sql_produces_empty_diff() {
         assert!(compact_line_diff("SELECT 1;", "SELECT 1;").is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn large_replacement_diff_shows_both_removed_and_added_lines() {
+        let before = (0..205)
+            .map(|i| format!("old_col_{i},"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after = (0..205)
+            .map(|i| format!("new_col_{i},"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let diff = compact_line_diff(&before, &after);
+        assert!(diff.iter().any(|l| l.kind == DiffLineKind::Removed));
+        assert!(diff.iter().any(|l| l.kind == DiffLineKind::Added));
+        assert!(diff.len() <= MAX_DIFF_LINES + 1);
     }
 }

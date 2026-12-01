@@ -953,6 +953,7 @@ impl Qrow {
         let structured = (sql.len() + plan.sql.len() <= MAX_STRUCTURED_SQL_BYTES).then(|| {
             let range = appended_range.as_ref().or(selected.as_ref());
             StoredToolDetail::SqlEdit {
+                tab_id: Some(plan.tab_id),
                 before_sql: sql,
                 after_sql: plan.sql.clone(),
                 statement_start: range.map(|r| r.start),
@@ -1020,6 +1021,7 @@ impl Qrow {
         let revision = self.tabs[index].revision;
         let structured = (sql.len() + plan.sql.len() <= MAX_STRUCTURED_SQL_BYTES).then(|| {
             StoredToolDetail::SqlEdit {
+                tab_id: Some(plan.tab_id),
                 before_sql: sql,
                 after_sql: plan.sql.clone(),
                 statement_start: Some(plan.appended_range.start),
@@ -1307,6 +1309,7 @@ impl Qrow {
     fn assistant_query_structured(pending: &PendingQuery) -> Option<StoredToolDetail> {
         (pending.kind == PendingQueryKind::Run && pending.sql.len() <= MAX_STRUCTURED_SQL_BYTES)
             .then(|| StoredToolDetail::SqlRun {
+                tab_id: Some(pending.tab_id),
                 sql: pending.sql.clone(),
                 statement_start: pending.statement_range.as_ref().map(|r| r.start),
                 statement_end: pending.statement_range.as_ref().map(|r| r.end),
@@ -2193,16 +2196,22 @@ impl Qrow {
         ))
     }
 
-    /// Focuses the conversation's query tab and highlights `range` (when valid)
-    /// in its SQL editor.
+    /// Focuses the conversation's query tab and highlights `range` (when it
+    /// still matches `expected_sql`, or falls back to locating `expected_sql`
+    /// in the editor) in its SQL editor.
     pub(in crate::ui) fn jump_to_assistant_sql(
         &mut self,
         thread_id: &str,
+        saved_tab_id: Option<Uuid>,
         range: Option<Range<usize>>,
+        expected_sql: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.thread_tab_index(thread_id) else {
+        let index = saved_tab_id
+            .and_then(|id| self.tabs.iter().position(|tab| tab.saved.id == id))
+            .or_else(|| self.thread_tab_index(thread_id));
+        let Some(index) = index else {
             window.push_notification(
                 crate::ui::toast::notice(
                     crate::ui::toast::NotificationType::Warning,
@@ -2220,10 +2229,26 @@ impl Qrow {
         self.activate(index, window, cx);
         let editor = self.tabs[index].input.clone();
         editor.update(cx, |editor, cx| {
-            if let Some(range) = range
-                && range.start <= range.end
-                && editor.value().get(range.clone()).is_some()
-            {
+            let current = editor.value();
+            let resolved = match (&range, expected_sql.as_deref()) {
+                (Some(range), Some(expected))
+                    if !expected.is_empty()
+                        && range.start <= range.end
+                        && current.get(range.clone()) == Some(expected) =>
+                {
+                    Some(range.clone())
+                }
+                (_, Some(expected)) if !expected.is_empty() => current
+                    .find(expected)
+                    .map(|start| start..start + expected.len()),
+                (Some(range), None)
+                    if range.start <= range.end && current.get(range.clone()).is_some() =>
+                {
+                    Some(range.clone())
+                }
+                _ => None,
+            };
+            if let Some(range) = resolved {
                 editor.set_selected_range(range, cx);
             }
             editor.focus(window, cx);
@@ -2231,8 +2256,8 @@ impl Qrow {
         cx.notify();
     }
 
-    /// Reverts an assistant SQL edit card when the query tab still matches the
-    /// post-edit SQL snapshot.
+    /// Reverts an assistant SQL edit card when the original query tab is still
+    /// open and matches the post-edit SQL snapshot.
     pub(in crate::ui) fn revert_assistant_sql_edit(
         &mut self,
         thread_id: &str,
@@ -2240,18 +2265,19 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((before_sql, after_sql)) = self
+        let Some((saved_tab_id, before_sql, after_sql)) = self
             .assistant_state
             .transcripts
             .get(thread_id)
             .and_then(|entries| entries.iter().find(|entry| entry.id == entry_id))
             .and_then(|entry| match entry.structured.as_ref() {
                 Some(StoredToolDetail::SqlEdit {
+                    tab_id,
                     before_sql,
                     after_sql,
                     reverted: false,
                     ..
-                }) => Some((before_sql.clone(), after_sql.clone())),
+                }) => Some((*tab_id, before_sql.clone(), after_sql.clone())),
                 _ => None,
             })
         else {
@@ -2269,6 +2295,18 @@ impl Qrow {
             );
             return;
         };
+        if saved_tab_id.is_some_and(|id| self.tabs[index].saved.id != id) {
+            window.push_notification(
+                crate::ui::toast::notice(
+                    crate::ui::toast::NotificationType::Warning,
+                    "assistant-revert-tab-changed",
+                    "The original query tab is no longer open.",
+                    None,
+                ),
+                cx,
+            );
+            return;
+        }
         if self.tabs[index].busy {
             window.push_notification(
                 crate::ui::toast::notice(

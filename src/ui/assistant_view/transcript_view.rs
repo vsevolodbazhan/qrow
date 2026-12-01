@@ -3,13 +3,13 @@ use super::*;
 use gpui_kit::base::{Easing, text::TextViewMotion};
 use gpui_kit::component::text::TextViewState;
 
-/// The selection order of the row at `index`, and one more for the text of
-/// a tool card in it. `shift` counts the rows that loaded above the first
-/// rows, so that a row keeps its order when older messages load. The orders
-/// start high, after the orders that other text in the window takes from the
-/// order in which it paints.
+/// The selection order of the row at `index`, with room for up to 1,023 child
+/// tool details inside an exploration group. `shift` counts the rows that
+/// loaded above the first rows, so that a row keeps its order when older
+/// messages load. The orders start high, after the orders that other text in
+/// the window takes from the order in which it paints.
 pub(super) fn selection_order(index: usize, shift: i64) -> u64 {
-    ((1_i64 << 40) + 2 * (index as i64 - shift)) as u64
+    ((1_i64 << 40) + 1024 * (index as i64 - shift)) as u64
 }
 
 /// The text views of the messages that the transcript draws.
@@ -462,9 +462,18 @@ fn exploration_group_row(
                 .border_color(cx.theme().border)
                 .p_1p5()
                 .gap_1p5()
-                .children(entries.iter().filter_map(|entry| {
+                .children(entries.iter().enumerate().filter_map(|(child_idx, entry)| {
                     let tool = entry.tool.as_ref()?;
-                    Some(tool_entry(qrow, handle, thread, order, entry, tool, cx))
+                    let child_order = order + (child_idx as u64).min(1022);
+                    Some(tool_entry(
+                        qrow,
+                        handle,
+                        thread,
+                        child_order,
+                        entry,
+                        tool,
+                        cx,
+                    ))
                 })),
         )
         .into_any_element()
@@ -680,6 +689,7 @@ fn structured_tool_detail(
 
     match structured {
         StoredToolDetail::SqlEdit {
+            tab_id,
             before_sql,
             after_sql,
             statement_start,
@@ -688,9 +698,21 @@ fn structured_tool_detail(
         } => {
             let diff_lines = compact_line_diff(before_sql, after_sql);
             let range = statement_start.zip(*statement_end).map(|(s, e)| s..e);
+            let expected_sql = range
+                .as_ref()
+                .and_then(|r| after_sql.get(r.clone()))
+                .map(str::to_owned);
             let jump_thread = thread.to_owned();
             let revert_thread = thread.to_owned();
-            let can_jump = !thread.is_empty() && qrow.thread_tab_index(thread).is_some();
+            let saved_tab_id = *tab_id;
+            let current_tab_id = (!thread.is_empty())
+                .then(|| qrow.thread_tab_index(thread).map(|i| qrow.tabs[i].saved.id))
+                .flatten();
+            let can_jump = saved_tab_id
+                .is_some_and(|id| qrow.tabs.iter().any(|tab| tab.saved.id == id))
+                || current_tab_id.is_some();
+            let can_revert = !*reverted
+                && current_tab_id.is_some_and(|id| saved_tab_id.is_none_or(|saved| saved == id));
             v_flex()
                 .id(format!("assistant-tool-structured-{entry_id}"))
                 .test_support()
@@ -743,7 +765,9 @@ fn structured_tool_detail(
                                 .on_click(on_qrow(handle, move |this, _, window, cx| {
                                     this.jump_to_assistant_sql(
                                         &jump_thread,
+                                        saved_tab_id,
                                         range.clone(),
+                                        expected_sql.clone(),
                                         window,
                                         cx,
                                     );
@@ -754,7 +778,7 @@ fn structured_tool_detail(
                                 .ghost()
                                 .small()
                                 .label(if *reverted { "Reverted" } else { "Revert edit" })
-                                .disabled(*reverted || !can_jump)
+                                .disabled(!can_revert)
                                 .on_click(on_qrow(handle, move |this, _, window, cx| {
                                     this.revert_assistant_sql_edit(
                                         &revert_thread,
@@ -768,14 +792,19 @@ fn structured_tool_detail(
                 .into_any_element()
         }
         StoredToolDetail::SqlRun {
+            tab_id,
             sql,
             statement_start,
             statement_end,
         } => {
             let highlighted = highlighted_sql(sql, &cx.theme().highlight_theme);
             let range = statement_start.zip(*statement_end).map(|(s, e)| s..e);
+            let expected_sql = Some(sql.clone());
             let jump_thread = thread.to_owned();
-            let can_jump = !thread.is_empty() && qrow.thread_tab_index(thread).is_some();
+            let saved_tab_id = *tab_id;
+            let can_jump = saved_tab_id
+                .is_some_and(|id| qrow.tabs.iter().any(|tab| tab.saved.id == id))
+                || (!thread.is_empty() && qrow.thread_tab_index(thread).is_some());
             v_flex()
                 .id(format!("assistant-tool-structured-{entry_id}"))
                 .test_support()
@@ -805,7 +834,14 @@ fn structured_tool_detail(
                             .label("Jump to query")
                             .disabled(!can_jump)
                             .on_click(on_qrow(handle, move |this, _, window, cx| {
-                                this.jump_to_assistant_sql(&jump_thread, range.clone(), window, cx);
+                                this.jump_to_assistant_sql(
+                                    &jump_thread,
+                                    saved_tab_id,
+                                    range.clone(),
+                                    expected_sql.clone(),
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
                 )

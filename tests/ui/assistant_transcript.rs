@@ -753,6 +753,19 @@ fn grouped_exploration_calls_and_structured_edit_diff_jump_and_revert_work(
         ));
     });
 
+    // Jump to query focuses the editor and selects the appended SQL.
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-tool-jump-{append_card}").into()),
+    );
+    app.press(cx, "secondary-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("SELECT 42 AS answer")
+    );
+
     // Reverting restores the pre-edit SQL and marks the card reverted.
     app.click(
         cx,

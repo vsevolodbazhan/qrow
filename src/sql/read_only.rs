@@ -328,6 +328,16 @@ fn check_statement(
             "The connection is read-only, and {word} can change data or settings. {TURN_OFF}"
         );
     }
+    if strict_auto_run
+        && (words
+            .windows(2)
+            .any(|pair| pair[0] == "FOR" && pair[1] == "SHARE")
+            || words
+                .windows(3)
+                .any(|triple| triple[0] == "FOR" && triple[1] == "KEY" && triple[2] == "SHARE"))
+    {
+        anyhow::bail!("Row-locking clauses (FOR SHARE / FOR KEY SHARE) require approval.");
+    }
     Ok(())
 }
 
@@ -593,6 +603,8 @@ mod tests {
                 "DELETE FROM t",
                 "INSERT INTO t VALUES (1)",
                 "SELECT 1; COMMIT;",
+                "SELECT * FROM t FOR SHARE",
+                "SELECT * FROM t FOR KEY SHARE",
             ] {
                 assert!(
                     check_auto_run(sql, database_type).is_err(),

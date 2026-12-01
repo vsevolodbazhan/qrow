@@ -858,7 +858,11 @@ impl AssistantPane {
                     } else {
                         "This statement may change data or schema."
                     };
-                    let allow_mode = if pending.held_after_web_search {
+                    let after_web_search = pending.held_after_web_search
+                        || shown.run.is_some_and(|run| {
+                            run.web_search_turn.as_deref() == Some(pending.call.turn_id.as_str())
+                        });
+                    let allow_mode = if after_web_search {
                         None
                     } else if pending.sql_read_only
                         && displayed_mode == AssistantExecutionMode::AskBeforeRunning
@@ -911,7 +915,7 @@ impl AssistantPane {
                                     .bg(cx.theme().muted.opacity(0.4))
                                     .child(highlighted),
                             )
-                            .when(pending.held_after_web_search, |card| {
+                            .when(after_web_search, |card| {
                                 card.child(
                                     div()
                                         .id("assistant-approval-web-search")
