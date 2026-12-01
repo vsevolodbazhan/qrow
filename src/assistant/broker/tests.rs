@@ -392,6 +392,39 @@ fn pinned_result_sql_preview_is_bounded_on_utf8_boundaries() {
 }
 
 #[test]
+fn pinned_result_summaries_preserve_ids_and_rows_under_shared_budget() {
+    let wide_columns: Vec<String> = (0..200)
+        .map(|index| format!("col_{index:03}_{}", "x".repeat(56)))
+        .collect();
+    let summaries: Vec<PinnedResultSummary> = (1..=10)
+        .map(|id| PinnedResultSummary {
+            id,
+            title: format!("Pinned {id}"),
+            columns: wide_columns.clone(),
+            columns_truncated: false,
+            downloaded_rows: id as usize * 10,
+            more_rows_available: false,
+            sql: Some(format!("SELECT {id}")),
+        })
+        .collect();
+
+    let bounded = bound_pinned_result_summaries(summaries);
+    assert_eq!(bounded.len(), 10);
+    for (index, summary) in bounded.iter().enumerate() {
+        let id = (index + 1) as u64;
+        assert_eq!(summary.id, id);
+        assert_eq!(summary.downloaded_rows, id as usize * 10);
+        assert!(summary.columns_truncated);
+    }
+    let encoded = serde_json::to_vec(&bounded).unwrap();
+    assert!(
+        encoded.len() < MAX_TOOL_OUTPUT_BYTES / 2,
+        "encoded summaries were {} bytes",
+        encoded.len()
+    );
+}
+
+#[test]
 fn edits_apply_atomically_in_any_input_order() {
     let (tab, connection) = ids();
     let broker = ToolBroker::new(Some(target(tab, connection)));

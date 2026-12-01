@@ -553,12 +553,14 @@ impl Tab {
         ))
     }
 
-    /// Summaries of the pinned result tabs kept in this query tab.
+    /// Summaries of the pinned result tabs kept in this query tab, bounded so
+    /// wide schemas never overflow workspace context or `query-read-status`.
     fn pinned_result_summaries(
         &self,
         cx: &App,
     ) -> Vec<crate::assistant::broker::PinnedResultSummary> {
-        self.results
+        let summaries = self
+            .results
             .iter()
             .filter(|result| result.pinned)
             .map(|result| {
@@ -571,6 +573,7 @@ impl Tab {
                         .iter()
                         .map(|column| column.name.clone())
                         .collect(),
+                    columns_truncated: false,
                     downloaded_rows: data.rows.len(),
                     more_rows_available: self.can_fetch(result.id),
                     sql: result
@@ -579,7 +582,8 @@ impl Tab {
                         .map(crate::assistant::broker::bound_pinned_sql),
                 }
             })
-            .collect()
+            .collect();
+        crate::assistant::broker::bound_pinned_result_summaries(summaries)
     }
 
     /// The result tab can fetch more rows from the server.

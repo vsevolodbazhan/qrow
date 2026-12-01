@@ -927,6 +927,49 @@ for line in sys.stdin:
             call_tool(thread_id, turn_id, "query-pin-results", {
                 "version": 1, "tab_id": tab["id"], "title": "Baseline",
             }, pinned)
+        elif message.startswith("Pin live result as "):
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            title = message.removeprefix("Pin live result as ")
+
+            def pinned(success, result):
+                if not success:
+                    code = result.get("error", {}).get("code", "failed")
+                    finish_turn(thread_id, turn_id, f"Pin {title}: {code}")
+                    return
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    f"Pin {title}: ok id={result['result_id']} title={result['title']}",
+                )
+
+            call_tool(thread_id, turn_id, "query-pin-results", {
+                "version": 1, "tab_id": tab["id"], "title": title,
+            }, pinned)
+        elif message.startswith("Rename pinned result "):
+            # Format: "Rename pinned result <id> to <title>"
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            rest = message.removeprefix("Rename pinned result ")
+            result_id_str, title = rest.split(" to ", 1)
+
+            def pinned(success, result):
+                if not success:
+                    code = result.get("error", {}).get("code", "failed")
+                    finish_turn(thread_id, turn_id, f"Rename {result_id_str}: {code}")
+                    return
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    f"Rename {result_id_str}: ok title={result['title']}",
+                )
+
+            call_tool(thread_id, turn_id, "query-pin-results", {
+                "version": 1,
+                "tab_id": tab["id"],
+                "result_id": int(result_id_str),
+                "title": title,
+            }, pinned)
         elif message.startswith("Read the latest execution logs"):
             context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
 

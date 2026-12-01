@@ -23,6 +23,9 @@ pub const MAX_TEXT_BYTES: usize = 2 * 1024;
 pub const MAX_TYPE_BYTES: usize = 8 * 1024;
 /// The most matched columns listed for one relation in a catalog search hit.
 pub const MAX_SEARCH_MATCHED_COLUMNS: usize = 32;
+/// The largest combined name + type byte budget for matched columns on one
+/// search hit, so a single wide relation cannot block pagination.
+pub const MAX_SEARCH_MATCHED_COLUMNS_BYTES: usize = 16 * 1024;
 
 /// Filters for searching a cached schema catalog across schemas.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -352,6 +355,8 @@ impl Reader<'_> {
             schema: &'a str,
             relation: &'a str,
             node: &'a Relation,
+            fetched_at: Option<u64>,
+            stale: bool,
             matched_columns: Vec<(&'a str, String)>,
             matched_columns_truncated: bool,
         }
@@ -392,14 +397,19 @@ impl Reader<'_> {
                             continue;
                         };
                         let mut matched = Vec::new();
+                        let mut matched_bytes = 0usize;
                         let mut truncated = false;
                         for column in columns.iter() {
                             if glob_match(col_pattern, &column.name) {
-                                if matched.len() < MAX_SEARCH_MATCHED_COLUMNS {
-                                    matched.push((
-                                        column.name.as_str(),
-                                        cut(&column.data_type, MAX_TYPE_BYTES),
-                                    ));
+                                let data_type = cut(&column.data_type, MAX_TYPE_BYTES);
+                                let entry_bytes = column.name.len() + data_type.len() + 48;
+                                if matched.len() < MAX_SEARCH_MATCHED_COLUMNS
+                                    && (matched.is_empty()
+                                        || matched_bytes + entry_bytes
+                                            <= MAX_SEARCH_MATCHED_COLUMNS_BYTES)
+                                {
+                                    matched_bytes += entry_bytes;
+                                    matched.push((column.name.as_str(), data_type));
                                 } else {
                                     truncated = true;
                                     break;
@@ -413,20 +423,32 @@ impl Reader<'_> {
                     } else {
                         (Vec::new(), false)
                     };
+                let match_fetched_at = if column_pattern.is_some() {
+                    node.fetched_at
+                } else {
+                    schema_node.fetched_at
+                };
+                let match_stale = stale(schema_node.fetched_at, settings, now)
+                    || (column_pattern.is_some() && stale(node.fetched_at, settings, now));
                 hits.push(Match {
                     schema: schema_name.as_str(),
                     relation: relation_name.as_str(),
                     node,
+                    fetched_at: match_fetched_at,
+                    stale: match_stale,
                     matched_columns,
                     matched_columns_truncated,
                 });
             }
         }
 
+        let any_stale =
+            stale(catalog.fetched_at, settings, now) || hits.iter().any(|hit| hit.stale);
+
         Ok(bounded_page(&hits, offset, limit, |page, next| {
             json!({
                 "fetched_at": catalog.fetched_at,
-                "stale": stale(catalog.fetched_at, settings, now),
+                "stale": any_stale,
                 "error": short(catalog.error_for(member)),
                 "schema_pattern": schema_pattern,
                 "relation_pattern": relation_pattern,
@@ -444,6 +466,8 @@ impl Reader<'_> {
                         "kind": kind(hit.node.kind),
                         "comment": short(hit.node.comment.as_deref()),
                         "columns_loaded": hit.node.columns.is_some(),
+                        "fetched_at": hit.fetched_at,
+                        "stale": hit.stale,
                     });
                     if column_pattern.is_some() {
                         entry["matched_columns"] = json!(hit.matched_columns.iter().map(|(name, data_type)| json!({
@@ -1225,5 +1249,62 @@ mod tests {
             MAX_SEARCH_MATCHED_COLUMNS
         );
         assert_eq!(first_page["matches"][0]["matched_columns_truncated"], true);
+    }
+
+    #[test]
+    fn search_bounds_large_column_types_and_reports_stale_column_metadata() {
+        let mut catalog = Catalog::empty(uuid::Uuid::nil(), None);
+        let stale_at = NOW - 7_200;
+        let fresh_at = NOW - 10;
+        catalog.apply_schemas(vec!["wide".into()], &CatalogSettings::default(), stale_at);
+        catalog.apply_relations(
+            "wide",
+            None,
+            vec![RelationEntry {
+                name: "huge".into(),
+                kind: RelationKind::Table,
+                comment: None,
+            }],
+            stale_at,
+        );
+        let huge_type = "STRUCT<".to_owned() + &"a:INT,".repeat(1500) + "z:INT>";
+        let columns: Vec<_> = (0..10)
+            .map(|index| CatalogColumn {
+                name: format!("col_{index}"),
+                data_type: huge_type.clone(),
+                comment: None,
+            })
+            .collect();
+        catalog.apply_columns(
+            "wide",
+            Some("huge"),
+            BTreeMap::from([("huge".into(), columns)]),
+            stale_at,
+        );
+        // Refreshing only the schema list keeps stale relation/column timestamps.
+        catalog.apply_schemas(vec!["wide".into()], &CatalogSettings::default(), fresh_at);
+
+        let result = reader(&catalog, MEMBER, &settings())
+            .search(
+                &SearchOptions {
+                    column_pattern: Some("col_*"),
+                    ..SearchOptions::default()
+                },
+                0,
+                DEFAULT_PAGE,
+            )
+            .unwrap();
+        assert!(fits(&result));
+        assert_eq!(result["stale"], true);
+        assert_eq!(result["matches"][0]["stale"], true);
+        assert_eq!(result["matches"][0]["fetched_at"], stale_at);
+        assert_eq!(result["matches"][0]["matched_columns_truncated"], true);
+        assert!(
+            result["matches"][0]["matched_columns"]
+                .as_array()
+                .unwrap()
+                .len()
+                < 10
+        );
     }
 }

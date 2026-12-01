@@ -386,3 +386,64 @@ fn assistant_pins_and_reads_pinned_result_tabs(cx: &mut TestAppContext) {
     app.wait_reply(cx, "Duplicate pin: invalid_arguments");
     app.wait_idle(cx);
 }
+
+#[gpui_kit::test]
+fn assistant_pin_enforces_limit_and_still_renames_existing_pins(cx: &mut TestAppContext) {
+    use crate::support::labelled;
+    use crate::support::trino_protocol::{Reply, Server, done};
+    use qrow::storage::Credentials;
+    use serde_json::json;
+
+    let mut replies = vec![done()];
+    for n in 1..=11 {
+        replies.push(Reply::page(json!({
+            "id": format!("q{n}"),
+            "columns": [{ "name": "n", "type": "integer" }],
+            "data": [[n]],
+            "stats": { "state": "FINISHED" }
+        })));
+    }
+    let server = Server::new(false, replies);
+    let (directory, codex) = FakeCodex::new();
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let mut tab = SavedTab::new(1, Some(server.profile.id));
+    tab.sql = "SELECT 1 AS n".into();
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, credentials);
+
+    // Pin 10 results via the UI toolbar so the tab reaches MAX_PINNED_RESULTS.
+    for n in 1..=10 {
+        app.click(cx, "run");
+        app.wait_for(cx, ElementId::Name(format!("result-tab-{n}").into()));
+        app.wait_status(cx, "Complete");
+        app.click(cx, "pin-result");
+        app.settle(cx);
+    }
+    // Run an 11th query -> unpinned Result 11.
+    app.click(cx, "run");
+    app.wait_for(cx, "result-tab-11");
+    app.wait_status(cx, "Complete");
+
+    // Trying to pin Result 11 fails with limit_reached and does not rename it.
+    app.open_assistant(cx);
+    app.send(cx, "Pin live result as Eleventh");
+    app.wait_reply(cx, "Pin Eleventh: limit_reached");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(label(window, "result-tab-11").as_deref(), Some("Result 11"));
+        assert!(labelled(window, "Eleventh, pinned").is_none());
+    });
+
+    // Renaming an already-pinned result at the limit still succeeds.
+    app.send(cx, "Rename pinned result 1 to KeptFirst");
+    app.wait_reply(cx, "Rename 1: ok title=KeptFirst");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert!(labelled(window, "KeptFirst, pinned").is_some());
+    });
+}

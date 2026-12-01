@@ -75,6 +75,8 @@ pub struct PinnedResultSummary {
     pub id: u64,
     pub title: String,
     pub columns: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub columns_truncated: bool,
     pub downloaded_rows: usize,
     pub more_rows_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +85,9 @@ pub struct PinnedResultSummary {
 
 /// The largest SQL preview included for a pinned result tab in workspace context.
 pub const MAX_PINNED_RESULT_SQL_BYTES: usize = 512;
+/// Shared byte budget for all pinned result summaries in workspace context and
+/// `query-read-status`, so wide pinned schemas cannot overflow tool outputs.
+pub const MAX_PINNED_RESULTS_SUMMARY_BYTES: usize = 16 * 1024;
 
 /// Cuts `sql` to at most `MAX_PINNED_RESULT_SQL_BYTES` bytes on a UTF-8 boundary.
 pub fn bound_pinned_sql(sql: &str) -> String {
@@ -94,6 +99,46 @@ pub fn bound_pinned_sql(sql: &str) -> String {
         end -= 1;
     }
     format!("{}…", &sql[..end])
+}
+
+/// Bounds pinned result summaries to `MAX_PINNED_RESULTS_SUMMARY_BYTES` while
+/// always preserving every pinned result's ID, title, and row counts.
+pub fn bound_pinned_result_summaries(
+    mut summaries: Vec<PinnedResultSummary>,
+) -> Vec<PinnedResultSummary> {
+    if summaries.is_empty() {
+        return summaries;
+    }
+    let per_result_budget = (MAX_PINNED_RESULTS_SUMMARY_BYTES / summaries.len()).max(256);
+    let mut total_bytes = 0usize;
+    for summary in &mut summaries {
+        let base_bytes = summary.title.len() + 128;
+        let remaining_total = MAX_PINNED_RESULTS_SUMMARY_BYTES.saturating_sub(total_bytes);
+        let budget = per_result_budget.min(remaining_total);
+        let mut used = base_bytes;
+
+        if let Some(sql) = summary.sql.as_ref() {
+            if used + sql.len() <= budget {
+                used += sql.len();
+            } else {
+                summary.sql = None;
+            }
+        }
+
+        let mut kept_columns = Vec::new();
+        for column in summary.columns.drain(..) {
+            let cost = column.len() + 4;
+            if used + cost <= budget {
+                used += cost;
+                kept_columns.push(column);
+            } else {
+                summary.columns_truncated = true;
+            }
+        }
+        summary.columns = kept_columns;
+        total_bytes = total_bytes.saturating_add(used);
+    }
+    summaries
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
