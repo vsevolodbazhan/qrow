@@ -12,12 +12,13 @@ pub(super) const MAX_MENTION_CANDIDATES: usize = 12;
 const MAX_MENTION_TEXT_BYTES: usize = 2 * 1024;
 const MAX_MENTION_LINEAGE_ITEMS: usize = 32;
 
-/// An active `@query` token immediately preceding the composer caret.
+/// An active `@query` token around the composer caret.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ActiveMention {
-    /// Byte range of `@query` in the composer text.
+    /// Full byte range of the `@token` to replace (extending past the caret to
+    /// the end of the current token so mid-token completion leaves no tail).
     pub range: Range<usize>,
-    /// Text after `@` up to the caret.
+    /// Text after `@` up to the caret, used to filter suggestions.
     pub query: String,
 }
 
@@ -50,12 +51,16 @@ impl ComposerMention {
     }
 }
 
-/// Detects an active `@query` token ending at `cursor` (byte offset).
+fn is_mention_terminator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | ')' | ']' | '}' | ',' | ';' | '?' | '!')
+}
+
+/// Detects an active `@query` token at `cursor` (byte offset).
 /// Returns `None` when the caret is not inside a mention token or when `@` is
 /// preceded by a word character (for example in an email address).
 pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMention> {
-    let end = text.floor_char_boundary(cursor.min(text.len()));
-    let prefix = &text[..end];
+    let caret = text.floor_char_boundary(cursor.min(text.len()));
+    let prefix = &text[..caret];
     let mut at_index = None;
     for (idx, ch) in prefix.char_indices().rev() {
         if ch == '@' {
@@ -74,8 +79,12 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
             return None;
         }
     }
+    let tail_len = text[caret..]
+        .char_indices()
+        .find(|&(_, ch)| is_mention_terminator(ch))
+        .map_or(text.len() - caret, |(idx, _)| idx);
     Some(ActiveMention {
-        range: at..end,
+        range: at..caret + tail_len,
         query: prefix[at + 1..].to_owned(),
     })
 }
@@ -125,12 +134,35 @@ fn format_tab_token(title: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ScopeFilter {
     All,
     Table,
     Dbt,
     Tab,
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_scope_prefix(raw: &str) -> (ScopeFilter, &str) {
+    if let Some(rest) = strip_ascii_prefix(raw, "dbt:") {
+        (ScopeFilter::Dbt, rest)
+    } else if let Some(rest) = strip_ascii_prefix(raw, "tab:") {
+        (ScopeFilter::Tab, rest)
+    } else if let Some(rest) = strip_ascii_prefix(raw, "table:") {
+        (ScopeFilter::Table, rest)
+    } else {
+        (ScopeFilter::All, raw)
+    }
 }
 
 fn match_score(needle: &str, primary: &str, secondary: &str) -> Option<u8> {
@@ -154,11 +186,20 @@ fn match_score(needle: &str, primary: &str, secondary: &str) -> Option<u8> {
     }
 }
 
+/// Resolves the connection profile owned by `thread_id` without leaking an
+/// unrelated active tab's connection into attached-unconnected or detached
+/// conversations.
 fn active_conversation_profile<'a>(qrow: &'a Qrow, thread_id: Option<&str>) -> Option<&'a Profile> {
-    let profile_id = thread_id
-        .and_then(|thread| qrow.thread_tab_index(thread))
-        .and_then(|index| qrow.tabs[index].saved.profile)
-        .or_else(|| qrow.active_profile())?;
+    let profile_id = match thread_id {
+        Some(thread) => {
+            if let Some(index) = qrow.thread_tab_index(thread) {
+                qrow.tabs[index].saved.profile?
+            } else {
+                qrow.assistant.conversation(thread)?.detached_profile?
+            }
+        }
+        None => qrow.active_profile()?,
+    };
     qrow.profiles
         .iter()
         .find(|profile| profile.id == profile_id)
@@ -170,21 +211,13 @@ pub(super) fn mention_candidates(
     thread_id: Option<&str>,
     query: &str,
 ) -> Vec<ComposerMention> {
-    let lower = query.to_ascii_lowercase();
-    let (scope, needle) = if let Some(rest) = lower.strip_prefix("dbt:") {
-        (ScopeFilter::Dbt, rest)
-    } else if let Some(rest) = lower.strip_prefix("tab:") {
-        (ScopeFilter::Tab, rest)
-    } else if let Some(rest) = lower.strip_prefix("table:") {
-        (ScopeFilter::Table, rest)
-    } else {
-        (ScopeFilter::All, lower.as_str())
-    };
+    let (scope, raw_needle) = parse_scope_prefix(query);
+    let needle = raw_needle.to_ascii_lowercase();
 
     let mut ranked: Vec<(u8, u8, String, ComposerMention)> = Vec::new();
     let profile = active_conversation_profile(qrow, thread_id);
 
-    // 1. Cached catalog tables and views on the active connection.
+    // 1. Cached catalog tables and views on the conversation's connection.
     if matches!(scope, ScopeFilter::All | ScopeFilter::Table)
         && let Some(profile) = profile
         && profile.catalog.browses()
@@ -200,7 +233,7 @@ pub(super) fn mention_candidates(
             };
             for (relation_name, relation) in relations {
                 let qualified = format!("{schema_name}.{relation_name}");
-                let Some(score) = match_score(needle, relation_name, &qualified) else {
+                let Some(score) = match_score(&needle, relation_name, &qualified) else {
                     continue;
                 };
                 let kind_label = match relation.kind {
@@ -229,7 +262,7 @@ pub(super) fn mention_candidates(
         }
     }
 
-    // 2. Loaded dbt models, sources, and seeds on the active connection.
+    // 2. Loaded dbt models, sources, seeds, and snapshots on the conversation's connection.
     if matches!(scope, ScopeFilter::All | ScopeFilter::Dbt)
         && let Some(profile) = profile
         && let Some(state) = profile.dbt.as_ref().and(qrow.dbt.state(profile.id))
@@ -243,8 +276,8 @@ pub(super) fn mention_candidates(
         }
         for entry in project.index.entries() {
             let relation = project.relation(entry).unwrap_or_default();
-            let Some(score) = match_score(needle, &entry.name, &relation)
-                .or_else(|| match_score(needle, &entry.unique_id, &relation))
+            let Some(score) = match_score(&needle, &entry.name, &relation)
+                .or_else(|| match_score(&needle, &entry.unique_id, &relation))
             else {
                 continue;
             };
@@ -290,7 +323,7 @@ pub(super) fn mention_candidates(
                     }
                 })
                 .unwrap_or("No connection");
-            let Some(score) = match_score(needle, &tab.saved.title, connection) else {
+            let Some(score) = match_score(&needle, &tab.saved.title, connection) else {
                 continue;
             };
             ranked.push((
@@ -315,8 +348,13 @@ pub(super) fn mention_candidates(
     ranked.into_iter().map(|(_, _, _, item)| item).collect()
 }
 
-/// Extracts manually typed `@...` tokens from a message so mentions still
-/// resolve even when the user typed the token directly without using the popup.
+/// One parsed `@...` token span in message text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ParsedSpan {
+    raw_token: String,
+    token: ParsedToken,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ParsedToken {
     Dbt(String),
@@ -324,7 +362,7 @@ enum ParsedToken {
     Table(String),
 }
 
-fn parse_inline_mentions(text: &str) -> Vec<ParsedToken> {
+fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -347,14 +385,8 @@ fn parse_inline_mentions(text: &str) -> Vec<ParsedToken> {
             break;
         }
         let rest = &text[start..];
-        let (kind, after_prefix) = if let Some(s) = rest.strip_prefix("dbt:") {
-            (0u8, s)
-        } else if let Some(s) = rest.strip_prefix("tab:") {
-            (1u8, s)
-        } else {
-            (2u8, rest)
-        };
-        let (raw_value, consumed_after_prefix) =
+        let (scope, after_prefix) = parse_scope_prefix(rest);
+        let (raw_value, consumed_after_prefix, trimmed_end_offset) =
             if let Some(quoted) = after_prefix.strip_prefix('"') {
                 let mut value = String::new();
                 let mut escaped = false;
@@ -373,7 +405,8 @@ fn parse_inline_mentions(text: &str) -> Vec<ParsedToken> {
                     }
                 }
                 if let Some(end_idx) = end_idx {
-                    (value, 1 + end_idx + 1)
+                    let consumed = 1 + end_idx + 1;
+                    (value, consumed, consumed)
                 } else {
                     i = start;
                     continue;
@@ -381,21 +414,22 @@ fn parse_inline_mentions(text: &str) -> Vec<ParsedToken> {
             } else {
                 let end_idx = after_prefix
                     .char_indices()
-                    .find(|&(_, ch)| {
-                        ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | ',' | ';' | '?' | '!')
-                    })
+                    .find(|&(_, ch)| is_mention_terminator(ch))
                     .map_or(after_prefix.len(), |(idx, _)| idx);
                 let value = after_prefix[..end_idx].trim_end_matches('.');
-                (value.to_owned(), end_idx)
+                (value.to_owned(), end_idx, value.len())
             };
-        if !raw_value.is_empty() {
-            match kind {
-                0 => out.push(ParsedToken::Dbt(raw_value)),
-                1 => out.push(ParsedToken::Tab(raw_value)),
-                _ => out.push(ParsedToken::Table(raw_value)),
-            }
-        }
         let prefix_len = rest.len() - after_prefix.len();
+        if !raw_value.is_empty() {
+            let raw_end = start + prefix_len + trimmed_end_offset;
+            let raw_token = text[i..raw_end].to_owned();
+            let token = match scope {
+                ScopeFilter::Dbt => ParsedToken::Dbt(raw_value),
+                ScopeFilter::Tab => ParsedToken::Tab(raw_value),
+                ScopeFilter::All | ScopeFilter::Table => ParsedToken::Table(raw_value),
+            };
+            out.push(ParsedSpan { raw_token, token });
+        }
         i = start + prefix_len + consumed_after_prefix;
     }
     out
@@ -409,6 +443,27 @@ fn cut_text(text: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}…", &text[..end]), true)
 }
 
+fn resolve_table_name<'a>(
+    catalog: &'a crate::catalog::Catalog,
+    settings: &crate::model::CatalogSettings,
+    default_schema: &str,
+    raw: &str,
+) -> Option<(&'a str, &'a str, &'a crate::catalog::Relation)> {
+    // Try every dot split so dotted schema names (e.g. `catalog.schema.table`)
+    // resolve unambiguously against the cached catalog.
+    for (dot, _) in raw.match_indices('.') {
+        let schema = &raw[..dot];
+        let relation = &raw[dot + 1..];
+        if !schema.is_empty()
+            && !relation.is_empty()
+            && let Some(found) = find_visible_relation(catalog, settings, schema, relation)
+        {
+            return Some(found);
+        }
+    }
+    find_visible_relation(catalog, settings, default_schema, raw)
+}
+
 /// Resolves mentions present in `message_text` (from recorded popup picks and
 /// any manually typed `@...` tokens) into a bounded [`MentionedContext`].
 pub(super) fn resolve_mentions(
@@ -418,12 +473,27 @@ pub(super) fn resolve_mentions(
     recorded: &[ComposerMention],
     cx: &App,
 ) -> Option<MentionedContext> {
+    let parsed_spans = parse_inline_mentions(message_text);
+    if parsed_spans.is_empty() {
+        return None;
+    }
+
     let mut kinds: Vec<MentionKind> = Vec::new();
     let mut seen: std::collections::HashSet<MentionKind> = std::collections::HashSet::new();
+    let mut covered = vec![false; parsed_spans.len()];
 
-    for mention in recorded {
-        if message_text.contains(&mention.token) && seen.insert(mention.kind.clone()) {
-            kinds.push(mention.kind.clone());
+    // Match recorded popup picks strictly against exact parsed token spans so
+    // edited tokens (e.g. `@tab:Sales` -> `@tab:Salesforce`) never match and
+    // duplicate-titled tabs never get double-resolved by title.
+    for (span_idx, span) in parsed_spans.iter().enumerate() {
+        if let Some(mention) = recorded
+            .iter()
+            .find(|mention| mention.token == span.raw_token)
+        {
+            covered[span_idx] = true;
+            if seen.insert(mention.kind.clone()) {
+                kinds.push(mention.kind.clone());
+            }
         }
     }
 
@@ -438,27 +508,21 @@ pub(super) fn resolve_mentions(
         qrow.dbt_project(profile, Some(state))
     });
 
-    // Also resolve manually typed `@...` tokens not already captured via popup.
-    for parsed in parse_inline_mentions(message_text) {
-        let resolved = match parsed {
+    // Resolve uncovered manually typed `@...` tokens.
+    for (span_idx, span) in parsed_spans.into_iter().enumerate() {
+        if covered[span_idx] {
+            continue;
+        }
+        let resolved = match span.token {
             ParsedToken::Table(raw) => catalog.and_then(|catalog| {
                 let settings = catalog_settings.as_ref()?;
-                if let Some((schema, relation)) = raw.split_once('.') {
-                    find_visible_relation(catalog, settings, schema, relation).map(|(s, r, _)| {
-                        MentionKind::Table {
-                            schema: s.to_owned(),
-                            relation: r.to_owned(),
-                        }
-                    })
-                } else {
-                    let default_schema = profile.map_or("", Profile::default_schema);
-                    find_visible_relation(catalog, settings, default_schema, &raw).map(
-                        |(s, r, _)| MentionKind::Table {
-                            schema: s.to_owned(),
-                            relation: r.to_owned(),
-                        },
-                    )
-                }
+                let default_schema = profile.map_or("", Profile::default_schema);
+                resolve_table_name(catalog, settings, default_schema, &raw).map(|(s, r, _)| {
+                    MentionKind::Table {
+                        schema: s.to_owned(),
+                        relation: r.to_owned(),
+                    }
+                })
             }),
             ParsedToken::Dbt(raw) => dbt_project.as_ref().and_then(|project| {
                 let pos = project.resolve(&raw).ok()?;
@@ -468,14 +532,22 @@ pub(super) fn resolve_mentions(
                     name: entry.name.to_string(),
                 })
             }),
-            ParsedToken::Tab(raw) => qrow
-                .tabs
-                .iter()
-                .find(|tab| tab.saved.title.eq_ignore_ascii_case(&raw))
-                .map(|tab| MentionKind::Tab {
-                    tab_id: tab.saved.id,
-                    title: tab.saved.title.clone(),
-                }),
+            ParsedToken::Tab(raw) => {
+                // Only resolve manually typed tab titles when the title uniquely
+                // identifies a single open tab so duplicate titles cannot attach
+                // SQL from the wrong connection.
+                let mut matches = qrow
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.saved.title.eq_ignore_ascii_case(&raw));
+                match (matches.next(), matches.next()) {
+                    (Some(tab), None) => Some(MentionKind::Tab {
+                        tab_id: tab.saved.id,
+                        title: tab.saved.title.clone(),
+                    }),
+                    _ => None,
+                }
+            }
         };
         if let Some(kind) = resolved
             && seen.insert(kind.clone())
@@ -674,9 +746,12 @@ fn find_visible_relation<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{Catalog, Relation, Schema};
+    use crate::model::CatalogSettings;
+    use std::sync::Arc;
 
     #[::core::prelude::v1::test]
-    fn active_mention_query_detects_tokens_and_ignores_emails() {
+    fn active_mention_query_detects_tokens_extends_mid_token_and_ignores_emails() {
         assert_eq!(
             active_mention_query("@ord", 4),
             Some(ActiveMention {
@@ -709,29 +784,84 @@ mod tests {
         assert_eq!(active_mention_query("@public.orders ", 15), None);
         // Email address does not trigger a mention popup.
         assert_eq!(active_mention_query("user@example.com", 16), None);
-        // Caret inside a word mid-sentence works on that token.
+        // Mid-token caret filters by prefix up to caret but replaces the whole token.
         assert_eq!(
-            active_mention_query("Join @pub with users", 9),
+            active_mention_query("Join @public.ord_tail with users", 16),
             Some(ActiveMention {
-                range: 5..9,
-                query: "pub".into(),
+                range: 5..21,
+                query: "public.ord".into(),
             })
         );
     }
 
     #[::core::prelude::v1::test]
-    fn parse_inline_mentions_handles_tables_dbt_and_quoted_tabs() {
+    fn parse_inline_mentions_handles_case_insensitive_prefixes_and_boundaries() {
         let parsed = parse_inline_mentions(
-            "Compare @public.orders with @dbt:mart_orders and @tab:\"Monthly Sales\" (not a@b.com).",
+            "Compare @table:public.orders with @DBT:mart_orders and @TAB:\"Monthly Sales\" (not a@b.com).",
         );
         assert_eq!(
             parsed,
             vec![
-                ParsedToken::Table("public.orders".into()),
-                ParsedToken::Dbt("mart_orders".into()),
-                ParsedToken::Tab("Monthly Sales".into()),
+                ParsedSpan {
+                    raw_token: "@table:public.orders".into(),
+                    token: ParsedToken::Table("public.orders".into()),
+                },
+                ParsedSpan {
+                    raw_token: "@DBT:mart_orders".into(),
+                    token: ParsedToken::Dbt("mart_orders".into()),
+                },
+                ParsedSpan {
+                    raw_token: "@TAB:\"Monthly Sales\"".into(),
+                    token: ParsedToken::Tab("Monthly Sales".into()),
+                },
             ]
         );
+        // Edited token `@tab:Salesforce` does not produce raw_token `@tab:Sales`.
+        let edited = parse_inline_mentions("Check @tab:Salesforce and contact@public.analytics.io");
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].raw_token, "@tab:Salesforce");
+    }
+
+    #[::core::prelude::v1::test]
+    fn resolve_table_name_supports_dotted_schemas_and_respects_visibility() {
+        let mut catalog = Catalog::empty(Uuid::new_v4(), None);
+        let mut relations = BTreeMap::new();
+        relations.insert(
+            "orders".into(),
+            Arc::new(Relation {
+                kind: RelationKind::Table,
+                comment: None,
+                fetched_at: None,
+                error: None,
+                error_member: None,
+                error_id: None,
+                columns: None,
+            }),
+        );
+        catalog.schemas.insert(
+            "prod.analytics".into(),
+            Arc::new(Schema {
+                relations: Some(relations.clone()),
+                ..Schema::default()
+            }),
+        );
+        catalog.schemas.insert(
+            "secret".into(),
+            Arc::new(Schema {
+                relations: Some(relations),
+                ..Schema::default()
+            }),
+        );
+        let settings = CatalogSettings {
+            exclude: vec!["secret".into()],
+            ..CatalogSettings::default()
+        };
+
+        let found = resolve_table_name(&catalog, &settings, "", "prod.analytics.orders")
+            .expect("dotted schema should resolve");
+        assert_eq!(found.0, "prod.analytics");
+        assert_eq!(found.1, "orders");
+        assert!(resolve_table_name(&catalog, &settings, "", "secret.orders").is_none());
     }
 
     #[::core::prelude::v1::test]

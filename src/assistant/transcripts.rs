@@ -125,6 +125,9 @@ pub struct StoredEntry {
     /// Optional structured view for SQL edits, SQL runs, and web searches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<StoredToolDetail>,
+    /// Exact user prompt bound to a failed turn's error entry for Retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_prompt: Option<String>,
 }
 
 /// A saved conversation: its entries, oldest first, and the harness cursor
@@ -499,6 +502,7 @@ mod tests {
             tool: None,
             detail: None,
             structured: None,
+            retry_prompt: None,
         }
     }
 

@@ -828,7 +828,7 @@ impl Qrow {
         Ok(result)
     }
 
-    fn tool_read_sql(&mut self, call: &ToolCall, cx: &App) -> Result<ToolResult, ToolResult> {
+    fn tool_read_sql(&self, call: &ToolCall, cx: &App) -> Result<ToolResult, ToolResult> {
         let mut args: SqlPageInput = parse(call.arguments.clone())?;
         version(args.version)?;
         args.tab_id = self.tool_tab_id(call, args.tab_id);
@@ -988,13 +988,14 @@ impl Qrow {
         args.tab_id = tab.saved.id;
         args.connection_id = tab.saved.profile;
         let sql = tab.input.read(cx).value().to_string();
+        let selected = tab.input.read(cx).selected_range();
         let document = EditorDocument {
             database_type: self.tab_database_type(tab.saved.profile),
             tab_id: tab.saved.id,
             connection_id: tab.saved.profile,
             revision: tab.revision,
             sql: &sql,
-            selected_range: None,
+            selected_range: (!selected.is_empty()).then_some(selected),
             busy: tab.busy,
             sql_style: self.settings.sql_style(),
         };

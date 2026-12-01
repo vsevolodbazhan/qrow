@@ -437,8 +437,13 @@ impl MentionedContext {
             return Some(self);
         }
         self.truncated = true;
+        const MIN_TRIM_BYTES: usize = 256;
+        let ellipsis_len = '…'.len_utf8();
         // Phase 1: shrink verbose fields (table columns, dbt columns/descriptions, tab SQL).
-        while encoded_len(&self) > max_bytes {
+        for _ in 0..64 {
+            if encoded_len(&self) <= max_bytes {
+                break;
+            }
             let mut shrank = false;
             for table in &mut self.tables {
                 if !table.columns.is_empty() {
@@ -454,26 +459,34 @@ impl MentionedContext {
                     model.columns.truncate(keep);
                     model.columns_truncated = true;
                     shrank = true;
-                } else if model
-                    .description
-                    .as_ref()
-                    .is_some_and(|desc| desc.len() > 256)
-                    && let Some(desc) = &mut model.description
+                } else if let Some(desc) = &mut model.description
+                    && desc.len() > MIN_TRIM_BYTES
                 {
-                    let end = desc.floor_char_boundary(256);
+                    let prev_len = desc.len();
+                    let target = (prev_len / 2)
+                        .max(MIN_TRIM_BYTES)
+                        .saturating_sub(ellipsis_len);
+                    let end = desc.floor_char_boundary(target);
                     desc.truncate(end);
                     desc.push('…');
-                    shrank = true;
+                    if desc.len() < prev_len {
+                        shrank = true;
+                    }
                 }
             }
             for tab in &mut self.tabs {
-                if tab.sql.len() > 256 {
-                    let target = (tab.sql.len() / 2).max(256);
+                if tab.sql.len() > MIN_TRIM_BYTES {
+                    let prev_len = tab.sql.len();
+                    let target = (prev_len / 2)
+                        .max(MIN_TRIM_BYTES)
+                        .saturating_sub(ellipsis_len);
                     let end = tab.sql.floor_char_boundary(target);
                     tab.sql.truncate(end);
                     tab.sql.push('…');
                     tab.sql_truncated = true;
-                    shrank = true;
+                    if tab.sql.len() < prev_len {
+                        shrank = true;
+                    }
                 }
             }
             if !shrank {
@@ -935,10 +948,10 @@ impl ToolBroker {
             ));
         }
         let target = self.target.as_ref().expect("validated action target");
-        if request.statement_range.is_none() && document.selected_range != target.selected_range {
+        if document.selected_range != target.selected_range {
             return Err(ToolError::new(
                 ToolErrorCode::StaleTarget,
-                "The editor selection changed. Call tab-read-sql or workspace-read-context and pass an explicit statement_range to retry.",
+                "The editor selection changed. Call workspace-read-context to refresh the target and retry.",
             )
             .with_editor_state(document.revision, document.selected_range.clone()));
         }

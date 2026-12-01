@@ -309,6 +309,7 @@ impl Qrow {
                     &id,
                     first.text.clone(),
                     first.mentions.clone(),
+                    false,
                     cx,
                 ) {
                     if let Some(fork) = pending_fork {
@@ -324,7 +325,12 @@ impl Qrow {
                 } else if let Some(fork) = pending_fork {
                     // Keep the fork provisional until TurnStarted confirms the
                     // harness accepted the first turn.
-                    self.thread_run_mut(&id).pending_fork_restore = Some((first.tab_id, fork));
+                    self.thread_run_mut(&id).pending_fork_restore = Some(PendingForkRestore {
+                        tab_id: first.tab_id,
+                        fork,
+                        mode: first.mode,
+                        mentions: first.mentions,
+                    });
                 }
                 if self.displayed_thread().as_deref() == Some(id.as_str()) {
                     self.scroll_assistant_to_bottom(cx);
@@ -418,7 +424,11 @@ impl Qrow {
                 self.acknowledge_notes(&thread_id, true, cx);
             }
             AssistantServiceEvent::TurnStarted { thread_id, turn } => {
-                let started_prompt = self.thread_run_mut(&thread_id).sent_messages.pop_front();
+                let started_prompt = self
+                    .thread_run_mut(&thread_id)
+                    .sent_messages
+                    .pop_front()
+                    .map(|msg| msg.text);
                 self.acknowledge_notes(&thread_id, true, cx);
                 self.assistant_state.unstarted_threads.remove(&thread_id);
                 let starting = self.thread_run_mut(&thread_id).starting_entry.take();
@@ -800,18 +810,10 @@ impl Qrow {
                     // the notes again.
                     self.acknowledge_notes(thread, false, cx);
                     if operation == Operation::Start
-                        && let Some((tab_id, fork)) =
+                        && let Some(restore) =
                             self.thread_run_mut(thread).pending_fork_restore.take()
                     {
-                        self.assistant_state.transcripts.remove(thread);
-                        self.assistant_state.unstarted_threads.remove(thread);
-                        self.assistant_state.runs.remove(thread);
-                        self.assistant
-                            .conversations
-                            .retain(|conversation| conversation.thread_id != *thread);
-                        if self.tabs.iter().any(|tab| tab.saved.id == tab_id) {
-                            self.assistant_state.pending_forks.insert(tab_id, fork);
-                        }
+                        self.rollback_provisional_fork(thread, restore, window, cx);
                         self.assistant_state.notice = Some(AssistantNotice::error(error.clone()));
                         self.changed(cx);
                         restored_pending_fork = true;

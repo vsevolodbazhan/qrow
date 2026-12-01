@@ -87,6 +87,7 @@ impl TranscriptEntry {
             }),
             detail: self.detail.clone(),
             structured: self.structured.clone(),
+            retry_prompt: self.retry_prompt().map(str::to_owned),
         }
     }
 
@@ -113,6 +114,9 @@ impl TranscriptEntry {
         entry.id = stored.id;
         entry.detail = stored.detail;
         entry.structured = stored.structured;
+        if let Some(prompt) = stored.retry_prompt {
+            entry = entry.with_retry_prompt(Some(prompt));
+        }
         entry
     }
 }

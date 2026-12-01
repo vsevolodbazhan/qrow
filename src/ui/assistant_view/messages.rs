@@ -35,9 +35,11 @@ impl Qrow {
         if let Some(thread_id) = self.displayed_thread() {
             let sent = if self.assistant_state.browsed_thread.as_deref() == Some(thread_id.as_str())
             {
-                self.send_detached_assistant_message(&thread_id, text, mentions, true, window, cx)
+                self.send_detached_assistant_message(
+                    &thread_id, text, mentions, true, false, window, cx,
+                )
             } else {
-                self.send_assistant_message_with_mentions(&thread_id, text, mentions, cx)
+                self.send_assistant_message_with_mentions(&thread_id, text, mentions, false, cx)
             };
             if !sent {
                 return;
@@ -94,9 +96,17 @@ impl Qrow {
             return;
         }
         let sent = if self.assistant_state.browsed_thread.as_deref() == Some(thread_id) {
-            self.send_detached_assistant_message(thread_id, text, Vec::new(), false, window, cx)
+            self.send_detached_assistant_message(
+                thread_id,
+                text,
+                Vec::new(),
+                false,
+                true,
+                window,
+                cx,
+            )
         } else {
-            self.send_assistant_message_with_mentions(thread_id, text, Vec::new(), cx)
+            self.send_assistant_message_with_mentions(thread_id, text, Vec::new(), true, cx)
         };
         if sent {
             self.scroll_assistant_to_bottom(cx);
@@ -106,12 +116,14 @@ impl Qrow {
 
     /// Gives a closed conversation a new query tab only when its next message
     /// can start. A rejected message leaves the conversation detached.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_detached_assistant_message(
         &mut self,
         thread_id: &str,
         text: String,
         mentions: Vec<ComposerMention>,
         clear_composer: bool,
+        is_retry: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -149,7 +161,7 @@ impl Qrow {
             conversation.detached_profile = None;
             conversation.title_follows_conversation = true;
         }
-        if !self.send_assistant_message_with_mentions(thread_id, text, mentions, cx) {
+        if !self.send_assistant_message_with_mentions(thread_id, text, mentions, is_retry, cx) {
             if let Some(conversation) = self.assistant.conversation_mut(thread_id) {
                 conversation.tab_id = None;
                 conversation.detached_profile = previous_profile;
@@ -195,13 +207,14 @@ impl Qrow {
         thread_id: &str,
         text: String,
         mentions: Vec<ComposerMention>,
+        is_retry: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
-            .thread_run(thread_id)
-            .is_some_and(|run| run.active_turn.is_some())
-            && !self.harness_features().steer
-        {
+        let should_queue = self.thread_run(thread_id).is_some_and(|run| {
+            (run.active_turn.is_some() && !self.harness_features().steer)
+                || (run.pending_fork_restore.is_some() && !run.sent_messages.is_empty())
+        });
+        if should_queue {
             let entry = TranscriptEntry::new(Speaker::User, text.clone(), None)
                 .appearing(cx.background_executor().now());
             let run = self.thread_run_mut(thread_id);
@@ -219,7 +232,7 @@ impl Qrow {
             self.schedule_transcript_save(cx);
             return true;
         }
-        self.start_assistant_message(thread_id, text, mentions, true, cx)
+        self.start_assistant_message(thread_id, text, mentions, true, is_retry, cx)
     }
 
     /// Sends the oldest message that waited for the end of a turn. A message
@@ -240,6 +253,7 @@ impl Qrow {
             thread_id,
             message.text.clone(),
             message.mentions.clone(),
+            false,
             false,
             cx,
         ) {
@@ -269,15 +283,20 @@ impl Qrow {
         if queued.is_empty() {
             return;
         }
-        for message in &queued {
+        let target = self.conversation_target(thread_id);
+        let mut texts = Vec::with_capacity(queued.len());
+        for message in queued {
             self.remove_queued_entry(thread_id, message.entry);
+            if !message.mentions.is_empty() {
+                self.assistant_state
+                    .draft_mentions
+                    .entry(target.clone())
+                    .or_default()
+                    .extend(message.mentions);
+            }
+            texts.push(message.text);
         }
-        let text = queued
-            .into_iter()
-            .map(|message| message.text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.restore_draft(self.conversation_target(thread_id), text, window, cx);
+        self.restore_draft(target, texts.join("\n"), window, cx);
     }
 
     fn remove_queued_entry(&mut self, thread_id: &str, id: Uuid) {
@@ -307,6 +326,7 @@ impl Qrow {
         text: String,
         mentions: Vec<ComposerMention>,
         show: bool,
+        is_retry: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         // The catalog tools read the cache of the tab connection. Load it now,
@@ -356,7 +376,10 @@ impl Qrow {
         run.target = new_target;
         run.unread = None;
         run.pending_reply = true;
-        run.sent_messages.push_back(text.clone());
+        run.sent_messages.push_back(SentMessage {
+            text: text.clone(),
+            is_retry,
+        });
         run.pending_notes.push_back(sent_notes);
         let replaced = run
             .pending_query

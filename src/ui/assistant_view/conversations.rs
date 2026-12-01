@@ -185,6 +185,63 @@ impl Qrow {
         self.assistant_state.pending_forks.remove(&tab_id);
     }
 
+    /// Rolls back a provisional fork whose first `Start` failed or disconnected
+    /// before `TurnStarted`, restoring its fork state, SQL execution mode,
+    /// mentions, and any remaining unsent prompts without leaving an orphaned
+    /// transcript file on disk.
+    pub(super) fn rollback_provisional_fork(
+        &mut self,
+        thread_id: &str,
+        restore: PendingForkRestore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let extra_sent: Vec<String> = self
+            .assistant_state
+            .runs
+            .get_mut(thread_id)
+            .map(|run| {
+                run.sent_messages
+                    .drain(..)
+                    .filter(|msg| !msg.is_retry)
+                    .map(|msg| msg.text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.delete_local_transcript(thread_id);
+        self.assistant_state.loaded_threads.remove(thread_id);
+        self.assistant_state.local.remove(thread_id);
+        self.assistant_state.transcripts.remove(thread_id);
+        self.assistant_state.unstarted_threads.remove(thread_id);
+        self.assistant_state.runs.remove(thread_id);
+        self.assistant
+            .conversations
+            .retain(|conversation| conversation.thread_id != thread_id);
+        if self.tabs.iter().any(|tab| tab.saved.id == restore.tab_id) {
+            self.assistant_state
+                .pending_forks
+                .insert(restore.tab_id, restore.fork);
+            self.assistant_state
+                .draft_modes
+                .insert(restore.tab_id, restore.mode);
+            if !restore.mentions.is_empty() {
+                self.assistant_state
+                    .draft_mentions
+                    .entry(ComposerTarget::Tab(restore.tab_id))
+                    .or_default()
+                    .extend(restore.mentions);
+            }
+            if !extra_sent.is_empty() {
+                self.restore_draft(
+                    ComposerTarget::Tab(restore.tab_id),
+                    extra_sent.join("\n"),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     /// Ends the live state of all conversations after Codex stops. A first
     /// message returns to the draft of its tab.
     pub(in crate::ui) fn reset_assistant_runs(
@@ -193,7 +250,12 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) {
         let mut searches = Vec::new();
-        let mut restore_forks: Vec<(String, Uuid, PendingFork, Option<String>)> = Vec::new();
+        let mut restore_forks: Vec<(
+            String,
+            PendingForkRestore,
+            Vec<String>,
+            Vec<ComposerMention>,
+        )> = Vec::new();
         for (thread_id, run) in &mut self.assistant_state.runs {
             // Codex may not have the tool results of an active turn, with
             // their notes.
@@ -202,9 +264,19 @@ impl Qrow {
             {
                 conversation.sent_notes = Some(crate::assistant::notes::unknown());
             }
-            if let Some((tab_id, fork)) = run.pending_fork_restore.take() {
-                let pending_text = run.sent_messages.pop_front();
-                restore_forks.push((thread_id.clone(), tab_id, fork, pending_text));
+            if let Some(restore) = run.pending_fork_restore.take() {
+                let mut texts: Vec<String> = run
+                    .sent_messages
+                    .drain(..)
+                    .filter(|msg| !msg.is_retry)
+                    .map(|msg| msg.text)
+                    .collect();
+                let mut mentions = Vec::new();
+                for queued in run.queued_messages.drain(..) {
+                    texts.push(queued.text);
+                    mentions.extend(queued.mentions);
+                }
+                restore_forks.push((thread_id.clone(), restore, texts, mentions));
             }
             run.active_turn = None;
             run.active_turn_prompt = None;
@@ -220,18 +292,17 @@ impl Qrow {
             run.web_search_turn = None;
             searches.push((thread_id.clone(), std::mem::take(&mut run.web_searches)));
         }
-        for (thread_id, tab_id, fork, pending_text) in restore_forks {
-            self.assistant_state.transcripts.remove(&thread_id);
-            self.assistant_state.unstarted_threads.remove(&thread_id);
-            self.assistant_state.runs.remove(&thread_id);
-            self.assistant
-                .conversations
-                .retain(|conversation| conversation.thread_id != thread_id);
-            if self.tabs.iter().any(|tab| tab.saved.id == tab_id) {
-                self.assistant_state.pending_forks.insert(tab_id, fork);
-                if let Some(text) = pending_text {
-                    self.restore_draft(ComposerTarget::Tab(tab_id), text, window, cx);
-                }
+        for (thread_id, mut restore, pending_texts, queued_mentions) in restore_forks {
+            restore.mentions.extend(queued_mentions);
+            let tab_id = restore.tab_id;
+            self.rollback_provisional_fork(&thread_id, restore, window, cx);
+            if !pending_texts.is_empty() && self.tabs.iter().any(|tab| tab.saved.id == tab_id) {
+                self.restore_draft(
+                    ComposerTarget::Tab(tab_id),
+                    pending_texts.join("\n"),
+                    window,
+                    cx,
+                );
             }
         }
         for (thread_id, cards) in searches {
@@ -312,18 +383,20 @@ impl Qrow {
         let run = self.thread_run_mut(thread_id);
         // A queued message names its entry.
         let starting = run.starting_entry.take();
-        let Some(text) = run.sent_messages.pop_front() else {
+        let Some(sent) = run.sent_messages.pop_front() else {
             return;
         };
         if let Some(entries) = self.assistant_state.transcripts.get_mut(thread_id)
             && let Some(position) = entries.iter().rposition(|entry| match starting {
                 Some(id) => entry.id == id,
-                None => entry.speaker == Speaker::User && *entry.text() == text,
+                None => entry.speaker == Speaker::User && *entry.text() == sent.text,
             })
         {
             entries.remove(position);
         }
-        self.restore_draft(self.conversation_target(thread_id), text, window, cx);
+        if !sent.is_retry {
+            self.restore_draft(self.conversation_target(thread_id), sent.text, window, cx);
+        }
     }
 
     pub(super) fn load_older_assistant_messages(&mut self, cx: &mut Context<Self>) {

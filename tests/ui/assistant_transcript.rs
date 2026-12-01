@@ -878,6 +878,8 @@ fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext
             .next()
             .expect("assistant reply entry should exist")
     });
+    // Hover the assistant reply to reveal its message actions, then copy its raw Markdown.
+    app.hover_labelled(cx, "Assistant: Recovered on retry");
     app.click(
         cx,
         ElementId::Name(format!("assistant-msg-copy-{reply_id}").into()),
@@ -891,6 +893,7 @@ fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext
 
     // Fork from the assistant reply opens a new tab with copied SQL and
     // prior transcript prefix, and sends prior_conversation_prefix once.
+    app.hover_labelled(cx, "Assistant: Recovered on retry");
     app.click(
         cx,
         ElementId::Name(format!("assistant-msg-fork-{reply_id}").into()),
@@ -929,8 +932,19 @@ fn composer_at_mentions_popup_and_context_injection(cx: &mut TestAppContext) {
     let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
     app.open_assistant(cx);
 
-    // Typing `@tab:Rev` opens the mention popup.
-    app.type_message(cx, "Report mentioned items @tab:Rev");
+    // Typing `@tab:` opens the mention popup with both open tabs.
+    app.type_message(cx, "Report mentioned items @tab:");
+    app.wait_for(cx, "assistant-mention-popup");
+
+    // Blurring the composer hides the popup; refocusing restores it.
+    app.click(cx, "sql-editor");
+    app.wait_until(
+        cx,
+        "mention popup hidden on blur",
+        REPLY_TIMEOUT,
+        |window, _| label(window, "assistant-mention-popup").is_none(),
+    );
+    app.click(cx, "assistant-composer");
     app.wait_for(cx, "assistant-mention-popup");
 
     // Pressing Escape dismisses the popup while keeping focus in the composer.
@@ -940,18 +954,22 @@ fn composer_at_mentions_popup_and_context_injection(cx: &mut TestAppContext) {
     });
 
     // Continuing to type without re-focusing proves Escape kept focus in the
-    // composer and re-opens the popup; Enter accepts the suggestion instead of
-    // submitting the message.
+    // composer and re-opens the popup; Down selects Revenue Report, and Enter
+    // accepts the suggestion WITHOUT submitting the message.
     app.update(cx, |window, cx| {
-        gpui_kit::test::TestWindowExt::input(window, "enue", cx);
+        gpui_kit::test::TestWindowExt::input(window, "Rev", cx);
     });
     app.wait_for(cx, "assistant-mention-popup");
     app.press(cx, "enter");
     app.wait_until(
         cx,
-        "mention token inserted and popup closed",
+        "mention token inserted without sending",
         REPLY_TIMEOUT,
-        |window, _| label(window, "assistant-mention-popup").is_none(),
+        |window, _| {
+            label(window, "assistant-mention-popup").is_none()
+                && crate::support::assistant::composer_text(window).as_deref()
+                    == Some("Report mentioned items @tab:\"Revenue Report\" ")
+        },
     );
 
     // Pressing Enter again submits the message with `mentioned_items` attached.

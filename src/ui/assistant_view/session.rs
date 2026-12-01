@@ -117,9 +117,9 @@ pub(in crate::ui) struct ThreadRun {
     pub pending_query: Option<PendingQuery>,
     pub unread: Option<Unread>,
     pub loading_older: bool,
-    /// The texts of the sent messages that Codex has not started or steered
-    /// yet, oldest first. A failed send puts its text back in the message field.
-    pub sent_messages: VecDeque<String>,
+    /// The sent messages that Codex has not started or steered yet, oldest
+    /// first. A failed non-retry send puts its text back in the message field.
+    pub sent_messages: VecDeque<SentMessage>,
     /// The notes record of each message in `sent_messages`. The
     /// conversation keeps the record only when Codex takes the message.
     pub pending_notes: VecDeque<crate::model::SentNotes>,
@@ -147,7 +147,23 @@ pub(in crate::ui) struct ThreadRun {
     pub active_turn_prompt: Option<String>,
     /// Backup of a pending fork promoted on `Created` until `TurnStarted`
     /// confirms the harness accepted the first turn.
-    pub pending_fork_restore: Option<(Uuid, PendingFork)>,
+    pub pending_fork_restore: Option<PendingForkRestore>,
+}
+
+/// An in-flight message waiting for `TurnStarted` or `Steered`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::ui) struct SentMessage {
+    pub text: String,
+    pub is_retry: bool,
+}
+
+/// Full rollback snapshot for a provisional fork until `TurnStarted`.
+#[derive(Clone)]
+pub(in crate::ui) struct PendingForkRestore {
+    pub tab_id: Uuid,
+    pub fork: PendingFork,
+    pub mode: AssistantExecutionMode,
+    pub mentions: Vec<ComposerMention>,
 }
 
 /// A message that waits for the end of the running turn, with the

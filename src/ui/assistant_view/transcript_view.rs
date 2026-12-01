@@ -342,30 +342,41 @@ fn message_entry(
         "Message copied"
     };
     let is_error = entry.speaker == Speaker::Error;
+    let is_user = entry.speaker == Speaker::User;
+    let popover_bg = cx.theme().popover.opacity(0.94);
+    let border_color = cx.theme().border;
+    let style_action = move |button: Button| {
+        if is_error {
+            button
+        } else {
+            button
+                .bg(popover_bg)
+                .border_1()
+                .border_color(border_color)
+                .opacity(0.0)
+                .group_hover("assistant-msg", |style| style.opacity(1.0))
+                .focus_visible(|style| style.opacity(1.0))
+        }
+    };
     let actions = show_actions.then(|| {
         let retry_thread = shown.thread.clone();
         let fork_thread = shown.thread.clone();
         h_flex()
             .gap_1()
             .when(is_error, |row| row.pt_0p5())
-            .when(!is_error, |row| {
-                row.absolute()
-                    .top_0p5()
-                    .right_1()
-                    .px_0p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().popover.opacity(0.94))
-                    .opacity(0.0)
-                    .group_hover("assistant-msg", |style| style.opacity(1.0))
+            // User messages align right inside 80% width, leaving the left
+            // gutter free; assistant messages place actions at the bottom-right
+            // so top-right code block Copy buttons stay unobstructed.
+            .when(!is_error && is_user, |row| {
+                row.absolute().top_0p5().left_0()
             })
-            .child(
+            .when(!is_error && !is_user, |row| {
+                row.absolute().bottom_0p5().right_1()
+            })
+            .child(style_action(
                 Button::new(format!("assistant-msg-copy-{entry_id}"))
                     .ghost()
                     .xsmall()
-                    .tab_stop(is_error)
                     .icon(IconName::Copy)
                     .accessibility_label(copy_label)
                     .tooltip(copy_label)
@@ -382,13 +393,12 @@ fn message_entry(
                             cx,
                         );
                     }),
-            )
+            ))
             .when_some(retry_prompt.zip(retry_thread), |row, (prompt, thread)| {
-                row.child(
+                row.child(style_action(
                     Button::new(format!("assistant-msg-retry-{entry_id}"))
                         .ghost()
                         .xsmall()
-                        .tab_stop(is_error)
                         .icon(AssetIconName::RefreshCw)
                         .when(is_error, |btn| btn.label("Retry"))
                         .accessibility_label("Retry")
@@ -396,14 +406,13 @@ fn message_entry(
                         .on_click(on_qrow(handle, move |this, _, window, cx| {
                             this.retry_assistant_message(&thread, prompt.clone(), window, cx);
                         })),
-                )
+                ))
             })
             .when(can_fork, |row| {
-                row.child(
+                row.child(style_action(
                     Button::new(format!("assistant-msg-fork-{entry_id}"))
                         .ghost()
                         .xsmall()
-                        .tab_stop(false)
                         .icon(AssetIconName::GitBranch)
                         .accessibility_label("Fork conversation from here")
                         .tooltip("Fork conversation from here")
@@ -415,7 +424,7 @@ fn message_entry(
                                 cx,
                             );
                         })),
-                )
+                ))
             })
     });
     v_flex()

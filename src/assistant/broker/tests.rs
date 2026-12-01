@@ -1131,7 +1131,7 @@ fn stale_revision_and_selection_errors_include_live_editor_state() {
                 tab_id: tab,
                 connection_id: connection,
                 editor_revision: 5,
-                statement_range: None,
+                statement_range: Some(0..8),
             },
             &doc,
         )
@@ -1140,9 +1140,12 @@ fn stale_revision_and_selection_errors_include_live_editor_state() {
     assert_eq!(err.current_editor_revision, Some(5));
     assert_eq!(err.current_selected_range, Some(10..18));
 
-    // Retrying with the refreshed revision and an explicit statement_range
-    // succeeds cleanly and executes the exact selected statement.
-    let plan = broker
+    // After workspace-read-context refreshes the target selection, retrying
+    // with the updated revision and statement_range executes the selected SQL.
+    let mut refreshed_target = target(tab, connection);
+    refreshed_target.selected_range = err.current_selected_range.clone();
+    let refreshed_broker = ToolBroker::new(Some(refreshed_target));
+    let plan = refreshed_broker
         .plan_run(
             call(),
             &RunRequest {
@@ -1215,4 +1218,41 @@ fn mentioned_context_bounds_serialized_json_size() {
     let bounded = large.bound(1024).expect("should keep trimmed items");
     assert!(bounded.truncated);
     assert!(serde_json::to_vec(&bounded).unwrap().len() <= 1024);
+
+    // Regression (F1): when Phase 1 hits the 256-byte floor on descriptions and
+    // tab SQL and the payload is still over max_bytes, Phase 1 must terminate
+    // and fall through to Phase 2 (dropping trailing items) without hanging.
+    let phase2_fallback = MentionedContext {
+        tables: Vec::new(),
+        dbt_models: vec![MentionedDbtModel {
+            unique_id: "model.shop.orders".into(),
+            resource_type: "model".into(),
+            name: "orders".into(),
+            relation: Some("core.orders".into()),
+            materialized: Some("table".into()),
+            description: Some("D".repeat(400)),
+            tags: (0..20).map(|i| format!("tag_{i}")).collect(),
+            tests: Vec::new(),
+            parents: Vec::new(),
+            children: Vec::new(),
+            columns: Vec::new(),
+            columns_truncated: false,
+        }],
+        tabs: (0..10)
+            .map(|i| MentionedTab {
+                id: Uuid::new_v4(),
+                title: format!("Tab {i}"),
+                connection_name: Some("Warehouse".into()),
+                sql: "SELECT 1 ".repeat(60),
+                sql_truncated: false,
+            })
+            .collect(),
+        truncated: false,
+    };
+    let tight = phase2_fallback
+        .bound(900)
+        .expect("should terminate and drop trailing items");
+    assert!(tight.truncated);
+    assert!(serde_json::to_vec(&tight).unwrap().len() <= 900);
+    assert!(tight.tabs.len() < 10);
 }

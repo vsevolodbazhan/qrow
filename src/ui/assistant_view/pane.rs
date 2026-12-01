@@ -7,6 +7,7 @@
 //! to Qrow through [`on_qrow`].
 use super::*;
 use gpui_kit::base::{FocusableExt as _, TextSelection};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 
 /// The most rows of the message field in a window `height` high.
@@ -159,8 +160,13 @@ pub(in crate::ui) struct AssistantPane {
     label_widths: RefCell<HashMap<(String, SharedString, u32), Pixels>>,
     /// Selected row index in the `@` mention suggestion popover.
     mention_selected: usize,
+    /// Last active `@query` observed in the composer, used to reset selection
+    /// whenever the filter changes.
+    mention_last_query: Option<(Range<usize>, String)>,
     /// Active `@query` dismissed with `Esc`, kept suppressed until edited.
     mention_dismissed: Option<(Range<usize>, String)>,
+    /// Scroll handle keeping the keyboard-selected mention row visible.
+    mention_scroll: ScrollHandle,
     _subscriptions: [Subscription; 3],
 }
 
@@ -214,15 +220,16 @@ impl AssistantPane {
                 let text = composer.read(cx).value();
                 let cursor = composer.read(cx).cursor();
                 let active = active_mention_query(&text, cursor);
-                if let Some((dismissed_range, dismissed_query)) = &pane.mention_dismissed
-                    && active
-                        .as_ref()
-                        .is_none_or(|a| a.range != *dismissed_range || a.query != *dismissed_query)
-                {
-                    pane.mention_dismissed = None;
-                }
-                if active.is_none() {
+                let active_key = active
+                    .as_ref()
+                    .map(|active| (active.range.clone(), active.query.clone()));
+                if pane.mention_last_query != active_key {
+                    pane.mention_last_query = active_key.clone();
                     pane.mention_selected = 0;
+                    pane.mention_scroll.scroll_to_item(0);
+                }
+                if pane.mention_dismissed.is_some() && pane.mention_dismissed != active_key {
+                    pane.mention_dismissed = None;
                 }
                 cx.notify();
             }),
@@ -244,7 +251,9 @@ impl AssistantPane {
             layout_width: None,
             label_widths: RefCell::default(),
             mention_selected: 0,
+            mention_last_query: None,
             mention_dismissed: None,
+            mention_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -299,7 +308,9 @@ impl AssistantPane {
         self.message_views = MessageViews::default();
         self.order_shift = 0;
         self.mention_selected = 0;
+        self.mention_last_query = None;
         self.mention_dismissed = None;
+        self.mention_scroll.scroll_to_item(0);
         self.transcript.update(cx, |list, cx| list.reset(0, cx));
         cx.notify();
     }
@@ -308,8 +319,12 @@ impl AssistantPane {
         &self,
         qrow: &Qrow,
         displayed: Option<&str>,
+        window: &Window,
         cx: &App,
     ) -> Option<(ActiveMention, Vec<ComposerMention>)> {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            return None;
+        }
         let state = self.composer.read(cx);
         let text = state.value();
         let cursor = state.cursor();
@@ -323,6 +338,24 @@ impl AssistantPane {
         }
         let candidates = mention_candidates(qrow, displayed, &active.query);
         (!candidates.is_empty()).then_some((active, candidates))
+    }
+
+    fn current_mention_popup(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(ActiveMention, Vec<ComposerMention>)> {
+        let qrow_entity = self.qrow.upgrade()?;
+        let qrow = qrow_entity.read(cx);
+        let displayed = qrow.displayed_thread();
+        let other_harness = displayed
+            .as_deref()
+            .is_some_and(|thread| !qrow.conversation_runs(thread));
+        let signed_out = matches!(qrow.assistant_state.status, Status::SignInRequired);
+        if signed_out || other_harness {
+            return None;
+        }
+        self.active_mention(qrow, displayed.as_deref(), window, cx)
     }
 
     fn accept_mention(
@@ -351,7 +384,9 @@ impl AssistantPane {
             }
         });
         self.mention_selected = 0;
+        self.mention_last_query = None;
         self.mention_dismissed = None;
+        self.mention_scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -1124,7 +1159,7 @@ impl AssistantPane {
             })
             .child({
                 let mention_popup = (!signed_out && other_harness.is_none())
-                    .then(|| self.active_mention(qrow, displayed.as_deref(), cx))
+                    .then(|| self.active_mention(qrow, displayed.as_deref(), window, cx))
                     .flatten();
                 let selected_mention = mention_popup.as_ref().map_or(0, |(_, items)| {
                     self.mention_selected.min(items.len().saturating_sub(1))
@@ -1144,6 +1179,7 @@ impl AssistantPane {
                                 .test_support()
                                 .role(Role::ListBox)
                                 .aria_label("Mention suggestions")
+                                .track_scroll(&self.mention_scroll)
                                 .absolute()
                                 .bottom_full()
                                 .left_3()
@@ -1217,73 +1253,85 @@ impl AssistantPane {
                     })
                     .child(
                         // GPUI Kit's Textarea has no ID setter; tests find the
-                        // message field through its container.
+                        // message field through its container. Capture textarea
+                        // actions here so `@` popup keys take precedence over
+                        // caret movement, tab indentation, submit, and approval
+                        // cancellation.
                         div()
                             .id("assistant-composer")
                             .test_support()
                             .key_context("AssistantComposer")
-                            .capture_key_down(cx.listener(|pane, event: &KeyDownEvent, window, cx| {
-                                let m = &event.keystroke.modifiers;
-                                if m.control || m.platform || m.alt || m.function || m.shift {
-                                    return;
+                            .capture_action(cx.listener(|pane, _: &MoveDown, window, cx| {
+                                if let Some((_, candidates)) =
+                                    pane.current_mention_popup(window, cx)
+                                {
+                                    pane.mention_selected =
+                                        (pane.mention_selected + 1) % candidates.len();
+                                    pane.mention_scroll.scroll_to_item(pane.mention_selected);
+                                    cx.stop_propagation();
+                                    cx.notify();
                                 }
-                                let Some(qrow_entity) = pane.qrow.upgrade() else {
-                                    return;
-                                };
-                                let popup = {
-                                    let qrow = qrow_entity.read(cx);
-                                    let displayed = qrow.displayed_thread();
-                                    let other_harness = displayed
-                                        .as_deref()
-                                        .is_some_and(|thread| !qrow.conversation_runs(thread));
-                                    let signed_out = matches!(
-                                        qrow.assistant_state.status,
-                                        Status::SignInRequired
-                                    );
-                                    (!signed_out && !other_harness)
-                                        .then(|| pane.active_mention(qrow, displayed.as_deref(), cx))
-                                        .flatten()
-                                };
-                                let Some((active, candidates)) = popup else {
-                                    return;
-                                };
-                                match event.keystroke.key.as_str() {
-                                    "down" => {
-                                        pane.mention_selected =
-                                            (pane.mention_selected + 1) % candidates.len();
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                        cx.notify();
-                                    }
-                                    "up" => {
-                                        pane.mention_selected = pane
-                                            .mention_selected
-                                            .checked_sub(1)
-                                            .unwrap_or(candidates.len() - 1);
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                        cx.notify();
-                                    }
-                                    "enter" | "tab" => {
-                                        let idx = pane
-                                            .mention_selected
-                                            .min(candidates.len().saturating_sub(1));
-                                        let chosen = candidates[idx].clone();
-                                        pane.accept_mention(active.range, chosen, window, cx);
-                                        cx.stop_propagation();
-                                        window.prevent_default();
-                                    }
-                                    "escape" => {
+                            }))
+                            .capture_action(cx.listener(|pane, _: &MoveUp, window, cx| {
+                                if let Some((_, candidates)) =
+                                    pane.current_mention_popup(window, cx)
+                                {
+                                    pane.mention_selected = pane
+                                        .mention_selected
+                                        .checked_sub(1)
+                                        .unwrap_or(candidates.len() - 1);
+                                    pane.mention_scroll.scroll_to_item(pane.mention_selected);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, action: &Enter, window, cx| {
+                                if Enter::is_primary(action)
+                                    && let Some((active, candidates)) =
+                                        pane.current_mention_popup(window, cx)
+                                {
+                                    let idx = pane
+                                        .mention_selected
+                                        .min(candidates.len().saturating_sub(1));
+                                    let chosen = candidates[idx].clone();
+                                    pane.accept_mention(active.range, chosen, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, _: &IndentInline, window, cx| {
+                                if let Some((active, candidates)) =
+                                    pane.current_mention_popup(window, cx)
+                                {
+                                    let idx = pane
+                                        .mention_selected
+                                        .min(candidates.len().saturating_sub(1));
+                                    let chosen = candidates[idx].clone();
+                                    pane.accept_mention(active.range, chosen, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, _: &Escape, window, cx| {
+                                if let Some((active, _)) = pane.current_mention_popup(window, cx) {
+                                    pane.mention_dismissed =
+                                        Some((active.range, active.query));
+                                    pane.mention_selected = 0;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .capture_action(cx.listener(
+                                |pane, _: &CancelAssistantApproval, window, cx| {
+                                    if let Some((active, _)) =
+                                        pane.current_mention_popup(window, cx)
+                                    {
                                         pane.mention_dismissed =
                                             Some((active.range, active.query));
                                         pane.mention_selected = 0;
                                         cx.stop_propagation();
-                                        window.prevent_default();
                                         cx.notify();
                                     }
-                                    _ => {}
-                                }
-                            }))
+                                },
+                            ))
                             .child(
                                 Textarea::new(&self.composer)
                                     .smooth_caret(qrow.settings.assistant_smooth_caret)
