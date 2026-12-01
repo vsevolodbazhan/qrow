@@ -307,9 +307,9 @@ fn tab_mention_entries(
             }
         };
         let detail = if scoped_to_profile {
-            "tab".to_owned()
+            String::new()
         } else {
-            format!("tab · {connection}")
+            connection.to_owned()
         };
         entries.push((tab.saved.id, tab.saved.title.clone(), display_name, detail));
     }
@@ -413,14 +413,10 @@ pub(super) fn mention_candidates(
             let Some(relations) = schema.relations.as_ref() else {
                 continue;
             };
-            for (relation_name, relation) in relations {
+            for relation_name in relations.keys() {
                 let qualified = format!("{schema_name}.{relation_name}");
                 let Some(score) = match_score(&needle, relation_name, &qualified) else {
                     continue;
-                };
-                let detail = match relation.kind {
-                    RelationKind::Table => String::new(),
-                    RelationKind::View => "view".to_owned(),
                 };
                 ranked.push((
                     score,
@@ -429,7 +425,7 @@ pub(super) fn mention_candidates(
                     ComposerMention {
                         token: format_table_token(schema_name, relation_name),
                         label: qualified,
-                        detail,
+                        detail: String::new(),
                         kind: MentionKind::Table {
                             schema: schema_name.clone(),
                             relation: relation_name.clone(),
@@ -464,11 +460,7 @@ pub(super) fn mention_candidates(
                 .copied()
                 .unwrap_or(0)
                 == 1;
-            let detail = if relation.is_empty() {
-                format!("dbt {}", entry.kind.name())
-            } else {
-                format!("dbt {} · {relation}", entry.kind.name())
-            };
+            let detail = relation;
             ranked.push((
                 score,
                 1,
@@ -652,7 +644,7 @@ pub(super) fn resolve_mentions(
     for (span_idx, span) in parsed_spans.iter().enumerate() {
         if let Some(mention) = recorded
             .iter()
-            .find(|mention| mention.token == span.raw_token)
+            .rfind(|mention| mention.token == span.raw_token)
         {
             covered[span_idx] = true;
             if seen.insert(mention.kind.clone()) {
@@ -853,7 +845,10 @@ pub(super) fn resolve_mentions(
                 });
             }
             MentionKind::Tab { tab_id, .. } => {
-                let Some(tab) = qrow.tabs.iter().find(|tab| tab.saved.id == tab_id) else {
+                let Some(tab) = qrow.tabs.iter().find(|tab| {
+                    tab.saved.id == tab_id
+                        && profile.is_none_or(|profile| tab.saved.profile == Some(profile.id))
+                }) else {
                     continue;
                 };
                 let connection_name = tab

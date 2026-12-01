@@ -1049,7 +1049,10 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
     app.type_message(cx, "Report mentioned items @tab:");
     app.wait_for(cx, "assistant-mention-popup");
     app.update(cx, |window, _| {
-        assert!(window.try_find("assistant-mention-item-0").is_some());
+        assert_eq!(
+            label(window, "assistant-mention-item-0").as_deref(),
+            Some("Query 1")
+        );
         assert!(window.try_find("assistant-mention-item-1").is_none());
     });
     app.press(cx, "enter");

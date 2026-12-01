@@ -379,9 +379,10 @@ impl AssistantPane {
                     .draft_mentions
                     .entry(target)
                     .or_default();
-                if !list.iter().any(|existing| existing.kind == mention.kind) {
-                    list.push(mention);
-                }
+                list.retain(|existing| {
+                    existing.token != mention.token && existing.kind != mention.kind
+                });
+                list.push(mention);
             }
         });
         self.mention_selected = 0;
@@ -1200,6 +1201,7 @@ impl AssistantPane {
                                         .overflow_y_scroll()
                                         .track_scroll(&self.mention_scroll)
                                         .p_1()
+                                        .pr_3()
                                         .gap_0p5()
                                         .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
                                             let is_selected = idx == selected_mention;
