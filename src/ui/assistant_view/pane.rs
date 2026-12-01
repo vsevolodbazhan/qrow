@@ -404,17 +404,19 @@ impl AssistantPane {
         if self.transcript_search_query.is_empty() {
             return;
         }
-        if !self.thread_list_visible.get() {
-            self.transcript_search_dirty = true;
-            return;
-        }
-        self.transcript_search_dirty = false;
-        self.transcript_search_hits.clear();
-        self.transcript_search_pending = true;
         let generation = self
             .transcript_search_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
+        self.transcript_search_hits.clear();
+        self.transcript_search_pending = true;
+        if !self.thread_list_visible.get() {
+            self.transcript_search_task = None;
+            self.transcript_search_dirty = true;
+            cx.notify();
+            return;
+        }
+        self.transcript_search_dirty = false;
         self.spawn_transcript_search(generation, Duration::ZERO, cx);
         cx.notify();
     }

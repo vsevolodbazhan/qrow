@@ -510,7 +510,13 @@ pub fn search_transcript_file_cancellable(
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let Ok(entry) = serde_json::from_slice::<SearchEntry>(&line) else {
+        // Validate UTF-8 across the whole line so search skips the exact same
+        // damaged records that `decode` drops (including invalid bytes in
+        // ignored fields like `detail`).
+        let Ok(line_str) = std::str::from_utf8(&line) else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_str::<SearchEntry>(line_str) else {
             continue;
         };
         if matches!(
@@ -1060,12 +1066,17 @@ mod tests {
             None
         );
 
-        // An invalid UTF-8 line is skipped without hiding later valid messages.
+        // An invalid UTF-8 line (or invalid UTF-8 inside an ignored field like
+        // `detail`) is skipped without hiding later valid messages.
         let corrupt_path = transcript_path(&folder, "thread-corrupt").unwrap();
         let mut raw = Vec::new();
         raw.extend_from_slice(br#"{"version":1,"older_cursor":null}"#);
         raw.push(b'\n');
         raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        raw.extend_from_slice(br#"{"speaker":"assistant","text":"damaged_detail_hit","detail":""#);
+        raw.push(0xff);
+        raw.extend_from_slice(br#""}"#);
+        raw.push(b'\n');
         raw.extend_from_slice(
             serde_json::to_string(&entry(StoredSpeaker::Assistant, "Survived bad UTF-8 line"))
                 .unwrap()
@@ -1073,6 +1084,10 @@ mod tests {
         );
         raw.push(b'\n');
         std::fs::write(&corrupt_path, raw).unwrap();
+        assert_eq!(
+            search_transcript_file(&folder, "thread-corrupt", "damaged_detail_hit"),
+            None
+        );
         assert!(
             search_transcript_file(&folder, "thread-corrupt", "survived bad utf-8")
                 .is_some_and(|s| s.contains("Survived bad UTF-8 line"))
