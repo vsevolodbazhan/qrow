@@ -649,6 +649,7 @@ impl PostgresSession {
         let task = self.runtime.spawn(async move {
             let mut source = Some(rows);
             let mut protocol_started = false;
+            let mut row_count = None;
             let result = async {
                 requested.check()?;
                 protocol_started = true;
@@ -768,7 +769,7 @@ impl PostgresSession {
                                 })
                                 .collect();
                             let rows = source.take().context("Postgres returned more than one result set")?;
-                            sender.send(Ok(Results { columns, exhausted: false, rows, context: context.clone() }))
+                            sender.send(Ok(Results { columns, exhausted: false, rows, context: context.clone(), row_count: None }))
                                 .map_err(|_| anyhow::anyhow!("Postgres result consumer closed"))?;
                         }
                         SimpleQueryMessage::Row(row) => {
@@ -807,6 +808,7 @@ impl PostgresSession {
                                 }
                             }
                         }
+                        SimpleQueryMessage::CommandComplete(_) => row_count = stream.row_count(),
                         _ => {}
                     }
                 }
@@ -844,7 +846,7 @@ impl PostgresSession {
             if let Some(rows) = source {
                 let result = result.map(|()| Results {
                     columns: Vec::new(), exhausted: false, rows,
-                    context: crate::export::Context::default(),
+                    context: crate::export::Context::default(), row_count,
                 });
                 let _ = sender.send(result);
             }
@@ -987,6 +989,15 @@ impl Session for PostgresSession {
             .as_mut()
             .context("Postgres query has no result")?;
         results.fetch(count, &operation.progress, &self.runtime)
+    }
+
+    fn row_count(&self) -> Option<u64> {
+        self.operation
+            .as_ref()?
+            .results
+            .as_ref()
+            .filter(|results| results.columns.is_empty())?
+            .row_count
     }
 
     fn result_limited(&self) -> bool {

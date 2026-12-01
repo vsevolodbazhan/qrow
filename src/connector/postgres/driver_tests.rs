@@ -156,3 +156,33 @@ fn bounded_describe_never_requests_recursive_custom_type_metadata() {
         });
     }
 }
+
+#[test]
+fn row_count_comes_only_from_command_tags_with_a_count() {
+    let (session, mut server) = tests::idle_session();
+    session.runtime.block_on(async {
+        for (tag, expected) in [
+            (&b"DELETE 50000\0"[..], Some(50_000)),
+            (b"INSERT 0 3\0", Some(3)),
+            (b"UPDATE 0\0", Some(0)),
+            (b"CREATE TABLE\0", None),
+        ] {
+            let stream = session.client.simple_query_raw("SQL").await.unwrap();
+            pin_mut!(stream);
+            let peer = async {
+                assert_eq!(frontend(&mut server).await, b'Q');
+                packet(&mut server, b'C', tag).await;
+                server.write_all(b"Z\0\0\0\x05I").await.unwrap();
+            };
+            let consume = async {
+                assert!(matches!(
+                    stream.next().await.unwrap().unwrap(),
+                    SimpleQueryMessage::CommandComplete(_)
+                ));
+                assert_eq!(stream.row_count(), expected);
+                assert!(stream.next().await.is_none());
+            };
+            tokio::join!(peer, consume);
+        }
+    });
+}

@@ -1530,6 +1530,50 @@ fn sequential_commands_without_result_sets_and_mid_batch_errors(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_trino_command_shows_the_rows_it_changed(cx: &mut TestAppContext) {
+    use crate::support::trino_protocol::{Reply, Server, done};
+    use serde_json::json;
+
+    // Trino sends a `rows` column and `updateCount` for INSERT. The column is not a result.
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "i1",
+                "columns": [{ "name": "rows", "type": "bigint" }],
+                "data": [[50000]],
+                "stats": { "state": "FINISHED" },
+                "updateType": "INSERT",
+                "updateCount": 50000
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let mut tab = SavedTab::new(1, Some(server.profile.id));
+    tab.sql = "INSERT INTO t SELECT * FROM source".into();
+    let app = TestApp::launch_with(
+        cx,
+        Workspace {
+            profiles: vec![server.profile.clone()],
+            tabs: vec![tab],
+            ..Workspace::default()
+        },
+        credentials,
+    );
+    app.click(cx, "run");
+    app.wait_status(cx, "Complete");
+    app.update(cx, |window, _| {
+        assert!(labelled(window, "50,000 rows affected").is_some());
+    });
+    assert!(
+        app.logs(cx)
+            .contains("Query finished on the server: 50,000 rows affected")
+    );
+}
+
+#[gpui_kit::test]
 fn non_final_large_result_marks_partial_when_followed_by_commit(cx: &mut TestAppContext) {
     use crate::support::trino_protocol::{Reply, Server, done};
     use serde_json::json;

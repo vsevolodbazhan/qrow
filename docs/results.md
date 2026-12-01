@@ -46,6 +46,13 @@ If a result has no columns, the panel shows a status message without a table
 header and without the result toolbar. Column headers and the toolbar remain
 visible when a query returns columns but no rows.
 
+On Postgres and Trino, a statement such as `INSERT`, `UPDATE`, `DELETE`, or
+`MERGE` shows the number of rows that it changed, for example
+**50,000 rows affected**. Logs show the same number. Statements without a row
+count, such as `CREATE TABLE`, show **Statement completed without a result
+set**. Kyuubi does not send row counts. On Spark, Delta Lake and Iceberg
+commands show their `num_affected_rows` result as a table.
+
 ## Minimize the panel
 
 Press **⌘J**, select **View → Toggle results**, or use **Collapse results**

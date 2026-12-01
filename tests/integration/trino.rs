@@ -84,6 +84,35 @@ fn verified_tls_authentication_types_pages_and_error_recovery() -> Result<()> {
 
 #[test]
 #[ignore = "needs the server fixture: ./qtest run trino"]
+fn commands_report_the_rows_they_change() -> Result<()> {
+    fn row_count(session: &mut dyn Session, sql: &str) -> Result<Option<u64>> {
+        assert_eq!(
+            complete(session, sql)?,
+            Completion::Finished { has_results: false }
+        );
+        Ok(session.row_count())
+    }
+    let mut session = connect();
+    let session = &mut *session;
+    let table = format!("memory.default.row_count_{}", uuid::Uuid::new_v4().simple());
+    let create = format!("CREATE TABLE {table} (id bigint)");
+    assert_eq!(row_count(session, &create)?, None);
+    let insert = format!("INSERT INTO {table} SELECT * FROM UNNEST(sequence(1, 1234))");
+    assert_eq!(row_count(session, &insert)?, Some(1234));
+    let copy = format!("CREATE TABLE {table}_copy AS SELECT * FROM {table}");
+    assert_eq!(row_count(session, &copy)?, Some(1234));
+    complete(session, &format!("SELECT count(*) FROM {table}"))?;
+    assert_eq!(session.row_count(), None);
+    assert_eq!(
+        row_count(session, &format!("DROP TABLE {table}_copy"))?,
+        None
+    );
+    assert_eq!(row_count(session, &format!("DROP TABLE {table}"))?, None);
+    session.close()
+}
+
+#[test]
+#[ignore = "needs the server fixture: ./qtest run trino"]
 fn session_changes_transactions_keep_alive_and_metadata() -> Result<()> {
     let mut session = connect();
     complete(&mut *session, "USE tpch.sf1")?;

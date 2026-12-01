@@ -22,6 +22,10 @@ and later session parameters share limits on key count, string size, and total
 retained bytes. Type-cache clearing also drops the helper statement owners.
 Startup notices have count and field-size limits, including empty notices.
 
+`SimpleQueryStream::row_count` gives the row count of the last command tag,
+such as `DELETE 3`. It is `None` for a tag without a count, such as
+`CREATE TABLE`. Upstream `CommandComplete` gives 0 for both cases.
+
 When you update the dependency, apply these changes to the new source and run
 the Postgres protocol, Docker connector, and UI suites. Remove the patch when
 the upstream driver supplies equivalent bounded metadata and buffer control.

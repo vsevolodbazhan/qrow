@@ -182,6 +182,8 @@ pub struct Results {
     pub copy_format: CopyFormat,
     export_profile: Option<(uuid::Uuid, u8)>,
     pub empty_message: Option<SharedString>,
+    /// The number of rows that the last statement without a result set changed.
+    row_count: Option<u64>,
     headers: Vec<Column>,
     /// The width of each result column that shows its full header.
     widths: Vec<Pixels>,
@@ -229,6 +231,7 @@ impl Default for Results {
             drag_hitbox: None,
             drag_task: None,
             ui_scale: 1.,
+            row_count: None,
         }
     }
 }
@@ -261,8 +264,14 @@ impl Results {
             Event::Ready { .. } if cancelling => {
                 Some("Fetching stopped before any rows arrived".into())
             }
+            Event::RowCount(rows) => {
+                self.row_count = Some(*rows);
+                None
+            }
             Event::Ready { .. } if self.columns.is_empty() => Some(if statement_count > 1 {
                 format!("{statement_count} statements completed without a result set").into()
+            } else if let Some(rows) = self.row_count {
+                crate::logs::row_count_label(rows).into()
             } else {
                 "Statement completed without a result set".into()
             }),
@@ -1750,6 +1759,36 @@ mod tests {
             assert!(results.empty_message.is_none());
             assert!(results.selection.is_none());
         });
+    }
+
+    #[test]
+    fn a_statement_without_a_result_set_shows_its_row_count() {
+        let ready = Event::Ready {
+            more: false,
+            limited: false,
+        };
+        let mut results = Results::default();
+        assert!(!results.query_event(&Event::RowCount(50_000), false, 1));
+        assert!(results.query_event(&ready, false, 1));
+        assert_eq!(
+            results.empty_message.as_deref(),
+            Some("50,000 rows affected")
+        );
+
+        results.clear();
+        results.query_event(&ready, false, 1);
+        assert_eq!(
+            results.empty_message.as_deref(),
+            Some("Statement completed without a result set")
+        );
+
+        results.clear();
+        results.query_event(&Event::RowCount(1), false, 2);
+        results.query_event(&ready, false, 2);
+        assert_eq!(
+            results.empty_message.as_deref(),
+            Some("2 statements completed without a result set")
+        );
     }
 
     #[test]

@@ -370,12 +370,13 @@ impl Runner {
                 if !finished && self.session_mut()?.finish_execution()? == Completion::Cancelled {
                     return Err(export::Cancelled.into());
                 }
+                // Read the row count before the operation closes.
+                self.complete_execution(false);
                 self.session_mut()?.close_operation()?;
                 request.download.finish_without_spool(
                     "The statement completed without a result set. No export file was written."
                         .into(),
                 )?;
-                self.complete_execution(false);
                 self.set_cursor(Cursor::Complete);
                 return Ok(Event::Ready {
                     more: false,

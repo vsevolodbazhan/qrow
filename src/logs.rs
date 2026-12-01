@@ -22,6 +22,15 @@ pub fn group_digits(value: usize) -> String {
     grouped
 }
 
+/// The number of rows that a statement changed, like "1,234 rows affected".
+pub fn row_count_label(rows: u64) -> String {
+    match usize::try_from(rows) {
+        Ok(1) => "1 row affected".into(),
+        Ok(rows) => format!("{} rows affected", group_digits(rows)),
+        Err(_) => format!("{rows} rows affected"),
+    }
+}
+
 pub(crate) fn timestamp_label(timestamp: SystemTime) -> String {
     let seconds = timestamp
         .duration_since(SystemTime::UNIX_EPOCH)

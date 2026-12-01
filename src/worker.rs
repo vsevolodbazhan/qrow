@@ -4,7 +4,7 @@ use crate::{
         Cancellation, Completion, Connector, QueryError, QueryState, Secret, Session,
         wait_for_result,
     },
-    logs::{ExecutionId, LogEvent, LogKind, Severity},
+    logs::{ExecutionId, LogEvent, LogKind, Severity, row_count_label},
     model::{Column, MAX_RESULT_BYTES, MAX_RESULT_ROWS, PREVIEW_ROWS, Profile, Row},
 };
 use anyhow::{Context, Result};
@@ -103,6 +103,8 @@ pub enum Event {
         disconnected: bool,
     },
     Rows(Vec<Row>),
+    /// A statement without a result set changed this number of rows.
+    RowCount(u64),
     Ready {
         more: bool,
         limited: bool,
@@ -649,23 +651,37 @@ impl Runner {
         execution.execution_completed = true;
         let duration = execution.started.elapsed();
         let execution_id = execution.id;
+        let row_count = if has_results {
+            None
+        } else {
+            self.session
+                .as_ref()
+                .and_then(|session| session.row_count())
+        };
         self.log(
             Some(execution_id),
             Severity::Info,
             LogKind::ExecutionCompleted,
-            if has_results {
-                format!(
+            match (has_results, row_count) {
+                (true, _) => format!(
                     "Query finished on the server ({})",
                     format_duration(duration)
-                )
-            } else {
-                format!(
+                ),
+                (false, Some(rows)) => format!(
+                    "Query finished on the server: {} ({})",
+                    row_count_label(rows),
+                    format_duration(duration)
+                ),
+                (false, None) => format!(
                     "Query finished on the server without a result set ({})",
                     format_duration(duration)
-                )
+                ),
             },
             Some(duration),
         );
+        if let Some(rows) = row_count {
+            self.emit(Event::RowCount(rows));
+        }
     }
     fn clear_target(&self) {
         let mut state = self.target.lock_unpoisoned();
@@ -1036,9 +1052,10 @@ impl Runner {
                         if !finished && self.finish_preview_execution()? {
                             return Ok(());
                         }
+                        // Read the row count before the operation closes.
+                        self.complete_execution(false);
                         self.session_mut()?.close_operation()?;
                         self.clear_target();
-                        self.complete_execution(false);
                         continue;
                     }
                     // Kyuubi/Spark synthesizes a 1-column `Result: STRING` schema with 0 rows for
@@ -1068,9 +1085,9 @@ impl Runner {
                             if !finished && self.finish_preview_execution()? {
                                 return Ok(());
                             }
+                            self.complete_execution(false);
                             self.session_mut()?.close_operation()?;
                             self.clear_target();
-                            self.complete_execution(false);
                             continue;
                         }
                         Some(batch)

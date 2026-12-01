@@ -361,3 +361,10 @@ fn successful_background_results_stay_unread_until_results_show() {
     assert!(!panel.unread_success);
     assert!(panel.unread_error);
 }
+
+#[test]
+fn row_count_labels_use_singular_and_digit_groups() {
+    assert_eq!(row_count_label(0), "0 rows affected");
+    assert_eq!(row_count_label(1), "1 row affected");
+    assert_eq!(row_count_label(50_000), "50,000 rows affected");
+}
