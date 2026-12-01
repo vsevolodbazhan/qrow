@@ -253,7 +253,8 @@ For other runs, the assistant must give the current editor revision. It must
 also give the revision if the selected statement, tab, or connection changes.
 A rename keeps the tab ID. Read tools can use another open tab. If a read tool
 uses an ID that is not in the open tabs, Qrow uses the tab of the conversation
-and returns its ID. Qrow always changes and runs SQL in the tab of the
+and returns its ID, except when **Read results** specifies a `result_id`
+(which requires an exact open tab ID). Qrow always changes and runs SQL in the tab of the
 conversation, even if a tool call names another open tab. It checks that the
 tab and connection have not changed during the turn. When the assistant changes
 the selected statement, Qrow keeps that statement selected, and the assistant

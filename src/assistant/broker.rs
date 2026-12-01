@@ -127,73 +127,90 @@ pub fn bound_pinned_result_summaries_to(
     };
     let encoded_str = |text: &str| serde_json::to_vec(text).map_or(usize::MAX, |bytes| bytes.len());
 
-    let per_result_budget = (max_bytes.saturating_sub(2) / summaries.len()).max(1);
+    // Pass 1: reserve every minimal summary (ID, title, row count) that fits
+    // so optional SQL or column names on an earlier pin never crowd out a
+    // later pin's ID.
+    let mut kept: Vec<(PinnedResultSummary, Vec<String>, Option<String>)> =
+        Vec::with_capacity(summaries.len());
     let mut total_bytes = 2usize; // "[]"
-    let mut kept = Vec::with_capacity(summaries.len());
-
     for mut summary in summaries.drain(..) {
         let separator = usize::from(!kept.is_empty());
-        let remaining_total = max_bytes.saturating_sub(total_bytes.saturating_add(separator));
-        let budget = per_result_budget.min(remaining_total);
-
         let all_columns = std::mem::take(&mut summary.columns);
         let original_sql = summary.sql.take();
-        let base_bytes = json_len(&summary);
-        if base_bytes > remaining_total {
+        if !all_columns.is_empty() {
+            summary.columns_truncated = true;
+        }
+        let minimal = json_len(&summary);
+        if total_bytes
+            .saturating_add(separator)
+            .saturating_add(minimal)
+            > max_bytes
+        {
             continue;
         }
-        let mut used = base_bytes;
+        total_bytes += separator + minimal;
+        kept.push((summary, all_columns, original_sql));
+    }
 
-        if let Some(sql) = original_sql {
+    if kept.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 2: distribute remaining byte budget evenly across kept summaries
+    // for optional SQL previews and contiguous column prefixes.
+    let mut remaining = max_bytes.saturating_sub(total_bytes);
+    let kept_count = kept.len();
+    for (index, (summary, all_columns, original_sql)) in kept.iter_mut().enumerate() {
+        let share = remaining / (kept_count - index);
+        let mut extra = 0usize;
+
+        if let Some(sql) = original_sql.take() {
             // Account for ,"sql": plus the JSON-encoded string.
             let sql_cost = 7usize.saturating_add(encoded_str(&sql));
-            if used.saturating_add(sql_cost) <= budget {
-                used += sql_cost;
+            if extra.saturating_add(sql_cost) <= share {
+                extra += sql_cost;
                 summary.sql = Some(sql);
             }
         }
 
         let mut kept_columns = Vec::new();
-        // Reserve space for ,"columns_truncated":true in case we truncate.
-        const TRUNCATED_FLAG_BYTES: usize = 25;
         let mut first_column = true;
-        for column in all_columns {
+        let mut truncated = false;
+        for column in all_columns.drain(..) {
             let cost = encoded_str(&column).saturating_add(usize::from(!first_column));
-            if used
-                .saturating_add(cost)
-                .saturating_add(TRUNCATED_FLAG_BYTES)
-                <= budget
-            {
-                used += cost;
+            if extra.saturating_add(cost) <= share {
+                extra += cost;
                 kept_columns.push(column);
                 first_column = false;
             } else {
-                summary.columns_truncated = true;
+                truncated = true;
                 break;
             }
         }
         summary.columns = kept_columns;
-
-        let actual = json_len(&summary);
-        if total_bytes.saturating_add(separator).saturating_add(actual) > max_bytes {
-            summary.columns.clear();
-            summary.columns_truncated = true;
-            summary.sql = None;
-            let minimal = json_len(&summary);
-            if total_bytes
-                .saturating_add(separator)
-                .saturating_add(minimal)
-                > max_bytes
-            {
-                continue;
-            }
-            total_bytes += separator + minimal;
-        } else {
-            total_bytes += separator + actual;
-        }
-        kept.push(summary);
+        summary.columns_truncated = truncated;
+        remaining = remaining.saturating_sub(extra);
     }
-    kept
+
+    let mut result: Vec<PinnedResultSummary> = kept.into_iter().map(|(s, _, _)| s).collect();
+    // Final exact serialized-size guard.
+    while serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() > max_bytes) {
+        if let Some(summary) = result
+            .iter_mut()
+            .rev()
+            .find(|s| !s.columns.is_empty() || s.sql.is_some())
+        {
+            if !summary.columns.is_empty() {
+                summary.columns.clear();
+                summary.columns_truncated = true;
+            } else {
+                summary.sql = None;
+            }
+        } else if result.pop().is_none() {
+            break;
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

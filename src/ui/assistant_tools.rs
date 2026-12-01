@@ -1374,14 +1374,19 @@ impl Qrow {
             "latest_error": tab.output.latest_error().map(|entry| bound_text(&entry.text).0)});
         let base_bytes = serde_json::to_vec(&content).map_or(MAX_TOOL_OUTPUT_BYTES, |b| b.len());
         let budget = MAX_TOOL_OUTPUT_BYTES
-            .saturating_sub(base_bytes.saturating_add(64))
+            .saturating_sub(base_bytes.saturating_add(96))
             .min(crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES);
         let total_pinned = tab.pinned_results();
         let pinned_results = tab.pinned_result_summaries_bounded(budget, cx);
+        content["pinned_results"] = json!(pinned_results);
         if pinned_results.len() < total_pinned {
             content["pinned_results_truncated"] = json!(true);
+            if serde_json::to_vec(&content).is_ok_and(|bytes| bytes.len() > MAX_TOOL_OUTPUT_BYTES)
+                && let Some(object) = content.as_object_mut()
+            {
+                object.remove("pinned_results_truncated");
+            }
         }
-        content["pinned_results"] = json!(pinned_results);
         Ok(success(content))
     }
 

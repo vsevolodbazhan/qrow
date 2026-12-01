@@ -457,16 +457,25 @@ impl Reader<'_> {
                     let mut encoded_bytes = 2usize;
                     let mut truncated = hit.matched_columns_truncated;
                     for &(name, raw_type) in &hit.matched_columns {
-                        let col_val = json!({
+                        let sep = usize::from(!columns_json.is_empty());
+                        let remaining = MAX_SEARCH_MATCHED_COLUMNS_BYTES
+                            .saturating_sub(encoded_bytes.saturating_add(sep));
+                        let mut col_val = json!({
                             "name": name,
                             "data_type": cut(raw_type, MAX_TYPE_BYTES),
                         });
-                        let col_bytes =
+                        let mut col_bytes =
                             serde_json::to_vec(&col_val).map_or(usize::MAX, |bytes| bytes.len());
-                        let sep = usize::from(!columns_json.is_empty());
-                        if encoded_bytes.saturating_add(sep).saturating_add(col_bytes)
-                            <= MAX_SEARCH_MATCHED_COLUMNS_BYTES
-                        {
+                        // Shorten an oversized encoded type preview so the matching column name stays visible.
+                        if col_bytes > remaining && raw_type.len() > 256 {
+                            col_val = json!({
+                                "name": name,
+                                "data_type": cut(raw_type, 256),
+                            });
+                            col_bytes = serde_json::to_vec(&col_val)
+                                .map_or(usize::MAX, |bytes| bytes.len());
+                        }
+                        if col_bytes <= remaining {
                             encoded_bytes += sep + col_bytes;
                             columns_json.push(col_val);
                         } else {
@@ -1328,13 +1337,13 @@ mod tests {
         assert_eq!(result["stale"], true);
         assert_eq!(result["matches"][0]["stale"], true);
         assert_eq!(result["matches"][0]["fetched_at"], stale_at);
-        assert_eq!(result["matches"][0]["matched_columns_truncated"], true);
+        let matched = result["matches"][0]["matched_columns"].as_array().unwrap();
+        assert_eq!(matched.len(), 10);
         assert!(
-            result["matches"][0]["matched_columns"]
-                .as_array()
+            matched.last().unwrap()["data_type"]
+                .as_str()
                 .unwrap()
-                .len()
-                < 10
+                .ends_with('…')
         );
 
         // Stale metadata that yields zero matches still reports stale: true.
@@ -1415,8 +1424,8 @@ mod tests {
         assert!(fits(&escaped_page));
         assert_eq!(escaped_page["match_count"], 2);
         assert_eq!(
-            escaped_page["matches"][0]["matched_columns_truncated"],
-            true
+            escaped_page["matches"][0]["matched_columns"][0]["name"],
+            "c1"
         );
     }
 }

@@ -462,6 +462,35 @@ fn pinned_result_summaries_preserve_prefix_order_and_respect_json_escaping() {
         encoded.len()
     );
     assert_eq!(bounded.len(), 10);
+
+    // Optional columns on pin 1 must never crowd out pin 2's minimal summary.
+    let two_pins = bound_pinned_result_summaries_to(
+        vec![
+            PinnedResultSummary {
+                id: 1,
+                title: "A".into(),
+                columns: vec!["col_one".into(), "col_two".into()],
+                columns_truncated: false,
+                downloaded_rows: 1,
+                more_rows_available: false,
+                sql: None,
+            },
+            PinnedResultSummary {
+                id: 2,
+                title: "B_longer_title_here".into(),
+                columns: vec!["col_three".into()],
+                columns_truncated: false,
+                downloaded_rows: 2,
+                more_rows_available: false,
+                sql: None,
+            },
+        ],
+        300,
+    );
+    assert_eq!(two_pins.len(), 2);
+    assert_eq!(two_pins[0].id, 1);
+    assert_eq!(two_pins[1].id, 2);
+    assert!(serde_json::to_vec(&two_pins).unwrap().len() <= 300);
 }
 
 #[test]
