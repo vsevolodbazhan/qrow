@@ -9,6 +9,7 @@ use super::*;
 use gpui_kit::base::{FocusableExt as _, TextSelection};
 use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 
 /// The most rows of the message field in a window `height` high.
 pub(super) fn composer_max_rows(height: Pixels, line_height: Pixels) -> usize {
@@ -1174,81 +1175,97 @@ impl AssistantPane {
                     .when_some(mention_popup, |composer_box, (active, candidates)| {
                         let range = active.range;
                         composer_box.child(
-                            v_flex()
-                                .id("assistant-mention-popup")
-                                .test_support()
-                                .role(Role::ListBox)
-                                .aria_label("Mention suggestions")
-                                .track_scroll(&self.mention_scroll)
+                            div()
                                 .absolute()
                                 .bottom_full()
                                 .left_3()
                                 .right_3()
                                 .mb_1()
-                                .max_h(qrow.ui_px(220.))
-                                .overflow_y_scroll()
-                                .p_1()
-                                .gap_0p5()
                                 .rounded(cx.theme().radius)
                                 .border_1()
                                 .border_color(cx.theme().border)
                                 .bg(cx.theme().popover)
                                 .shadow_md()
-                                .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
-                                    let is_selected = idx == selected_mention;
-                                    let range = range.clone();
-                                    let icon = candidate.icon();
-                                    let label = candidate.label.clone();
-                                    let detail = candidate.detail.clone();
-                                    h_flex()
-                                        .id(format!("assistant-mention-item-{idx}"))
+                                .occlude()
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    v_flex()
+                                        .id("assistant-mention-popup")
                                         .test_support()
-                                        .role(Role::ListItem)
-                                        .aria_label(format!("{label} ({detail})"))
+                                        .role(Role::ListBox)
+                                        .aria_label("Mention suggestions")
                                         .w_full()
-                                        .min_w_0()
-                                        .px_2()
-                                        .py_1()
-                                        .gap_2()
-                                        .items_center()
-                                        .rounded(cx.theme().radius)
-                                        .cursor_pointer()
-                                        .when(is_selected, |row| row.bg(cx.theme().list_active))
-                                        .hover(|style| style.bg(cx.theme().list_hover))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |pane, _, window, cx| {
-                                                cx.stop_propagation();
-                                                pane.accept_mention(
-                                                    range.clone(),
-                                                    candidate.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                        .child(
-                                            Icon::new(icon)
-                                                .xsmall()
-                                                .flex_shrink_0()
-                                                .text_color(cx.theme().muted_foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
+                                        .max_h(qrow.ui_px(220.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.mention_scroll)
+                                        .p_1()
+                                        .gap_0p5()
+                                        .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
+                                            let is_selected = idx == selected_mention;
+                                            let range = range.clone();
+                                            let icon = candidate.icon();
+                                            let label = candidate.label.clone();
+                                            let detail = candidate.detail.clone();
+                                            let aria = if detail.is_empty() {
+                                                label.clone()
+                                            } else {
+                                                format!("{label} ({detail})")
+                                            };
+                                            h_flex()
+                                                .id(format!("assistant-mention-item-{idx}"))
+                                                .test_support()
+                                                .role(Role::ListItem)
+                                                .aria_label(aria)
+                                                .w_full()
                                                 .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .child(label),
-                                        )
-                                        .child(
-                                            div()
                                                 .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(detail),
-                                        )
-                                })),
+                                                .px_2()
+                                                .py_1()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded(cx.theme().radius)
+                                                .cursor_pointer()
+                                                .when(is_selected, |row| row.bg(cx.theme().list_active))
+                                                .hover(|style| style.bg(cx.theme().list_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |pane, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        pane.accept_mention(
+                                                            range.clone(),
+                                                            candidate.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    Icon::new(icon)
+                                                        .xsmall()
+                                                        .flex_shrink_0()
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .child(label),
+                                                )
+                                                .when(!detail.is_empty(), |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(detail),
+                                                    )
+                                                })
+                                        })),
+                                )
+                                .vertical_scrollbar(&self.mention_scroll),
                         )
                     })
                     .child(

@@ -9,7 +9,7 @@ use crate::assistant::transcripts::{StoredMention, StoredMentionKind};
 use crate::catalog::RelationKind;
 
 /// Maximum suggestions shown in the `@` mention popup.
-pub(super) const MAX_MENTION_CANDIDATES: usize = 12;
+pub(super) const MAX_MENTION_CANDIDATES: usize = 50;
 const MAX_MENTION_TEXT_BYTES: usize = 2 * 1024;
 const MAX_MENTION_LINEAGE_ITEMS: usize = 32;
 
@@ -209,21 +209,111 @@ fn format_dbt_token(unique_id: &str, name: &str, name_is_unique: bool) -> String
     }
 }
 
-fn short_tab_tag(tab_id: Uuid) -> String {
-    let hex = tab_id.simple().to_string();
-    hex[..6].to_owned()
+fn format_tab_token(display_name: &str) -> String {
+    if !needs_quoting(display_name) {
+        format!("@tab:{display_name}")
+    } else {
+        format!("@tab:\"{}\"", escape_quoted(display_name))
+    }
 }
 
-fn format_tab_token(title: &str, disambiguator: Option<Uuid>) -> String {
-    let value = match disambiguator {
-        Some(tab_id) => format!("{title}#{}", short_tab_tag(tab_id)),
-        None => title.to_owned(),
-    };
-    if !needs_quoting(&value) {
-        format!("@tab:{value}")
-    } else {
-        format!("@tab:\"{}\"", escape_quoted(&value))
+/// Returns the open query tabs eligible for `@tab:` mentions in the current
+/// conversation: tabs on the conversation's connection when connected, or all
+/// open tabs when detached without a connection.
+fn scoped_tabs<'a>(qrow: &'a Qrow, profile: Option<&Profile>) -> Vec<&'a Tab> {
+    match profile {
+        Some(profile) => qrow
+            .tabs
+            .iter()
+            .filter(|tab| tab.saved.profile == Some(profile.id))
+            .collect(),
+        None => qrow.tabs.iter().collect(),
     }
+}
+
+/// Computes human-readable, unambiguous `@tab:` display names and popup details
+/// for `tabs` without ever appending raw UUID hex suffixes.
+fn tab_mention_entries(
+    qrow: &Qrow,
+    tabs: &[&Tab],
+    scoped_to_profile: bool,
+) -> Vec<(Uuid, String, String, String)> {
+    let connection_of = |tab: &Tab| -> &str {
+        tab.saved
+            .profile
+            .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id))
+            .map_or("No connection", |profile| profile.name.as_str())
+    };
+    let mut title_counts: HashMap<String, usize> = HashMap::new();
+    let mut title_conn_counts: HashMap<(String, String), usize> = HashMap::new();
+    for tab in tabs {
+        let title_lower = tab.saved.title.to_ascii_lowercase();
+        let conn_lower = connection_of(tab).to_ascii_lowercase();
+        *title_counts.entry(title_lower.clone()).or_default() += 1;
+        *title_conn_counts
+            .entry((title_lower, conn_lower))
+            .or_default() += 1;
+    }
+    let mut used_names: std::collections::HashSet<String> = tabs
+        .iter()
+        .filter(|tab| {
+            title_counts
+                .get(&tab.saved.title.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                == 1
+        })
+        .map(|tab| tab.saved.title.to_ascii_lowercase())
+        .collect();
+    let mut seen_ordinals: HashMap<(String, String), usize> = HashMap::new();
+    let mut entries = Vec::with_capacity(tabs.len());
+    for tab in tabs {
+        let connection = connection_of(tab);
+        let title_lower = tab.saved.title.to_ascii_lowercase();
+        let conn_lower = connection.to_ascii_lowercase();
+        let unique_title = title_counts.get(&title_lower).copied().unwrap_or(0) == 1;
+        let display_name = if unique_title {
+            tab.saved.title.clone()
+        } else {
+            let key = (title_lower.clone(), conn_lower);
+            let unique_within_conn = title_conn_counts.get(&key).copied().unwrap_or(0) == 1;
+            if !scoped_to_profile && unique_within_conn {
+                let candidate = format!("{} ({connection})", tab.saved.title);
+                if used_names.insert(candidate.to_ascii_lowercase()) {
+                    candidate
+                } else {
+                    let mut n = 2usize;
+                    loop {
+                        let next = format!("{} ({connection} {n})", tab.saved.title);
+                        if used_names.insert(next.to_ascii_lowercase()) {
+                            break next;
+                        }
+                        n += 1;
+                    }
+                }
+            } else {
+                let count = seen_ordinals.entry(key).or_default();
+                loop {
+                    *count += 1;
+                    let candidate = if scoped_to_profile {
+                        format!("{} ({})", tab.saved.title, *count)
+                    } else {
+                        format!("{} ({connection} {})", tab.saved.title, *count)
+                    };
+                    if used_names.insert(candidate.to_ascii_lowercase()) {
+                        break candidate;
+                    }
+                }
+            }
+        };
+        let detail = if scoped_to_profile {
+            "tab".to_owned()
+        } else {
+            format!("tab · {connection}")
+        };
+        entries.push((tab.saved.id, tab.saved.title.clone(), display_name, detail));
+    }
+    entries
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -328,13 +418,9 @@ pub(super) fn mention_candidates(
                 let Some(score) = match_score(&needle, relation_name, &qualified) else {
                     continue;
                 };
-                let kind_label = match relation.kind {
-                    RelationKind::Table => "table",
-                    RelationKind::View => "view",
-                };
-                let detail = match relation.columns.as_ref() {
-                    Some(cols) => format!("{kind_label} · {} cols", cols.len()),
-                    None => kind_label.to_owned(),
+                let detail = match relation.kind {
+                    RelationKind::Table => String::new(),
+                    RelationKind::View => "view".to_owned(),
                 };
                 ranked.push((
                     score,
@@ -400,52 +486,25 @@ pub(super) fn mention_candidates(
         }
     }
 
-    // 3. Open query tabs (disambiguate duplicate titles with a short UUID suffix).
+    // 3. Open query tabs on the conversation's connection (or all tabs if detached
+    // without a connection), with human-readable disambiguation if titles collide.
     if matches!(scope, ScopeFilter::All | ScopeFilter::Tab) {
-        let mut title_counts: HashMap<String, usize> = HashMap::new();
-        for tab in &qrow.tabs {
-            *title_counts
-                .entry(tab.saved.title.to_ascii_lowercase())
-                .or_default() += 1;
-        }
-        for tab in &qrow.tabs {
-            let connection = tab
-                .saved
-                .profile
-                .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id))
-                .map(|profile| {
-                    if qrow.demo {
-                        "Demo data"
-                    } else {
-                        profile.name.as_str()
-                    }
-                })
-                .unwrap_or("No connection");
-            let Some(score) = match_score(&needle, &tab.saved.title, connection) else {
+        let tabs = scoped_tabs(qrow, profile);
+        for (tab_id, title, display_name, detail) in
+            tab_mention_entries(qrow, &tabs, profile.is_some())
+        {
+            let Some(score) = match_score(&needle, &display_name, &detail) else {
                 continue;
             };
-            let duplicate_title = title_counts
-                .get(&tab.saved.title.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0)
-                > 1;
-            let disambiguator = duplicate_title.then_some(tab.saved.id);
             ranked.push((
                 score,
                 2,
-                format!(
-                    "{}\0{}",
-                    tab.saved.title.to_ascii_lowercase(),
-                    short_tab_tag(tab.saved.id)
-                ),
+                display_name.to_ascii_lowercase(),
                 ComposerMention {
-                    token: format_tab_token(&tab.saved.title, disambiguator),
-                    label: tab.saved.title.clone(),
-                    detail: format!("tab · {connection}"),
-                    kind: MentionKind::Tab {
-                        tab_id: tab.saved.id,
-                        title: tab.saved.title.clone(),
-                    },
+                    token: format_tab_token(&display_name),
+                    label: display_name,
+                    detail,
+                    kind: MentionKind::Tab { tab_id, title },
                 },
             ));
         }
@@ -641,39 +700,16 @@ pub(super) fn resolve_mentions(
                 })
             }),
             ParsedToken::Tab(raw) => {
-                // Support `#<6-hex>` disambiguated tab tokens (from duplicate titles)
-                // as well as uniquely matching tab titles. Reject ambiguous matches.
-                if let Some((title_part, tag)) = raw.rsplit_once('#')
-                    && tag.len() == 6
-                    && tag.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    let tag_lower = tag.to_ascii_lowercase();
-                    let mut matches = qrow.tabs.iter().filter(|tab| {
-                        tab.saved.title.eq_ignore_ascii_case(title_part)
-                            && short_tab_tag(tab.saved.id) == tag_lower
-                    });
-                    match (matches.next(), matches.next()) {
-                        (Some(tab), None) => Some(MentionKind::Tab {
-                            tab_id: tab.saved.id,
-                            title: tab.saved.title.clone(),
-                        }),
-                        _ => None,
-                    }
-                } else {
-                    // Only resolve manually typed tab titles when the title uniquely
-                    // identifies a single open tab so duplicate titles cannot attach
-                    // SQL from the wrong connection.
-                    let mut matches = qrow
-                        .tabs
-                        .iter()
-                        .filter(|tab| tab.saved.title.eq_ignore_ascii_case(&raw));
-                    match (matches.next(), matches.next()) {
-                        (Some(tab), None) => Some(MentionKind::Tab {
-                            tab_id: tab.saved.id,
-                            title: tab.saved.title.clone(),
-                        }),
-                        _ => None,
-                    }
+                // Match against the conversation's scoped tabs using the same
+                // human-readable display names as the popup. Reject ambiguous matches.
+                let tabs = scoped_tabs(qrow, profile);
+                let entries = tab_mention_entries(qrow, &tabs, profile.is_some());
+                let mut matches = entries
+                    .into_iter()
+                    .filter(|(_, _, display_name, _)| display_name.eq_ignore_ascii_case(&raw));
+                match (matches.next(), matches.next()) {
+                    (Some((tab_id, title, _, _)), None) => Some(MentionKind::Tab { tab_id, title }),
+                    _ => None,
                 }
             }
         };
@@ -968,7 +1004,7 @@ mod tests {
             }]
         );
         // Special terminator characters in tab names round-trip via quoting.
-        let token = format_tab_token("Sales?", None);
+        let token = format_tab_token("Sales?");
         assert_eq!(token, "@tab:\"Sales?\"");
         assert_eq!(
             parse_inline_mentions(&format!("Check {token} please")),
@@ -1022,15 +1058,11 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn format_tokens_quote_titles_with_spaces_punctuation_or_duplicates() {
-        let id = Uuid::parse_str("a1b2c3d4-0000-0000-0000-000000000000").unwrap();
-        assert_eq!(format_tab_token("Query 1", None), "@tab:\"Query 1\"");
-        assert_eq!(
-            format_tab_token("Query 1", Some(id)),
-            "@tab:\"Query 1#a1b2c3\""
-        );
-        assert_eq!(format_tab_token("orders", None), "@tab:orders");
-        assert_eq!(format_tab_token("Sales?", None), "@tab:\"Sales?\"");
+    fn format_tokens_quote_titles_with_spaces_or_punctuation() {
+        assert_eq!(format_tab_token("Query 1"), "@tab:\"Query 1\"");
+        assert_eq!(format_tab_token("Query 1 (2)"), "@tab:\"Query 1 (2)\"");
+        assert_eq!(format_tab_token("orders"), "@tab:orders");
+        assert_eq!(format_tab_token("Sales?"), "@tab:\"Sales?\"");
         assert_eq!(format_table_token("public", "orders"), "@public.orders");
         assert_eq!(
             format_dbt_token("model.shop.orders", "orders", true),

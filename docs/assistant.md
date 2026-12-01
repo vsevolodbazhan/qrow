@@ -185,7 +185,7 @@ Type `@` in the message field to mention workspace resources directly:
   its cached columns, types, comments, and linked dbt model ID.
 - Type `@dbt:` followed by a dbt model, source, seed, or snapshot name to include its
   description, tags, tests, direct lineage, and documented columns.
-- Type `@tab:` followed by an open query tab title to include its connection and SQL.
+- Type `@tab:` followed by an open query tab title on the conversation's connection to include its SQL.
 
 Use **Up** and **Down** to select a suggestion, **Enter** or **Tab** to insert it, and
 **Esc** to close the suggestion list without leaving the message field or cancelling a

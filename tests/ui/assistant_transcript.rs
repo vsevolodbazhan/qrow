@@ -2,6 +2,7 @@
 //! the views that changed, like the window does.
 use crate::support::assistant::{FakeCodex, REPLY_TIMEOUT, composer_text, transcript};
 use crate::support::{MemoryCredentials, TestApp, label, offline_profile, present};
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::{ElementId, Keystroke, TestAppContext, Window};
 use qrow::model::{AssistantConversation, SavedTab, Workspace};
 use qrow::ui::NewTab;
@@ -979,4 +980,142 @@ fn composer_at_mentions_popup_and_context_injection(cx: &mut TestAppContext) {
         "Mentioned tabs=['Revenue Report'] sql=['SELECT SUM(amount) FROM revenue']",
     );
     app.wait_idle(cx);
+}
+
+#[gpui_kit::test]
+fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_hex(
+    cx: &mut TestAppContext,
+) {
+    let (directory, codex) = FakeCodex::new();
+    let warehouse = offline_profile("Warehouse");
+    let analytics = offline_profile("Analytics");
+
+    // Seed a cached catalog with 20 tables (with columns) on Warehouse.
+    let mut catalog = qrow::catalog::Catalog::new(&warehouse);
+    catalog.apply_schemas(
+        vec!["public".into()],
+        &qrow::model::CatalogSettings::default(),
+        1,
+    );
+    let relations: Vec<qrow::catalog::RelationEntry> = (0..20)
+        .map(|i| qrow::catalog::RelationEntry {
+            name: format!("tbl_{i:02}"),
+            kind: qrow::catalog::RelationKind::Table,
+            comment: None,
+        })
+        .collect();
+    catalog.apply_relations("public", None, relations, 1);
+    let cols: std::collections::BTreeMap<String, Vec<qrow::catalog::CatalogColumn>> = (0..20)
+        .map(|i| {
+            (
+                format!("tbl_{i:02}"),
+                vec![qrow::catalog::CatalogColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    comment: None,
+                }],
+            )
+        })
+        .collect();
+    catalog.apply_columns("public", None, cols, 1);
+    let cache = qrow::storage::catalog_cache_path(directory.path(), warehouse.id);
+    qrow::storage::save_catalog(&cache, &catalog).unwrap();
+
+    // Both connections have a tab titled "Query 1".
+    let mut wh_tab = SavedTab::new(1, Some(warehouse.id));
+    wh_tab.title = "Query 1".into();
+    wh_tab.sql = "SELECT 'warehouse'".into();
+    let mut an_tab = SavedTab::new(1, Some(analytics.id));
+    an_tab.title = "Query 1".into();
+    an_tab.sql = "SELECT 'analytics'".into();
+
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![warehouse, analytics],
+        tabs: vec![wh_tab, an_tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Populate a tall transcript so we can prove scrolling the popup does not scroll it.
+    for i in 0..4 {
+        app.send(cx, &format!("Explain table {i}"));
+        app.wait_reply(cx, "I can help with this query");
+        app.wait_idle(cx);
+    }
+
+    // 1. Typing `@tab:` on Warehouse suggests only Warehouse's "Query 1" and inserts
+    // clean `@tab:"Query 1"` with NO `#hex` suffix.
+    app.type_message(cx, "Report mentioned items @tab:");
+    app.wait_for(cx, "assistant-mention-popup");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("assistant-mention-item-0").is_some());
+        assert!(window.try_find("assistant-mention-item-1").is_none());
+    });
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "clean @tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let text = crate::support::assistant::composer_text(window);
+            text.as_deref() == Some("Report mentioned items @tab:\"Query 1\" ")
+        },
+    );
+    app.press(cx, "enter");
+    app.wait_reply(
+        cx,
+        "Mentioned tabs=['Query 1'] sql=[\"SELECT 'warehouse'\"]",
+    );
+    app.wait_idle(cx);
+
+    // 2. Typing `@public.` shows tables WITHOUT "table" or "cols" text, and scrolling
+    // inside the popup moves the popup items without scrolling the transcript behind it.
+    app.type_message(cx, "@public.");
+    app.wait_for(cx, "assistant-mention-popup");
+    app.wait_for(cx, "assistant-mention-item-0");
+    let before_top = app.update(cx, |window, _| {
+        let item0 = label(window, "assistant-mention-item-0").unwrap();
+        assert_eq!(item0, "public.tbl_00");
+        assert!(!item0.contains("table") && !item0.contains("cols"));
+        assert!(window.try_find("assistant-mention-item-19").is_some());
+        crate::support::bounds_of(window, "assistant-mention-item-0").top()
+    });
+    app.update(cx, |window, cx| {
+        window.scroll(
+            "assistant-mention-popup",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-160.))),
+            cx,
+        );
+    });
+    app.settle(cx);
+    let after_down = app.update(cx, |window, _| {
+        let after_top = crate::support::bounds_of(window, "assistant-mention-item-0").top();
+        assert!(
+            after_top < before_top,
+            "Expected mention popup to scroll down (before={before_top:?}, after={after_top:?})"
+        );
+        after_top
+    });
+    // Scrolling back up (past the top of the popup) must scroll the popup back
+    // to the top without leaking wheel events to the transcript behind it.
+    app.update(cx, |window, cx| {
+        window.scroll(
+            "assistant-mention-popup",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(400.))),
+            cx,
+        );
+    });
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        let after_up = crate::support::bounds_of(window, "assistant-mention-item-0").top();
+        assert!(
+            after_up > after_down,
+            "Expected mention popup to scroll back up (down={after_down:?}, up={after_up:?})"
+        );
+        assert!(
+            crate::support::labelled(window, "Jump to latest").is_none(),
+            "Scrolling up over the mention popup must not scroll the transcript behind it"
+        );
+    });
 }
