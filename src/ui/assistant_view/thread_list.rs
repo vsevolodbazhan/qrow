@@ -63,13 +63,14 @@ struct ListedConversation<'a> {
 }
 
 impl AssistantPane {
-    /// Whether the lowercase `text` contains `search`, which is lowercase.
+    /// Whether the normalized `text` contains `search`, which is already
+    /// normalized via [`crate::assistant::transcripts::normalize_search_query`].
     fn search_matches(&self, text: &str, search: &str) -> bool {
         let mut lowercase = self.lowercase.borrow_mut();
         if let Some(cached) = lowercase.get(text) {
             return cached.contains(search);
         }
-        let cached = text.to_lowercase();
+        let cached = crate::assistant::transcripts::normalize_search_query(text);
         let matches = cached.contains(search);
         lowercase.insert(text.to_owned(), cached);
         matches
@@ -94,7 +95,9 @@ impl AssistantPane {
         qrow: &'a Qrow,
         cx: &App,
     ) -> Vec<ListedConversation<'a>> {
-        let search = self.thread_search.read(cx).value().trim().to_lowercase();
+        let search = crate::assistant::transcripts::normalize_search_query(
+            &self.thread_search.read(cx).value(),
+        );
         if search.is_empty() {
             self.lowercase.borrow_mut().clear();
         }
@@ -170,20 +173,23 @@ impl AssistantPane {
         width: Pixels,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let search = self.thread_search.read(cx).value().trim().to_lowercase();
+        let search = crate::assistant::transcripts::normalize_search_query(
+            &self.thread_search.read(cx).value(),
+        );
         let displayed = qrow.displayed_thread();
         let active_profile = qrow.active_profile();
         let active_profile_name = active_profile
             .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id))
-            .map(|profile| {
-                if qrow.demo {
-                    "Demo data"
-                } else {
-                    profile.name.as_str()
-                }
-            });
+            .map(|profile| profile.name.as_str());
         let connection_filter_active = self.thread_list_connection_only && active_profile.is_some();
         let visible = self.listed_conversations_with_matches(qrow, cx);
+        if let Some(target_id) = self.pending_reveal_thread.borrow_mut().take()
+            && let Some(index) = visible
+                .iter()
+                .position(|row| row.conversation.thread_id == target_id)
+        {
+            self.thread_list_scroll.scroll_to_item(index);
+        }
         let first_unpinned = visible.iter().position(|row| !row.conversation.pinned);
         let has_pinned = visible.first().is_some_and(|row| row.conversation.pinned);
         let now = unix_now_seconds();
@@ -242,6 +248,7 @@ impl AssistantPane {
                             .small()
                             .flex_shrink_0()
                             .icon(AssetIconName::ListFilter)
+                            .selected(connection_filter_active)
                             .toggled(connection_filter_active)
                             .disabled(active_profile.is_none())
                             .accessibility_label("Filter by current connection")
@@ -254,6 +261,7 @@ impl AssistantPane {
                             .on_click(cx.listener(|pane, _, _, cx| {
                                 pane.thread_list_connection_only =
                                     !pane.thread_list_connection_only;
+                                pane.restart_transcript_search_for_scope(cx);
                                 cx.notify();
                             })),
                     ),
@@ -271,7 +279,13 @@ impl AssistantPane {
                     .gap_1()
                     .when(visible.is_empty(), |list| {
                         let empty = if !search.is_empty() {
-                            "No matching conversations"
+                            if self.transcript_search_pending
+                                && self.transcript_search_query == search
+                            {
+                                "Searching messages…"
+                            } else {
+                                "No matching conversations"
+                            }
                         } else if connection_filter_active {
                             "No conversations for this connection"
                         } else {
@@ -318,45 +332,38 @@ impl AssistantPane {
                                             let status_text = qrow
                                                 .thread_status(&tooltip_thread)
                                                 .tooltip_status();
-                                            let detail = match &tooltip_snippet {
-                                                Some(snippet) if !status_text.is_empty() => {
-                                                    format!("{status_text} · {snippet}")
-                                                }
-                                                Some(snippet) => snippet.clone(),
-                                                None => status_text.to_owned(),
-                                            };
-                                            StatusTooltip::new(conversation.title.clone(), detail)
+                                            StatusTooltip::new(
+                                                conversation.title.clone(),
+                                                status_text,
+                                            )
+                                            .when_some(
+                                                tooltip_snippet.clone(),
+                                                |tooltip, snippet| tooltip.detail(snippet),
+                                            )
                                         })
                                 });
-                            let row = h_flex()
-                                .id(SharedString::from(format!("assistant-thread-row-{id}")))
-                                .tooltip(tooltip)
-                                .w_full()
-                                .when(body_snippet.is_none(), |row| row.h(qrow.ui_px(48.)))
-                                .when(body_snippet.is_some(), |row| row.min_h(qrow.ui_px(56.)))
-                                .when(show_pin_divider, |row| {
-                                    row.mt_1()
-                                        .pt_1()
-                                        .border_t_1()
-                                        .border_color(cx.theme().border)
-                                })
-                                .flex_shrink_0();
                             let selected = displayed.as_deref() == Some(id.as_str());
                             let label = conversation.title.clone();
                             let generating = qrow.assistant_title_generating(&id);
                             let accessible = format!(
-                                "{label}, {place}{}{}{}{}",
+                                "{label}, {place}{}{}{}{}{}",
                                 if pinned { ", Pinned" } else { "" },
                                 if closed { ", Tab Closed" } else { "" },
                                 status.accessible_suffix(),
-                                if generating { ", generating title" } else { "" }
+                                if generating { ", generating title" } else { "" },
+                                match &body_snippet {
+                                    Some(snippet) => format!(", matches message: {snippet}"),
+                                    None => String::new(),
+                                },
                             );
                             let menu_thread = id.clone();
+                            let has_snippet = body_snippet.is_some();
                             let button = Button::new(format!("assistant-thread-{id}"))
                                 .ghost()
                                 .small()
                                 .w_full()
-                                .h_full()
+                                .when(!has_snippet, |button| button.h(qrow.ui_px(48.)))
+                                .when(has_snippet, |button| button.min_h(qrow.ui_px(56.)).py_1())
                                 .justify_start()
                                 .accessibility_label(accessible)
                                 .child(
@@ -509,19 +516,37 @@ impl AssistantPane {
                                 .on_click(on_qrow(&self.qrow, move |this, _, window, cx| {
                                     this.select_assistant_thread(&id, window, cx);
                                 }));
-                            row.child(button).on_mouse_down(
-                                MouseButton::Right,
-                                on_qrow(
-                                    &self.qrow,
-                                    move |_, event: &MouseDownEvent, window, cx| {
-                                        let (thread, position) =
-                                            (menu_thread.clone(), event.position);
-                                        cx.defer_in(window, move |this, window, cx| {
-                                            this.open_thread_menu(&thread, position, window, cx)
-                                        });
-                                    },
-                                ),
-                            )
+                            let row_id =
+                                SharedString::from(format!("assistant-thread-row-{menu_thread}"));
+                            v_flex()
+                                .w_full()
+                                .flex_shrink_0()
+                                .when(show_pin_divider, |wrapper| {
+                                    wrapper
+                                        .child(div().w_full().h_px().my_1().bg(cx.theme().border))
+                                })
+                                .child(
+                                    h_flex()
+                                        .id(row_id)
+                                        .tooltip(tooltip)
+                                        .w_full()
+                                        .child(button)
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            on_qrow(
+                                                &self.qrow,
+                                                move |_, event: &MouseDownEvent, window, cx| {
+                                                    let (thread, position) =
+                                                        (menu_thread.clone(), event.position);
+                                                    cx.defer_in(window, move |this, window, cx| {
+                                                        this.open_thread_menu(
+                                                            &thread, position, window, cx,
+                                                        )
+                                                    });
+                                                },
+                                            ),
+                                        ),
+                                )
                         },
                     )),
             )

@@ -255,6 +255,8 @@ impl Qrow {
             .insert(thread_id.to_owned(), state);
         let titling = self.assistant_state.title_history_reads.contains(thread_id);
         if matches!(state, LocalTranscript::Loaded { .. }) {
+            self.assistant_pane
+                .update(cx, |pane, cx| pane.refresh_transcript_search(cx));
             if titling {
                 self.assistant_state.title_history_reads.remove(thread_id);
                 if !self.send_assistant_title_request(thread_id, cx) {

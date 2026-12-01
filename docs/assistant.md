@@ -471,9 +471,9 @@ wide pane, the list stays open.
 
 Search the list by title, connection name, or message text. Qrow matches titles and
 connection names immediately and searches your messages and assistant replies in open
-and saved transcripts in the background. Title and connection matches show ahead of
-message-body matches, and body matches show a one-line preview below the connection
-line. Select **Filter by current connection** beside the search field to show only
+and saved transcripts in the background. In each group (pinned, then others), title and
+connection matches show ahead of message-body matches, and body matches show a one-line
+preview below the connection line. Select **Filter by current connection** beside the search field to show only
 conversations for the active tab's connection (including conversations whose tab is
 closed). This toggle is disabled when the active tab has no connection.
 When you send the first message, Qrow sends it to Codex in a separate, unsaved

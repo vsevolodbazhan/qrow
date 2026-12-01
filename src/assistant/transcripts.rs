@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, VecDeque},
+    io::{BufRead as _, BufReader, Read as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
@@ -351,15 +352,54 @@ type Failed = Arc<Mutex<BTreeSet<String>>>;
 
 /// Maximum characters in a single-line transcript search snippet.
 const MAX_SNIPPET_CHARS: usize = 72;
+/// Maximum leading characters kept before the match so the matched phrase
+/// stays visible in narrow (230px) thread list rows before ellipsis truncation.
+const MAX_LEADING_CONTEXT_CHARS: usize = 12;
 
-/// Searches `text` case-insensitively for `needle_lower` (which must already be
-/// lowercase) and returns a compact single-line snippet around the first match.
-/// Uses a character-offset map so Unicode case-folding that changes string
-/// length (for example `İ` or `ß`) never slices mid-character.
-pub fn match_snippet(text: &str, needle_lower: &str) -> Option<String> {
-    if needle_lower.is_empty() || text.trim().is_empty() {
+/// Normalizes text or a search query with the same whitespace collapse and
+/// per-character Unicode lowercase mapping so queries and transcript text
+/// always agree (for example Greek `ΟΣ` and multi-space phrases).
+pub fn normalize_search_query(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len().min(4096));
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                normalized.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
+    normalized
+}
+
+/// Searches `text` case-insensitively for `needle` (normalized using
+/// [`normalize_search_query`]) and returns a compact single-line snippet with
+/// the match positioned near the start.
+///
+/// Uses a cheap single-string pre-check before building any character-offset
+/// map, and slices by character offsets so Unicode case-folding that changes
+/// string length (for example `İ` or `ß`) never slices mid-character.
+pub fn match_snippet(text: &str, needle: &str) -> Option<String> {
+    let needle_norm = normalize_search_query(needle);
+    if needle_norm.is_empty() || text.trim().is_empty() {
         return None;
     }
+    // Cheap pre-check: avoid allocating `collapsed`, `orig_chars`, and
+    // `lower_to_orig_char` for the vast majority of non-matching messages.
+    let lower_fast = normalize_search_query(text);
+    if !lower_fast.contains(&needle_norm) {
+        return None;
+    }
+
     // Collapse runs of whitespace into single spaces so snippets are always one line.
     let mut collapsed = String::with_capacity(text.len().min(4096));
     let mut prev_space = true;
@@ -390,24 +430,13 @@ pub fn match_snippet(text: &str, needle_lower: &str) -> Option<String> {
             }
         }
     }
-    let match_byte = lower.find(needle_lower)?;
-    let match_end_byte = (match_byte + needle_lower.len()).min(lower.len());
+    let match_byte = lower.find(&needle_norm)?;
     let start_char = lower_to_orig_char[match_byte];
-    let end_char = if match_end_byte > 0 {
-        lower_to_orig_char[match_end_byte - 1] + 1
-    } else {
-        start_char
-    };
     let total_chars = orig_chars.len();
-    if total_chars <= MAX_SNIPPET_CHARS {
-        return Some(collapsed.to_owned());
-    }
-    let match_len = end_char.saturating_sub(start_char);
-    let context = MAX_SNIPPET_CHARS.saturating_sub(match_len) / 2;
-    let mut win_start = start_char.saturating_sub(context);
+    let win_start = start_char.saturating_sub(MAX_LEADING_CONTEXT_CHARS);
     let win_end = (win_start + MAX_SNIPPET_CHARS).min(total_chars);
-    if win_end - win_start < MAX_SNIPPET_CHARS {
-        win_start = win_end.saturating_sub(MAX_SNIPPET_CHARS);
+    if win_start == 0 && win_end == total_chars {
+        return Some(collapsed.to_owned());
     }
     let body: String = orig_chars[win_start..win_end].iter().collect();
     let mut snippet = String::new();
@@ -421,28 +450,71 @@ pub fn match_snippet(text: &str, needle_lower: &str) -> Option<String> {
     Some(snippet)
 }
 
-/// Searches a saved `.jsonl` transcript file for `needle_lower` (already
-/// lowercase), inspecting only `User` and `Assistant` message text (skipping
-/// tool calls, tool details, and error entries).
-pub fn search_transcript_file(
+/// Slim JSONL projection for full-text search so saved files skip decoding
+/// large `detail`, `structured`, and retry fields.
+#[derive(Deserialize)]
+struct SearchEntry {
+    speaker: StoredSpeaker,
+    text: String,
+}
+
+/// Searches a saved `.jsonl` transcript file for `needle`, inspecting only
+/// `User` and `Assistant` message text (skipping tool calls, tool details, and
+/// error entries). Streams records line-by-line and stops early when
+/// `is_cancelled()` becomes true.
+pub fn search_transcript_file_cancellable(
     directory: &Path,
     thread_id: &str,
-    needle_lower: &str,
+    needle: &str,
+    is_cancelled: impl Fn() -> bool,
 ) -> Option<String> {
-    if needle_lower.is_empty() {
+    let needle_norm = normalize_search_query(needle);
+    if needle_norm.is_empty() || is_cancelled() {
         return None;
     }
-    let transcript = load(directory, thread_id).ok().flatten()?;
-    for entry in &transcript.entries {
+    let path = transcript_path(directory, thread_id)?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES as u64));
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let header: Header = serde_json::from_str(line.trim_end()).ok()?;
+    if header.version != TRANSCRIPT_VERSION {
+        return None;
+    }
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<SearchEntry>(trimmed) else {
+            continue;
+        };
         if matches!(
             entry.speaker,
             StoredSpeaker::User | StoredSpeaker::Assistant
-        ) && let Some(snippet) = match_snippet(&entry.text, needle_lower)
+        ) && let Some(snippet) = match_snippet(&entry.text, &needle_norm)
         {
             return Some(snippet);
         }
     }
     None
+}
+
+/// Searches a saved `.jsonl` transcript file for `needle`, inspecting only
+/// `User` and `Assistant` message text (skipping tool calls, tool details, and
+/// error entries).
+pub fn search_transcript_file(directory: &Path, thread_id: &str, needle: &str) -> Option<String> {
+    search_transcript_file_cancellable(directory, thread_id, needle, || false)
 }
 
 /// Saves and deletes transcript files on a writer thread, in order. The
@@ -895,16 +967,30 @@ mod tests {
         let unicode = "İstanbul Заказы по датам и статусам";
         assert!(match_snippet(unicode, "заказы").is_some());
         assert!(match_snippet(unicode, "i\u{307}stanbul").is_some());
-        // Long text trims around the match with ellipsis.
+        // Greek final sigma and multi-space queries normalize identically to text.
+        assert!(match_snippet("Check ΟΣ revenue", "ΟΣ").is_some());
+        assert!(match_snippet("Count monthly bookings", "monthly   bookings").is_some());
+        // Long text trims around the match with capped leading context so the
+        // matched phrase stays visible in narrow rows.
         let long = format!(
-            "{} target_metric {}",
+            "{} blue-terminal-917 {}",
             "prefix ".repeat(30),
             "suffix ".repeat(30)
         );
-        let snippet = match_snippet(&long, "target_metric").unwrap();
-        assert!(snippet.contains("target_metric"));
+        let snippet = match_snippet(&long, "blue-terminal-917").unwrap();
+        assert!(snippet.contains("blue-terminal-917"));
         assert!(snippet.starts_with('…') && snippet.ends_with('…'));
         assert!(snippet.chars().count() <= MAX_SNIPPET_CHARS + 2);
+        let prefix_chars = snippet
+            .split("blue-terminal-917")
+            .next()
+            .unwrap()
+            .chars()
+            .count();
+        assert!(
+            prefix_chars <= MAX_LEADING_CONTEXT_CHARS + 1,
+            "Match should appear near start of snippet, got {prefix_chars} leading chars in {snippet:?}"
+        );
     }
 
     #[test]
@@ -930,6 +1016,15 @@ mod tests {
         assert!(
             search_transcript_file(&folder, "thread-search", "north america")
                 .is_some_and(|s| s.contains("North America"))
+        );
+        assert_eq!(
+            search_transcript_file_cancellable(
+                &folder,
+                "thread-search",
+                "quarterly revenue",
+                || { true }
+            ),
+            None
         );
         assert_eq!(
             search_transcript_file(&folder, "thread-search", "secret_error_token_xyz"),

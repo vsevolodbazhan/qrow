@@ -835,17 +835,9 @@ impl Qrow {
         };
         conversation.pinned = !conversation.pinned;
         self.changed(cx);
-        if let Some(index) = self
-            .assistant_pane
+        self.assistant_pane
             .read(cx)
-            .listed_conversations(self, cx)
-            .iter()
-            .position(|(conversation, _)| conversation.thread_id == thread_id)
-        {
-            self.assistant_pane
-                .read(cx)
-                .reveal_listed_conversation(index);
-        }
+            .reveal_thread_in_list(thread_id.to_owned());
     }
 
     /// Builds the actions of the pane header menu and the thread list context

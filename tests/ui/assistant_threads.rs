@@ -455,6 +455,11 @@ fn pinning_and_unpinning_conversations_sorts_and_persists(cx: &mut TestAppContex
         let old_bounds = bounds_of(window, "assistant-thread-thread-old");
         let new_bounds = bounds_of(window, "assistant-thread-thread-new");
         assert!(old_bounds.top() < new_bounds.top());
+        let height_diff = f32::from(old_bounds.size.height - new_bounds.size.height).abs();
+        assert!(
+            height_diff <= 1.,
+            "Pin divider shrank the first unpinned button by {height_diff}px"
+        );
     });
 
     // Pin state persists across restart.
@@ -535,9 +540,19 @@ fn connection_filter_scopes_thread_list_to_active_tab_connection(cx: &mut TestAp
     app.wait_for(cx, "assistant-thread-thread-analytics");
 
     // Enable connection filter on Warehouse: keeps attached & detached Warehouse threads, hides Analytics.
+    app.update(cx, |window, _| {
+        assert_eq!(
+            window.find("assistant-thread-connection-filter").checked(),
+            Some(false)
+        );
+    });
     app.click(cx, "assistant-thread-connection-filter");
     app.wait_gone(cx, "assistant-thread-thread-analytics");
     app.update(cx, |window, _| {
+        assert_eq!(
+            window.find("assistant-thread-connection-filter").checked(),
+            Some(true)
+        );
         assert!(window.try_find("assistant-thread-thread-wh-open").is_some());
         assert!(
             window
@@ -584,6 +599,9 @@ fn connection_filter_scopes_thread_list_to_active_tab_connection(cx: &mut TestAp
 #[gpui_kit::test]
 fn connection_filter_is_disabled_without_an_active_connection(cx: &mut TestAppContext) {
     let (app, _codex) = launch(cx, |workspace, _| {
+        workspace.profiles.clear();
+        workspace.tabs = vec![SavedTab::new(1, None)];
+        workspace.active_tab = 0;
         let mut detached =
             AssistantConversation::new("thread-detached", AssistantExecutionMode::AskBeforeRunning);
         detached.title = "Detached Thread".into();
@@ -595,16 +613,65 @@ fn connection_filter_is_disabled_without_an_active_connection(cx: &mut TestAppCo
     app.show_threads(cx);
     app.wait_for(cx, "assistant-thread-thread-detached");
 
-    // Clicking the disabled filter button leaves the conversation visible.
+    // Filter button is explicitly disabled (no click action) and clicking it
+    // does not toggle it on or hide the conversation.
+    app.update(cx, |window, _| {
+        let filter = window.find("assistant-thread-connection-filter");
+        assert!(!filter.is_clickable());
+        assert_eq!(filter.checked(), Some(false));
+    });
     app.click(cx, "assistant-thread-connection-filter");
     app.settle(cx);
     app.update(cx, |window, _| {
+        let filter = window.find("assistant-thread-connection-filter");
+        assert!(!filter.is_clickable());
+        assert_eq!(filter.checked(), Some(false));
         assert!(
             window
                 .try_find("assistant-thread-thread-detached")
                 .is_some()
         );
     });
+}
+
+#[gpui_kit::test]
+fn pinning_works_while_busy_and_for_other_harness_conversations(cx: &mut TestAppContext) {
+    let (app, codex) = launch(cx, |workspace, _| {
+        workspace.settings.assistant.panel_width = 900.;
+
+        let mut claude =
+            AssistantConversation::new("thread-claude", AssistantExecutionMode::AskBeforeRunning);
+        claude.harness = qrow::model::AssistantHarness::Claude;
+        claude.title = "Claude Review".into();
+        claude.title_source = AssistantTitleSource::User;
+        claude.last_activity = 50;
+        workspace.assistant.conversations.push(claude);
+    });
+    app.open_assistant(cx);
+    app.dispatch(cx, ToggleSidebar);
+    app.wait_gone(cx, "add-connection");
+    app.send(cx, "Title before first reply Hold title generation");
+    app.wait_until(cx, "held busy reply", REPLY_TIMEOUT, |_, _| {
+        codex.marked("first-reply-pending")
+    });
+
+    // Pin the busy active Codex conversation from the header menu.
+    app.click(cx, "assistant-conversation-menu");
+    app.choose(cx, "popup-menu", "Pin");
+    app.wait_for(cx, "assistant-thread-pin-synthetic-thread-1");
+
+    // Pin the other-harness (Claude) conversation from its thread-list context menu.
+    app.wait_for(cx, "assistant-thread-thread-claude");
+    app.update(cx, |window, cx| {
+        let target = window.find("assistant-thread-thread-claude");
+        crate::support::pointer_click(window, &target, gpui_kit::MouseButton::Right, cx);
+    });
+    app.wait_for(cx, "popup-menu");
+    app.choose(cx, "popup-menu", "Pin");
+    app.wait_for(cx, "assistant-thread-pin-thread-claude");
+
+    codex.mark("title-generation-release");
+    codex.mark("first-reply-release");
 }
 
 #[gpui_kit::test]
@@ -666,10 +733,30 @@ fn transcript_search_finds_unopened_saved_messages_and_ranks_title_matches_first
     app.wait_for(cx, "assistant-thread-match-thread-body");
     app.wait_for(cx, "assistant-thread-thread-title");
 
-    // Title match ranks ahead of body-only match even though thread-body has newer last_activity.
+    // Title match ranks ahead of body-only match even though thread-body has newer last_activity,
+    // and the body-match row exposes the matched snippet in its accessible label.
     app.update(cx, |window, _| {
         let title_bounds = bounds_of(window, "assistant-thread-thread-title");
         let body_bounds = bounds_of(window, "assistant-thread-thread-body");
         assert!(title_bounds.top() < body_bounds.top());
+        let body_label = label(window, "assistant-thread-thread-body").unwrap();
+        assert!(
+            body_label.contains("matches message:") && body_label.contains("unique_metric_alpha"),
+            "Expected body match snippet in accessible label, got {body_label:?}"
+        );
+    });
+
+    // Pinning the body-only match moves it above the unpinned title match.
+    app.update(cx, |window, cx| {
+        let target = window.find("assistant-thread-thread-body");
+        crate::support::pointer_click(window, &target, gpui_kit::MouseButton::Right, cx);
+    });
+    app.wait_for(cx, "popup-menu");
+    app.choose(cx, "popup-menu", "Pin");
+    app.wait_for(cx, "assistant-thread-pin-thread-body");
+    app.update(cx, |window, _| {
+        let title_bounds = bounds_of(window, "assistant-thread-thread-title");
+        let body_bounds = bounds_of(window, "assistant-thread-thread-body");
+        assert!(body_bounds.top() < title_bounds.top());
     });
 }
