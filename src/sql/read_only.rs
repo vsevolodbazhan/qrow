@@ -368,10 +368,15 @@ fn check_statement(
     }
     if strict_auto_run
         && database_type == DatabaseType::Kyuubi
-        && tokens.iter().any(|&(text, kind)| {
+        && tokens.windows(2).any(|pair| {
+            let (text, kind) = pair[0];
+            let followed_by_call = pair[1].0 == "(";
+            if !followed_by_call {
+                return false;
+            }
             let name = if is_word(text, kind) {
                 Some(text)
-            } else if kind == Kind::Identifier {
+            } else if matches!(kind, Kind::Identifier | Kind::String) {
                 quoted_name(text)
             } else {
                 None
@@ -693,17 +698,19 @@ mod tests {
         for sql in [
             "SELECT reflect('java.lang.Runtime', 'getRuntime')",
             "SELECT `reflect`('java.lang.Runtime', 'getRuntime')",
+            "SELECT \"reflect\"('java.lang.Runtime', 'getRuntime')",
             "SELECT try_reflect('java.lang.Runtime', 'getRuntime')",
             "SELECT java_method('java.lang.Runtime', 'getRuntime')",
             "SELECT IDENTIFIER('ref' || 'lect')('java.lang.Runtime', 'getRuntime')",
         ] {
             assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
         }
-        // JOIN ... USING (including with map()) and array TRANSFORM() stay allowed.
+        // JOIN ... USING (including with map()), array TRANSFORM(), and identifier aliases stay allowed.
         for sql in [
             "SELECT * FROM a JOIN b USING (id)",
             "SELECT map('id', id) FROM a JOIN b USING (id)",
             "SELECT TRANSFORM(arr, x -> x + 1) FROM t",
+            "SELECT 1 AS `identifier`, 'reflect' AS label",
         ] {
             assert!(check(sql, DatabaseType::Kyuubi).is_ok(), "{sql}");
             assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_ok(), "{sql}");
