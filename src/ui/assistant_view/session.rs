@@ -79,6 +79,10 @@ pub(in crate::ui) struct PendingQuery {
     /// The conversation runs queries automatically, but this query waits,
     /// because the assistant searched the web in its turn.
     pub held_after_web_search: bool,
+    /// The query tab's connection has read-only mode turned on.
+    pub connection_read_only: bool,
+    /// Qrow's SQL read-only check accepted this statement as read-only.
+    pub sql_read_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -724,6 +728,8 @@ mod tests {
             detached: false,
             first_row: 0,
             held_after_web_search: false,
+            connection_read_only: false,
+            sql_read_only: true,
         }
     }
 

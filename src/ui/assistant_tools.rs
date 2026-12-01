@@ -964,11 +964,13 @@ impl Qrow {
                     success: false,
                     content: json!({"version": 1, "error": error}),
                 })?;
-            // Blocked SQL never asks for approval.
-            if let Some(profile) = self
+            let profile = self
                 .profiles
                 .iter()
-                .find(|profile| profile.id == args.connection_id)
+                .find(|profile| profile.id == args.connection_id);
+            let connection_read_only = profile.is_some_and(|profile| profile.read_only);
+            // Blocked SQL never asks for approval.
+            if let Some(profile) = profile
                 && let Err(error) = profile.check_read_only(&plan.sql)
             {
                 return Err(failure("read_only_connection", error.to_string()));
@@ -997,7 +999,13 @@ impl Qrow {
                 .find(|conversation| conversation.thread_id == call.thread_id)
                 .map(|conversation| conversation.execution_mode)
                 .unwrap_or_default();
-            let automatic = mode == crate::model::AssistantExecutionMode::RunAutomatically;
+            let sql_read_only =
+                crate::sql::read_only::check(&plan.sql, document.database_type).is_ok();
+            let automatic = match mode {
+                crate::model::AssistantExecutionMode::AskBeforeRunning => false,
+                crate::model::AssistantExecutionMode::AutoRunReadOnly => sql_read_only,
+                crate::model::AssistantExecutionMode::RunAutomatically => true,
+            };
             // Web results can tell the assistant to run SQL, so a query after
             // a search in the same turn always waits for approval.
             let searched = self
@@ -1017,6 +1025,8 @@ impl Qrow {
                 detached: false,
                 first_row: 0,
                 held_after_web_search: automatic && searched,
+                connection_read_only,
+                sql_read_only,
             });
             if approved {
                 self.begin_assistant_query(&call.thread_id, cx);
@@ -1617,6 +1627,8 @@ impl Qrow {
                 detached: false,
                 first_row,
                 held_after_web_search: false,
+                connection_read_only: false,
+                sql_read_only: true,
             };
             self.thread_run_mut(&call.thread_id).pending_query = Some(pending);
             self.record_assistant_query_started(&call.thread_id, cx);

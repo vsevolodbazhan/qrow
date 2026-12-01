@@ -68,6 +68,7 @@ mod pane;
 mod reveal;
 mod session;
 mod sign_in;
+mod sql_preview;
 mod thread_list;
 mod transcript;
 mod transcript_view;

@@ -15,6 +15,13 @@ impl Qrow {
         }
         let text = self.assistant_composer(cx).read(cx).value().to_string();
         if text.trim().is_empty() {
+            if !self.dialog_open()
+                && self.menu.is_none()
+                && let Some(thread) = self.displayed_thread()
+                && self.shown_conversation().pending_approval.is_some()
+            {
+                self.approve_assistant_query(&thread, window, cx);
+            }
             return;
         }
         if text.len() > MAX_MESSAGE_BYTES {
