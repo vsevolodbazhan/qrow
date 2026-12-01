@@ -1092,3 +1092,70 @@ fn assistant_keeps_postgres_continued_string_newlines() {
     assert_eq!(edited.sql, long);
     assert!(!edited.formatted);
 }
+
+#[test]
+fn stale_revision_and_selection_errors_include_live_editor_state() {
+    let (tab, connection) = ids();
+    let broker = ToolBroker::new(Some(target(tab, connection)));
+    let mut doc = document(tab, connection, "SELECT 1;\nSELECT 2");
+    doc.revision = 5;
+    doc.selected_range = Some(10..18);
+
+    let err = broker
+        .plan_edit(
+            call(),
+            &EditRequest {
+                version: TOOL_SCHEMA_VERSION,
+                tab_id: tab,
+                connection_id: Some(connection),
+                editor_revision: 4,
+                edits: vec![TextEdit {
+                    start: 0,
+                    end: 0,
+                    replacement: "-- hi\n".into(),
+                }],
+                replace_existing: false,
+            },
+            &doc,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ToolErrorCode::StaleRevision);
+    assert_eq!(err.current_editor_revision, Some(5));
+    assert_eq!(err.current_selected_range, Some(10..18));
+
+    let err = broker
+        .plan_run(
+            call(),
+            &RunRequest {
+                version: TOOL_SCHEMA_VERSION,
+                tab_id: tab,
+                connection_id: connection,
+                editor_revision: 5,
+                statement_range: None,
+            },
+            &doc,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ToolErrorCode::StaleTarget);
+    assert_eq!(err.current_editor_revision, Some(5));
+    assert_eq!(err.current_selected_range, Some(10..18));
+}
+
+#[test]
+fn build_fork_context_bounds_size_and_trims_oldest_messages_first() {
+    assert_eq!(build_fork_context(&[]), None);
+    let short = build_fork_context(&[("User", "Count rows"), ("Assistant", "42 rows.")]).unwrap();
+    assert_eq!(short, "User:\nCount rows\n\nAssistant:\n42 rows.");
+
+    let messages = vec![
+        ("User", "oldest question that should be trimmed first"),
+        ("Assistant", "older reply"),
+        ("User", "newest question"),
+        ("Assistant", "newest answer"),
+    ];
+    let bounded = build_fork_context_with_limit(&messages, 120).unwrap();
+    assert!(bounded.len() <= 120);
+    assert!(bounded.starts_with("[Earlier messages omitted due to length.]"));
+    assert!(bounded.contains("newest answer"));
+    assert!(!bounded.contains("oldest question"));
+}

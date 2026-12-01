@@ -240,6 +240,61 @@ pub struct SelectedTabContext {
     pub latest_error: Option<String>,
 }
 
+/// Maximum encoded size of `prior_conversation_prefix` sent on the first turn
+/// of a forked conversation.
+pub const MAX_FORK_CONTEXT_BYTES: usize = 64 * 1024;
+
+/// Builds a bounded plain-text summary of prior conversation messages up to a
+/// fork point, trimming oldest messages first when the summary exceeds
+/// `MAX_FORK_CONTEXT_BYTES`.
+pub fn build_fork_context(messages: &[(&str, &str)]) -> Option<String> {
+    build_fork_context_with_limit(messages, MAX_FORK_CONTEXT_BYTES)
+}
+
+pub fn build_fork_context_with_limit(
+    messages: &[(&str, &str)],
+    max_bytes: usize,
+) -> Option<String> {
+    const TRIMMED_HEADER: &str = "[Earlier messages omitted due to length.]\n\n";
+    let formatted: Vec<String> = messages
+        .iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(role, text)| format!("{role}:\n{text}"))
+        .collect();
+    if formatted.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let full = formatted.join("\n\n");
+    if full.len() <= max_bytes {
+        return Some(full);
+    }
+    let budget = max_bytes.saturating_sub(TRIMMED_HEADER.len());
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for chunk in formatted.iter().rev() {
+        let sep = if kept.is_empty() { 0 } else { 2 };
+        if used + sep + chunk.len() <= budget {
+            used += sep + chunk.len();
+            kept.push(chunk.as_str());
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        let last = formatted.last().unwrap();
+        if budget == 0 {
+            return None;
+        }
+        let mut end = budget.min(last.len());
+        while end > 0 && !last.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (end > 0).then(|| format!("{TRIMMED_HEADER}{}", &last[..end]));
+    }
+    kept.reverse();
+    Some(format!("{TRIMMED_HEADER}{}", kept.join("\n\n")))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WorkspaceContext {
     pub version: u32,
@@ -262,6 +317,10 @@ pub struct WorkspaceContext {
     /// Whether the notes of an earlier message still apply.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub connection_notes_unchanged: bool,
+    /// Bounded prior conversation messages when this conversation was forked
+    /// from an earlier point. Sent once on the first turn of the fork.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_conversation_prefix: Option<String>,
 }
 
 /// Returns up to `MAX_CONTEXT_STATEMENTS` ranges of the statements that
@@ -337,7 +396,13 @@ impl WorkspaceContext {
             dbt: None,
             connection_notes: None,
             connection_notes_unchanged: false,
+            prior_conversation_prefix: None,
         }
+    }
+
+    pub fn with_prior_conversation_prefix(mut self, prefix: Option<String>) -> Self {
+        self.prior_conversation_prefix = prefix.filter(|text| !text.trim().is_empty());
+        self
     }
 
     pub fn with_catalog(mut self, catalog: Option<super::catalog::CatalogContext>) -> Self {
@@ -471,6 +536,10 @@ pub enum ToolErrorCode {
 pub struct ToolError {
     pub code: ToolErrorCode,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_editor_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_selected_range: Option<Range<usize>>,
 }
 
 impl ToolError {
@@ -478,7 +547,15 @@ impl ToolError {
         Self {
             code,
             message: message.into(),
+            current_editor_revision: None,
+            current_selected_range: None,
         }
+    }
+
+    fn with_editor_state(mut self, revision: u64, selected_range: Option<Range<usize>>) -> Self {
+        self.current_editor_revision = Some(revision);
+        self.current_selected_range = selected_range;
+        self
     }
 }
 
@@ -684,8 +761,9 @@ impl ToolBroker {
         if document.selected_range != target.selected_range {
             return Err(ToolError::new(
                 ToolErrorCode::StaleTarget,
-                "The editor selection changed. Send another message to set a new target.",
-            ));
+                "The editor selection changed. Call workspace-read-context to refresh the target and retry.",
+            )
+            .with_editor_state(document.revision, document.selected_range.clone()));
         }
         let range = request
             .statement_range
@@ -772,8 +850,9 @@ impl ToolBroker {
         if editor_revision != document.revision {
             return Err(ToolError::new(
                 ToolErrorCode::StaleRevision,
-                "The query changed. Review it and wait for a new user instruction.",
-            ));
+                "The query changed. Call workspace-read-context or tab-read-sql to read the updated SQL and retry with current_editor_revision.",
+            )
+            .with_editor_state(document.revision, document.selected_range.clone()));
         }
         Ok(())
     }

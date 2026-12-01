@@ -295,8 +295,26 @@ impl Qrow {
                     .assistant_state
                     .new_conversation_tabs
                     .remove(&first.tab_id);
+                let pending_fork = self.assistant_state.pending_forks.remove(&first.tab_id);
+                if let Some(fork) = &pending_fork {
+                    entry.title = fork.title.clone();
+                    entry.title_source = AssistantTitleSource::User;
+                    entry.fork_context = fork.prior_context.clone();
+                    self.assistant_state
+                        .transcripts
+                        .insert(id.clone(), fork.entries.clone());
+                }
                 self.assistant.conversations.push(entry);
                 if !self.send_assistant_message(&id, first.text.clone(), cx) {
+                    if let Some(fork) = pending_fork {
+                        self.assistant_state.transcripts.remove(&id);
+                        self.assistant
+                            .conversations
+                            .retain(|conversation| conversation.thread_id != id);
+                        self.assistant_state
+                            .pending_forks
+                            .insert(first.tab_id, fork);
+                    }
                     self.restore_first_message(first, window, cx);
                 }
                 if self.displayed_thread().as_deref() == Some(id.as_str()) {

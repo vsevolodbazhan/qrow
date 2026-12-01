@@ -656,10 +656,15 @@ impl AssistantPane {
         let displayed_title = displayed
             .as_deref()
             .and_then(|thread| qrow.assistant.conversation(thread))
-            .map_or_else(
-                || "New conversation".to_owned(),
-                |conversation| conversation.title.clone(),
-            );
+            .map(|conversation| conversation.title.clone())
+            .or_else(|| {
+                (displayed.is_none() && qrow.assistant_state.browsed_thread.is_none())
+                    .then(|| qrow.active_tab_id())
+                    .flatten()
+                    .and_then(|tab| qrow.assistant_state.pending_forks.get(&tab))
+                    .map(|fork| fork.title.clone())
+            })
+            .unwrap_or_else(|| "New conversation".to_owned());
         let title_generating = qrow.assistant_title_generating(selected);
         let threads_label = if show_threads {
             "Hide conversations"

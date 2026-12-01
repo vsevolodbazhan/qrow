@@ -664,6 +664,8 @@ impl Qrow {
             self.assistant_state.transcripts.clear();
             self.assistant_state.older_cursors.clear();
             self.assistant_state.loaded_cursors.clear();
+            self.assistant_state.expanded_groups.clear();
+            self.assistant_state.pending_forks.clear();
             self.assistant_state.notice = None;
             self.assistant_state.status = super::assistant_view::Status::Idle;
             self.assistant_state.stop();

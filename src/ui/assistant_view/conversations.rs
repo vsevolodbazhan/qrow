@@ -179,6 +179,7 @@ impl Qrow {
             .remove(&ComposerTarget::Tab(tab_id));
         self.assistant_state.draft_modes.remove(&tab_id);
         self.assistant_state.new_conversation_tabs.remove(&tab_id);
+        self.assistant_state.pending_forks.remove(&tab_id);
     }
 
     /// Ends the live state of all conversations after Codex stops. A first
@@ -359,6 +360,116 @@ impl Qrow {
             .insert(self.tabs[index].saved.id);
         self.activate(index, window, cx);
         self.focus_assistant_composer(window, cx);
+    }
+
+    /// Forks the displayed conversation up to `up_to_entry_id` into a new query
+    /// tab, copying the current tab's SQL and seeding the new conversation with
+    /// a bounded transcript prefix on its first turn.
+    pub(in crate::ui) fn fork_assistant_conversation(
+        &mut self,
+        source_thread: Option<&str>,
+        up_to_entry_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open() {
+            return;
+        }
+        let (source_title, source_mode, source_profile, source_sql, source_entries) =
+            if let Some(thread_id) = source_thread {
+                let Some(conversation) = self.assistant.conversation(thread_id) else {
+                    return;
+                };
+                let tab_index = self.thread_tab_index(thread_id);
+                let profile = tab_index
+                    .and_then(|idx| self.tabs[idx].saved.profile)
+                    .or(conversation.detached_profile)
+                    .filter(|id| self.profiles.iter().any(|p| p.id == *id))
+                    .or_else(|| self.active_profile());
+                let sql = tab_index
+                    .map(|idx| self.tabs[idx].input.read(cx).value().to_string())
+                    .unwrap_or_default();
+                let Some(entries) = self.assistant_state.transcripts.get(thread_id) else {
+                    return;
+                };
+                (
+                    conversation.title.clone(),
+                    conversation.execution_mode,
+                    profile,
+                    sql,
+                    entries.as_slice(),
+                )
+            } else {
+                let Some(tab_id) = self.active_tab_id() else {
+                    return;
+                };
+                let Some(fork) = self.assistant_state.pending_forks.get(&tab_id) else {
+                    return;
+                };
+                let profile = self.tabs[self.active].saved.profile;
+                let sql = self.tabs[self.active].input.read(cx).value().to_string();
+                let mode = self
+                    .assistant_state
+                    .draft_modes
+                    .get(&tab_id)
+                    .copied()
+                    .unwrap_or(self.settings.assistant.default_execution_mode);
+                (
+                    fork.title.clone(),
+                    mode,
+                    profile,
+                    sql,
+                    fork.entries.as_slice(),
+                )
+            };
+        let Some(pos) = source_entries
+            .iter()
+            .position(|entry| entry.id == up_to_entry_id)
+        else {
+            return;
+        };
+        let prefix_slice = &source_entries[..=pos];
+        let cloned_entries: Vec<TranscriptEntry> = prefix_slice
+            .iter()
+            .map(TranscriptEntry::cloned_for_fork)
+            .collect();
+        let context_messages: Vec<(&str, &str)> = prefix_slice
+            .iter()
+            .filter(|entry| entry.tool.is_none())
+            .filter_map(|entry| match entry.speaker {
+                Speaker::User => Some(("User", entry.text())),
+                Speaker::Assistant => Some(("Assistant", entry.text())),
+                Speaker::Activity | Speaker::Error => None,
+            })
+            .collect();
+        let prior_context = crate::assistant::broker::build_fork_context(&context_messages);
+        let fork_title = fork_conversation_title(&source_title);
+
+        let index = self.add_tab(source_profile, window, cx);
+        let new_tab_id = self.tabs[index].saved.id;
+        if !source_sql.is_empty() {
+            let editor = self.tabs[index].input.clone();
+            editor.update(cx, |editor, cx| {
+                editor.replace_all(source_sql, window, cx);
+            });
+            self.tabs[index].revision = self.tabs[index].revision.saturating_add(1);
+        }
+        self.name_assistant_tab(new_tab_id, &fork_title);
+        self.assistant_state
+            .draft_modes
+            .insert(new_tab_id, source_mode);
+        self.assistant_state.pending_forks.insert(
+            new_tab_id,
+            PendingFork {
+                title: fork_title,
+                entries: cloned_entries,
+                prior_context,
+            },
+        );
+        self.assistant_state.browsed_thread = None;
+        self.activate(index, window, cx);
+        self.focus_assistant_composer(window, cx);
+        self.changed(cx);
     }
 
     pub(super) fn name_assistant_tab(&mut self, tab_id: Uuid, title: &str) {
@@ -732,4 +843,19 @@ impl Qrow {
         }
         requested
     }
+}
+
+/// Builds a bounded title for a forked conversation.
+fn fork_conversation_title(source_title: &str) -> String {
+    const SUFFIX: &str = " (fork)";
+    let base = source_title.trim();
+    let base = base.strip_suffix(SUFFIX).unwrap_or(base);
+    let base = if base.is_empty() {
+        "Conversation"
+    } else {
+        base
+    };
+    let max_base = MAX_ASSISTANT_CONVERSATION_TITLE.saturating_sub(SUFFIX.chars().count());
+    let truncated: String = base.chars().take(max_base).collect();
+    format!("{}{SUFFIX}", truncated.trim_end())
 }

@@ -65,6 +65,35 @@ impl Qrow {
         cx.notify();
     }
 
+    /// Re-sends a previous prompt when the conversation is idle and runs on the
+    /// active harness (e.g., from a failed turn's Retry button or a user message).
+    pub(in crate::ui) fn retry_assistant_message(
+        &mut self,
+        thread_id: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.assistant_state.status, Status::Ready)
+            || !self.conversation_runs(thread_id)
+            || self.thread_status(thread_id).busy()
+        {
+            return;
+        }
+        if text.trim().is_empty() || text.len() > MAX_MESSAGE_BYTES {
+            return;
+        }
+        let sent = if self.assistant_state.browsed_thread.as_deref() == Some(thread_id) {
+            self.send_detached_assistant_message(thread_id, text, window, cx)
+        } else {
+            self.send_assistant_message(thread_id, text, cx)
+        };
+        if sent {
+            self.scroll_assistant_to_bottom(cx);
+            cx.notify();
+        }
+    }
+
     /// Gives a closed conversation a new query tab only when its next message
     /// can start. A rejected message leaves the conversation detached.
     pub(super) fn send_detached_assistant_message(
@@ -352,6 +381,12 @@ impl Qrow {
         taken: bool,
         cx: &mut Context<Self>,
     ) {
+        if taken
+            && let Some(conversation) = self.assistant.conversation_mut(thread_id)
+            && conversation.fork_context.take().is_some()
+        {
+            self.changed(cx);
+        }
         let run = self.thread_run_mut(thread_id);
         let Some(record) = run.pending_notes.pop_front() else {
             return;
@@ -537,11 +572,16 @@ impl Qrow {
                 profile.database_type,
             ))
         });
+        let prior_conversation_prefix = self
+            .assistant
+            .conversation(thread_id)
+            .and_then(|conversation| conversation.fork_context.clone());
         serde_json::to_value(
             WorkspaceContext::new(self.settings.sql_style(), connections, tabs, selected_tab)
                 .with_catalog(catalog)
                 .with_dbt(dbt)
-                .with_notes(notes),
+                .with_notes(notes)
+                .with_prior_conversation_prefix(prior_conversation_prefix),
         )
         .unwrap_or(json!({"version": 1}))
     }

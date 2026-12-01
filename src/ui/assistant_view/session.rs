@@ -239,6 +239,14 @@ pub(in crate::ui) struct FirstMessage {
     pub entry: TranscriptEntry,
 }
 
+/// A forked conversation attached to a new query tab before its first message
+/// creates a remote harness thread.
+pub(in crate::ui) struct PendingFork {
+    pub title: String,
+    pub entries: Vec<TranscriptEntry>,
+    pub prior_context: Option<String>,
+}
+
 /// A conversation, or a tab that does not have one yet.
 #[derive(Clone, Debug)]
 pub(super) enum ModeTarget {
@@ -317,6 +325,8 @@ pub(in crate::ui) struct AssistantState {
     pub save_transcripts: Option<Task<()>>,
     /// Anchor entry IDs of expanded exploration tool-call groups.
     pub expanded_groups: BTreeSet<Uuid>,
+    /// Forked conversations awaiting their first message on a newly opened tab.
+    pub pending_forks: BTreeMap<Uuid, PendingFork>,
 }
 
 impl AssistantState {
@@ -356,6 +366,7 @@ impl AssistantState {
             local: BTreeMap::new(),
             save_transcripts: None,
             expanded_groups: BTreeSet::new(),
+            pending_forks: BTreeMap::new(),
         }
     }
 
@@ -538,7 +549,15 @@ impl Qrow {
         let entries = thread
             .as_deref()
             .and_then(|thread| self.assistant_state.transcripts.get(thread))
-            .map_or(&[][..], Vec::as_slice);
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (thread.is_none() && self.assistant_state.browsed_thread.is_none())
+                    .then_some(active_tab)
+                    .flatten()
+                    .and_then(|tab| self.assistant_state.pending_forks.get(&tab))
+                    .map(|fork| fork.entries.as_slice())
+            })
+            .unwrap_or(&[]);
         Shown {
             thread,
             run,

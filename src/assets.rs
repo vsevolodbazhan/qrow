@@ -69,6 +69,7 @@ gpui_kit::assets::icon_assets!(
         Layers,
         SquareFunction,
         Code,
+        GitBranch,
     ]
 );
 
@@ -211,7 +212,12 @@ mod tests {
         use gpui_kit::assets::IconName;
 
         let listed = Assets.list("icons/").unwrap();
-        for icon in [IconName::Layers, IconName::SquareFunction, IconName::Code] {
+        for icon in [
+            IconName::Layers,
+            IconName::SquareFunction,
+            IconName::Code,
+            IconName::GitBranch,
+        ] {
             let path = icon.path();
             let bytes = Assets
                 .load(&path)

@@ -133,7 +133,9 @@ pub(super) fn transcript_row(
                     working_entry(qrow, cx)
                 }
                 None => match view {
-                    Some(view) => message_entry(qrow, entry, view, order, pane, window, cx),
+                    Some(view) => {
+                        message_entry(qrow, handle, &shown, entry, view, order, pane, window, cx)
+                    }
                     None => div().into_any_element(),
                 },
             }
@@ -203,8 +205,11 @@ fn entry_opacity(
 }
 
 /// A message, a reply, or an error.
+#[allow(clippy::too_many_arguments)]
 fn message_entry(
     qrow: &Qrow,
+    handle: &WeakEntity<Qrow>,
+    shown: &Shown<'_>,
     entry: &TranscriptEntry,
     view: &Entity<TextViewState>,
     order: u64,
@@ -298,40 +303,174 @@ fn message_entry(
     // it at another, so the transcript clips it. Replies use the full width,
     // as tool cards do.
     let full_width = entry.speaker != Speaker::User;
-    Message::new()
+    let is_streaming_reply =
+        entry.speaker == Speaker::Assistant && (!entry.reply_complete() || entry.revealing());
+    let in_transcript = shown
+        .entries
+        .iter()
+        .any(|candidate| candidate.id == entry.id);
+    let can_retry_thread = shown.thread.as_deref().is_some_and(|thread| {
+        matches!(qrow.assistant_state.status, Status::Ready)
+            && qrow.conversation_runs(thread)
+            && !qrow.thread_status(thread).busy()
+    });
+    let retry_prompt = if can_retry_thread {
+        match entry.speaker {
+            Speaker::User => {
+                let text = entry.text();
+                (!text.trim().is_empty()).then(|| text.to_owned())
+            }
+            Speaker::Error => shown
+                .entries
+                .iter()
+                .position(|candidate| candidate.id == entry.id)
+                .and_then(|pos| {
+                    shown.entries[..pos]
+                        .iter()
+                        .rev()
+                        .find(|candidate| {
+                            candidate.speaker == Speaker::User
+                                && !candidate.text().trim().is_empty()
+                        })
+                        .map(|candidate| candidate.text().to_owned())
+                }),
+            Speaker::Assistant | Speaker::Activity => None,
+        }
+    } else {
+        None
+    };
+    let can_fork = in_transcript
+        && matches!(entry.speaker, Speaker::User | Speaker::Assistant)
+        && !is_streaming_reply;
+    let show_actions = !is_streaming_reply && !entry.text().trim().is_empty();
+    let copy_text = entry.text().to_owned();
+    let copy_label = if entry.speaker == Speaker::Error {
+        "Copy error"
+    } else {
+        "Copy message"
+    };
+    let copy_toast = if entry.speaker == Speaker::Error {
+        "Error copied"
+    } else {
+        "Message copied"
+    };
+    let is_error = entry.speaker == Speaker::Error;
+    let actions = show_actions.then(|| {
+        let retry_thread = shown.thread.clone();
+        let fork_thread = shown.thread.clone();
+        h_flex()
+            .gap_1()
+            .when(is_error, |row| row.pt_0p5())
+            .when(!is_error, |row| {
+                row.absolute()
+                    .top_0p5()
+                    .right_1()
+                    .px_0p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover.opacity(0.94))
+                    .opacity(0.0)
+                    .group_hover("assistant-msg", |style| style.opacity(1.0))
+            })
+            .child(
+                Button::new(format!("assistant-msg-copy-{entry_id}"))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .accessibility_label(copy_label)
+                    .tooltip(copy_label)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        window.push_notification(
+                            crate::ui::toast::notice(
+                                crate::ui::toast::NotificationType::Success,
+                                "assistant-message-copied",
+                                copy_toast,
+                                None,
+                            ),
+                            cx,
+                        );
+                    }),
+            )
+            .when_some(retry_prompt.zip(retry_thread), |row, (prompt, thread)| {
+                row.child(
+                    Button::new(format!("assistant-msg-retry-{entry_id}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(AssetIconName::RefreshCw)
+                        .when(is_error, |btn| btn.label("Retry"))
+                        .accessibility_label("Retry")
+                        .tooltip("Retry")
+                        .on_click(on_qrow(handle, move |this, _, window, cx| {
+                            this.retry_assistant_message(&thread, prompt.clone(), window, cx);
+                        })),
+                )
+            })
+            .when(can_fork, |row| {
+                row.child(
+                    Button::new(format!("assistant-msg-fork-{entry_id}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(AssetIconName::GitBranch)
+                        .accessibility_label("Fork conversation from here")
+                        .tooltip("Fork conversation from here")
+                        .on_click(on_qrow(handle, move |this, _, window, cx| {
+                            this.fork_assistant_conversation(
+                                fork_thread.as_deref(),
+                                entry_id,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
+    });
+    v_flex()
+        .relative()
+        .group("assistant-msg")
         .flex_shrink_0()
-        .opacity(opacity)
-        .alignment(alignment)
-        .content(
-            MessageContent::new()
-                .map(|content| {
-                    if full_width {
-                        content.w_full()
-                    } else {
-                        content.w(relative(0.8))
-                    }
-                })
-                .bubble(
-                    Bubble::new()
-                        .with_variant(variant)
-                        .max_w_full()
-                        .when(full_width, |bubble| bubble.w_full())
-                        .content(
-                            BubbleContent::new()
-                                .text_base()
-                                .when(full_width, |content| content.w_full()),
-                        )
-                        .child(
-                            div()
-                                .id(format!("assistant-entry-{}", entry.id))
-                                .test_support()
-                                .role(Role::Paragraph)
-                                .aria_label(entry.label())
-                                .whitespace_normal()
-                                .child(content),
+        .w_full()
+        .min_w_0()
+        .child(
+            Message::new()
+                .flex_shrink_0()
+                .opacity(opacity)
+                .alignment(alignment)
+                .content(
+                    MessageContent::new()
+                        .map(|content| {
+                            if full_width {
+                                content.w_full()
+                            } else {
+                                content.w(relative(0.8))
+                            }
+                        })
+                        .bubble(
+                            Bubble::new()
+                                .with_variant(variant)
+                                .max_w_full()
+                                .when(full_width, |bubble| bubble.w_full())
+                                .content(
+                                    BubbleContent::new()
+                                        .text_base()
+                                        .when(full_width, |content| content.w_full()),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("assistant-entry-{}", entry.id))
+                                        .test_support()
+                                        .role(Role::Paragraph)
+                                        .aria_label(entry.label())
+                                        .whitespace_normal()
+                                        .child(content),
+                                ),
                         ),
                 ),
         )
+        .children(actions)
         .into_any_element()
 }
 
@@ -428,7 +567,7 @@ fn exploration_group_row(
                     .child(format!("{failed_count} failed")),
             )
         })
-        .when(failed_count == 0 && cancelled_count > 0, |row| {
+        .when(cancelled_count > 0, |row| {
             let label = if cancelled_count == entries.len() {
                 "Cancelled".to_owned()
             } else {
@@ -894,9 +1033,7 @@ fn structured_tool_detail(
                 } else {
                     raw_title.to_owned()
                 };
-                let openable = is_openable_http_url(&url);
-                if openable {
-                    let open_url = url.clone();
+                if let Some(open_url) = canonical_http_url(&url) {
                     Button::new(format!("assistant-tool-link-{entry_id}-{index}"))
                         .ghost()
                         .xsmall()
@@ -933,12 +1070,13 @@ fn structured_tool_detail(
     }
 }
 
-/// Returns whether `url` is a valid `http` or `https` URL with a host and no
-/// control characters.
-fn is_openable_http_url(url: &str) -> bool {
+/// Validates `url` as an `http` or `https` URL with a host and no control or
+/// whitespace characters, returning the canonical parsed string to pass to OS open.
+fn canonical_http_url(url: &str) -> Option<String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
+        return None;
     }
-    url::Url::parse(url)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+    let parsed = url::Url::parse(url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+        .then(|| parsed.as_str().to_owned())
 }

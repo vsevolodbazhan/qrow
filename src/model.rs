@@ -1790,6 +1790,10 @@ pub struct AssistantConversation {
     /// them again only after a change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_notes: Option<SentNotes>,
+    /// Bounded prior conversation messages when this conversation was forked
+    /// from another thread; cleared once the first turn is taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_context: Option<String>,
 }
 
 /// The connection notes that Qrow last sent in a conversation.
@@ -1814,6 +1818,7 @@ impl AssistantConversation {
             tab_id: None,
             detached_profile: None,
             sent_notes: None,
+            fork_context: None,
         }
     }
 

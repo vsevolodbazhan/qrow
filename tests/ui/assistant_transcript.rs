@@ -821,3 +821,75 @@ fn grouped_exploration_calls_and_structured_edit_diff_jump_and_revert_work(
         );
     });
 }
+
+#[gpui_kit::test]
+fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let profile = offline_profile("Synthetic");
+    let mut tab = SavedTab::new(1, Some(profile.id));
+    tab.sql = "SELECT 'fork_source' AS origin".into();
+    let workspace = codex.workspace(Workspace {
+        tabs: vec![tab],
+        profiles: vec![profile],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Trigger a failed turn, then click Retry on the error entry to recover.
+    app.send(cx, "Fail once then succeed");
+    app.wait_until(cx, "transient error entry", REPLY_TIMEOUT, |window, _| {
+        crate::support::labels(window)
+            .iter()
+            .any(|label| label.contains("Transient test error"))
+    });
+    app.wait_idle(cx);
+    app.click_labelled(cx, "Retry");
+    app.wait_reply(cx, "Recovered on retry");
+    app.wait_idle(cx);
+
+    // Copy message copies the raw Markdown of the assistant reply.
+    let reply_id = app.update(cx, |window, _| {
+        crate::support::elements(window)
+            .into_iter()
+            .filter_map(|el| {
+                let id = el.path().last().map(|id| format!("{id:?}"))?;
+                let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                let uuid = name.strip_prefix("assistant-entry-")?;
+                (el.label() == Some("Assistant: Recovered on retry")).then(|| uuid.to_owned())
+            })
+            .next()
+            .expect("assistant reply entry should exist")
+    });
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-msg-copy-{reply_id}").into()),
+    );
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Recovered on retry")
+    );
+
+    // Fork from the assistant reply opens a new tab with copied SQL and
+    // prior transcript prefix, and sends prior_conversation_prefix once.
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-msg-fork-{reply_id}").into()),
+    );
+    app.wait_until(cx, "forked tab and title", REPLY_TIMEOUT, |window, _| {
+        label(window, "assistant-conversation-title").is_some_and(|title| title.contains("(fork)"))
+            && crate::support::assistant::editor_text(window).as_deref()
+                == Some("SELECT 'fork_source' AS origin")
+            && crate::support::labelled(window, "Assistant: Recovered on retry").is_some()
+    });
+    app.send(cx, "Report fork context");
+    app.wait_reply(cx, "Fork prefix received:");
+    app.wait_idle(cx);
+
+    // A second turn in the forked conversation does NOT re-send fork_context.
+    app.send(cx, "Report fork context");
+    app.wait_reply(cx, "No fork prefix");
+    app.wait_idle(cx);
+}

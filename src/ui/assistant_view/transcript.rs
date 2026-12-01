@@ -477,6 +477,33 @@ impl TranscriptEntry {
         self.revision += 1;
     }
 
+    /// Clones this entry for a forked conversation with a fresh UUID, settled
+    /// text, no turn ID, no running appearance animation, and collapsed state.
+    pub fn cloned_for_fork(&self) -> Self {
+        let text: SharedString = self.text().to_owned().into();
+        let tool = self.tool.clone().map(|mut tool| {
+            if matches!(tool.state, ToolState::Running(_)) {
+                tool.state = ToolState::Cancelled;
+            }
+            tool
+        });
+        Self {
+            id: Uuid::new_v4(),
+            speaker: self.speaker,
+            text: text.clone(),
+            growing: None,
+            shown: text,
+            reveal: None,
+            appearance_started: None,
+            turn_id: None,
+            tool,
+            detail: self.detail.clone(),
+            structured: self.structured.clone(),
+            expanded: false,
+            revision: 0,
+        }
+    }
+
     /// Update a card without replacing its identity or appearance clock.
     pub fn update_tool(&mut self, tool: ToolActivity, detail: String) {
         let label = tool.label();
