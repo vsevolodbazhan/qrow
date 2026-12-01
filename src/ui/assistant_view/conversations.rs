@@ -29,7 +29,9 @@ pub(super) type MenuAction = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 /// context menu use the same items and layout.
 pub(super) struct ConversationMenu {
     pub(super) busy: bool,
+    pub(super) pinned: bool,
     pub(super) can_regenerate: bool,
+    pub(super) toggle_pin: MenuAction,
     pub(super) rename: MenuAction,
     pub(super) regenerate: MenuAction,
     pub(super) delete: MenuAction,
@@ -58,7 +60,9 @@ impl ConversationMenu {
                 .on_click(move |event, window, cx| action(event, window, cx))
                 .disabled(disabled)
         };
-        menu.item(item("Rename…", &self.rename, self.busy))
+        let pin_label = if self.pinned { "Unpin" } else { "Pin" };
+        menu.item(item(pin_label, &self.toggle_pin, false))
+            .item(item("Rename…", &self.rename, self.busy))
             .item(item(
                 "Regenerate title",
                 &self.regenerate,
@@ -819,6 +823,31 @@ impl Qrow {
         self.remove_assistant_conversation(id, window, cx);
     }
 
+    /// Toggles the pinned state of a conversation and keeps it scrolled into
+    /// view in the thread list.
+    pub(in crate::ui) fn toggle_assistant_pinned(
+        &mut self,
+        thread_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conversation) = self.assistant.conversation_mut(thread_id) else {
+            return;
+        };
+        conversation.pinned = !conversation.pinned;
+        self.changed(cx);
+        if let Some(index) = self
+            .assistant_pane
+            .read(cx)
+            .listed_conversations(self, cx)
+            .iter()
+            .position(|(conversation, _)| conversation.thread_id == thread_id)
+        {
+            self.assistant_pane
+                .read(cx)
+                .reveal_listed_conversation(index);
+        }
+    }
+
     /// Builds the actions of the pane header menu and the thread list context
     /// menu.
     pub(super) fn conversation_menu(
@@ -827,12 +856,23 @@ impl Qrow {
         handle: &WeakEntity<Qrow>,
     ) -> ConversationMenu {
         let busy = self.thread_status(thread_id).busy();
+        let pinned = self
+            .assistant
+            .conversation(thread_id)
+            .is_some_and(|conversation| conversation.pinned);
         let id = thread_id.to_owned();
         ConversationMenu {
             busy,
+            pinned,
             can_regenerate: !busy
                 && !self.assistant_state.unstarted_threads.contains(thread_id)
                 && !self.assistant_state.regenerating_titles.contains(thread_id),
+            toggle_pin: Rc::new(on_qrow(handle, {
+                let id = id.clone();
+                move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_assistant_pinned(&id, cx);
+                }
+            })),
             rename: Rc::new(on_qrow(handle, {
                 let id = id.clone();
                 move |this, _: &ClickEvent, window, cx| {

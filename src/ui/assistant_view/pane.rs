@@ -168,7 +168,15 @@ pub(in crate::ui) struct AssistantPane {
     mention_dismissed: Option<(Range<usize>, String)>,
     /// Scroll handle keeping the keyboard-selected mention row visible.
     mention_scroll: ScrollHandle,
-    _subscriptions: [Subscription; 3],
+    /// When true, the thread list shows only conversations for the active tab's connection.
+    pub(super) thread_list_connection_only: bool,
+    /// Current lowercase trimmed search query for background transcript search.
+    pub(super) transcript_search_query: String,
+    /// Cached background full-text transcript match snippets (`thread_id -> snippet`).
+    pub(super) transcript_search_hits: HashMap<String, String>,
+    transcript_search_generation: u64,
+    transcript_search_task: Option<Task<()>>,
+    _subscriptions: [Subscription; 4],
 }
 
 impl AssistantPane {
@@ -234,6 +242,14 @@ impl AssistantPane {
                 }
                 cx.notify();
             }),
+            // Run debounced background full-text transcript search when search text changes.
+            cx.observe(&thread_search, |pane, input, cx| {
+                let raw = input.read(cx).value().to_string();
+                let normalized = raw.trim().to_lowercase();
+                if normalized != pane.transcript_search_query {
+                    pane.schedule_transcript_search(raw, Duration::from_millis(100), cx);
+                }
+            }),
         ];
         Self {
             qrow: qrow.downgrade(),
@@ -255,6 +271,11 @@ impl AssistantPane {
             mention_last_query: None,
             mention_dismissed: None,
             mention_scroll: ScrollHandle::new(),
+            thread_list_connection_only: false,
+            transcript_search_query: String::new(),
+            transcript_search_hits: HashMap::new(),
+            transcript_search_generation: 0,
+            transcript_search_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -312,8 +333,116 @@ impl AssistantPane {
         self.mention_last_query = None;
         self.mention_dismissed = None;
         self.mention_scroll.scroll_to_item(0);
+        self.thread_list_connection_only = false;
+        self.transcript_search_query.clear();
+        self.transcript_search_hits.clear();
+        self.transcript_search_generation = self.transcript_search_generation.wrapping_add(1);
+        self.transcript_search_task = None;
         self.transcript.update(cx, |list, cx| list.reset(0, cx));
         cx.notify();
+    }
+
+    /// Re-runs active transcript search when saved or in-memory transcripts change.
+    pub(in crate::ui) fn refresh_transcript_search(&mut self, cx: &mut Context<Self>) {
+        if !self.transcript_search_query.is_empty() {
+            let query = self.transcript_search_query.clone();
+            self.schedule_transcript_search(query, Duration::from_millis(50), cx);
+        }
+    }
+
+    pub(super) fn schedule_transcript_search(
+        &mut self,
+        raw_query: String,
+        debounce: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let query = raw_query.trim().to_lowercase();
+        self.transcript_search_generation = self.transcript_search_generation.wrapping_add(1);
+        let generation = self.transcript_search_generation;
+        if query.is_empty() {
+            self.transcript_search_query.clear();
+            self.transcript_search_hits.clear();
+            self.transcript_search_task = None;
+            cx.notify();
+            return;
+        }
+        if self.transcript_search_query != query {
+            self.transcript_search_query = query.clone();
+            self.transcript_search_hits.clear();
+            cx.notify();
+        }
+        let qrow_weak = self.qrow.clone();
+        self.transcript_search_task = Some(cx.spawn(async move |pane, cx| {
+            if !debounce.is_zero() {
+                cx.background_executor().timer(debounce).await;
+            }
+            let snapshot = cx.update(|cx| {
+                let qrow_entity = qrow_weak.upgrade()?;
+                let qrow = qrow_entity.read(cx);
+                let store_dir = qrow
+                    .assistant_state
+                    .store
+                    .as_ref()
+                    .map(|store| store.directory().to_path_buf());
+                let candidates: Vec<(String, Option<Vec<String>>)> = qrow
+                    .assistant
+                    .conversations
+                    .iter()
+                    .map(|conversation| {
+                        let mem = qrow
+                            .assistant_state
+                            .transcripts
+                            .get(&conversation.thread_id)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .filter(|entry| {
+                                        matches!(entry.speaker, Speaker::User | Speaker::Assistant)
+                                    })
+                                    .map(|entry| entry.text().to_owned())
+                                    .collect::<Vec<_>>()
+                            });
+                        (conversation.thread_id.clone(), mem)
+                    })
+                    .collect();
+                Some((store_dir, candidates))
+            });
+            let Some((store_dir, candidates)) = snapshot else {
+                return;
+            };
+            let needle = query.clone();
+            let hits = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut hits = HashMap::new();
+                    for (thread_id, mem_texts) in candidates {
+                        let snippet = match mem_texts {
+                            Some(texts) => texts.iter().find_map(|text| {
+                                crate::assistant::transcripts::match_snippet(text, &needle)
+                            }),
+                            None => store_dir.as_deref().and_then(|dir| {
+                                crate::assistant::transcripts::search_transcript_file(
+                                    dir, &thread_id, &needle,
+                                )
+                            }),
+                        };
+                        if let Some(snippet) = snippet {
+                            hits.insert(thread_id, snippet);
+                        }
+                    }
+                    hits
+                })
+                .await;
+            let _ = pane.update(cx, |pane, cx| {
+                if pane.transcript_search_generation == generation
+                    && pane.transcript_search_query == query
+                {
+                    pane.transcript_search_hits = hits;
+                    pane.transcript_search_task = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn active_mention(
@@ -610,9 +739,6 @@ impl AssistantPane {
         let active_turn = run.is_some_and(|run| run.active_turn.is_some());
         let first_message = shown.first_message;
         let pending_approval = shown.pending_approval;
-        let busy = displayed
-            .as_deref()
-            .is_some_and(|thread| qrow.thread_status(thread).busy());
         // A conversation of another harness shows its saved copy. Its next
         // message needs that harness.
         let other_harness = displayed
@@ -871,7 +997,7 @@ impl AssistantPane {
                             .icon(IconName::Ellipsis)
                             .accessibility_label("Conversation actions")
                             .tooltip("Conversation actions")
-                            .disabled(displayed.is_none() || busy)
+                            .disabled(displayed.is_none())
                             .dropdown_menu({
                                 let menu = qrow.conversation_menu(selected, &self.qrow);
                                 move |popup, _, _| menu.build(popup)

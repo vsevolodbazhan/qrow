@@ -349,6 +349,102 @@ type Queue = Arc<(Mutex<PendingQueue>, std::sync::Condvar)>;
 /// The conversations whose last save failed.
 type Failed = Arc<Mutex<BTreeSet<String>>>;
 
+/// Maximum characters in a single-line transcript search snippet.
+const MAX_SNIPPET_CHARS: usize = 72;
+
+/// Searches `text` case-insensitively for `needle_lower` (which must already be
+/// lowercase) and returns a compact single-line snippet around the first match.
+/// Uses a character-offset map so Unicode case-folding that changes string
+/// length (for example `İ` or `ß`) never slices mid-character.
+pub fn match_snippet(text: &str, needle_lower: &str) -> Option<String> {
+    if needle_lower.is_empty() || text.trim().is_empty() {
+        return None;
+    }
+    // Collapse runs of whitespace into single spaces so snippets are always one line.
+    let mut collapsed = String::with_capacity(text.len().min(4096));
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let collapsed = collapsed.trim_end();
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut lower = String::with_capacity(collapsed.len());
+    let mut lower_to_orig_char: Vec<usize> = Vec::with_capacity(collapsed.len());
+    let orig_chars: Vec<char> = collapsed.chars().collect();
+    for (orig_idx, &ch) in orig_chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            let start = lower.len();
+            lower.push(lc);
+            for _ in start..lower.len() {
+                lower_to_orig_char.push(orig_idx);
+            }
+        }
+    }
+    let match_byte = lower.find(needle_lower)?;
+    let match_end_byte = (match_byte + needle_lower.len()).min(lower.len());
+    let start_char = lower_to_orig_char[match_byte];
+    let end_char = if match_end_byte > 0 {
+        lower_to_orig_char[match_end_byte - 1] + 1
+    } else {
+        start_char
+    };
+    let total_chars = orig_chars.len();
+    if total_chars <= MAX_SNIPPET_CHARS {
+        return Some(collapsed.to_owned());
+    }
+    let match_len = end_char.saturating_sub(start_char);
+    let context = MAX_SNIPPET_CHARS.saturating_sub(match_len) / 2;
+    let mut win_start = start_char.saturating_sub(context);
+    let win_end = (win_start + MAX_SNIPPET_CHARS).min(total_chars);
+    if win_end - win_start < MAX_SNIPPET_CHARS {
+        win_start = win_end.saturating_sub(MAX_SNIPPET_CHARS);
+    }
+    let body: String = orig_chars[win_start..win_end].iter().collect();
+    let mut snippet = String::new();
+    if win_start > 0 {
+        snippet.push('…');
+    }
+    snippet.push_str(body.trim());
+    if win_end < total_chars {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+/// Searches a saved `.jsonl` transcript file for `needle_lower` (already
+/// lowercase), inspecting only `User` and `Assistant` message text (skipping
+/// tool calls, tool details, and error entries).
+pub fn search_transcript_file(
+    directory: &Path,
+    thread_id: &str,
+    needle_lower: &str,
+) -> Option<String> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let transcript = load(directory, thread_id).ok().flatten()?;
+    for entry in &transcript.entries {
+        if matches!(
+            entry.speaker,
+            StoredSpeaker::User | StoredSpeaker::Assistant
+        ) && let Some(snippet) = match_snippet(&entry.text, needle_lower)
+        {
+            return Some(snippet);
+        }
+    }
+    None
+}
+
 /// Saves and deletes transcript files on a writer thread, in order. The
 /// window thread does not wait for the disk.
 pub struct TranscriptStore {
@@ -786,5 +882,66 @@ mod tests {
             Some(transcript(&entries))
         );
         assert!(store.take_failed().is_empty());
+    }
+
+    #[test]
+    fn match_snippet_handles_unicode_and_long_text() {
+        assert_eq!(match_snippet("Hello world", ""), None);
+        assert_eq!(
+            match_snippet("Count   monthly\nbookings by gate", "monthly bookings"),
+            Some("Count monthly bookings by gate".into())
+        );
+        // Non-ASCII and case-folding length shifts (`İ` -> `i\u{307}`) never panic.
+        let unicode = "İstanbul Заказы по датам и статусам";
+        assert!(match_snippet(unicode, "заказы").is_some());
+        assert!(match_snippet(unicode, "i\u{307}stanbul").is_some());
+        // Long text trims around the match with ellipsis.
+        let long = format!(
+            "{} target_metric {}",
+            "prefix ".repeat(30),
+            "suffix ".repeat(30)
+        );
+        let snippet = match_snippet(&long, "target_metric").unwrap();
+        assert!(snippet.contains("target_metric"));
+        assert!(snippet.starts_with('…') && snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= MAX_SNIPPET_CHARS + 2);
+    }
+
+    #[test]
+    fn search_transcript_file_matches_user_and_assistant_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("transcripts");
+        let store = TranscriptStore::new(folder.clone()).unwrap();
+        let mut entries = vec![
+            entry(StoredSpeaker::User, "Compare quarterly revenue by region"),
+            entry(StoredSpeaker::Assistant, "North America grew 18 percent."),
+            entry(StoredSpeaker::Error, "secret_error_token_xyz"),
+        ];
+        let mut tool_entry = entry(StoredSpeaker::Activity, "Run query: secret_tool_token_xyz");
+        tool_entry.detail = Some("secret_detail_token_xyz".into());
+        entries.push(tool_entry);
+        store.save_transcript("thread-search", transcript(&entries));
+        assert!(store.flush(Duration::from_secs(5)));
+
+        assert!(
+            search_transcript_file(&folder, "thread-search", "quarterly revenue")
+                .is_some_and(|s| s.contains("quarterly revenue"))
+        );
+        assert!(
+            search_transcript_file(&folder, "thread-search", "north america")
+                .is_some_and(|s| s.contains("North America"))
+        );
+        assert_eq!(
+            search_transcript_file(&folder, "thread-search", "secret_error_token_xyz"),
+            None
+        );
+        assert_eq!(
+            search_transcript_file(&folder, "thread-search", "secret_tool_token_xyz"),
+            None
+        );
+        assert_eq!(
+            search_transcript_file(&folder, "thread-search", "secret_detail_token_xyz"),
+            None
+        );
     }
 }

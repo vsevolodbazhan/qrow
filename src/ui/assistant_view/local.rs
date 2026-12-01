@@ -304,6 +304,8 @@ impl Qrow {
 
     /// Saves the changed transcripts after a short delay.
     pub(in crate::ui) fn schedule_transcript_save(&mut self, cx: &mut Context<Self>) {
+        self.assistant_pane
+            .update(cx, |pane, cx| pane.refresh_transcript_search(cx));
         if self.assistant_state.store.is_none() || self.assistant_state.save_transcripts.is_some() {
             return;
         }

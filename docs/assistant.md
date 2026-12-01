@@ -457,16 +457,25 @@ web in a turn, every query of that turn always waits for your approval in every
 mode, and the approval card hides conversation-wide escalation actions.
 
 Use the thread list to change conversations. The list is to the right of the current
-conversation when the pane is wide. Qrow lists recent conversations first.
-Each row shows the conversation title, its connection, the time of its last
-activity, and its [state](#conversation-state). The state dot shows at the end
+conversation when the pane is wide. Qrow lists pinned conversations first, then recent
+conversations.
+Each row shows the conversation title, a pin icon if pinned, its connection, the time
+of its last activity, and its [state](#conversation-state). The state dot shows at the end
 of the title line. The age shows at the end of the connection line. The
 connection and age use separate labels. **Tab closed** shows beside the connection when its tab is
 closed. Older saved conversations
 without an activity time show **Earlier**. On a narrow pane, select **Show
 conversations** to open the list. When you select a conversation there,
 Qrow selects its tab and connection, and the pane shows that conversation. On a
-wide pane, the list stays open. Search the list by title or connection name.
+wide pane, the list stays open.
+
+Search the list by title, connection name, or message text. Qrow matches titles and
+connection names immediately and searches your messages and assistant replies in open
+and saved transcripts in the background. Title and connection matches show ahead of
+message-body matches, and body matches show a one-line preview below the connection
+line. Select **Filter by current connection** beside the search field to show only
+conversations for the active tab's connection (including conversations whose tab is
+closed). This toggle is disabled when the active tab has no connection.
 When you send the first message, Qrow sends it to Codex in a separate, unsaved
 title request. Codex returns a short title. Qrow shows
 this title in the pane header and in the thread list. If you opened the tab with
@@ -485,10 +494,11 @@ when it follows the conversation title. The shimmer stops when the request
 ends, including when it fails. If you reduce motion in macOS, the titles stay
 still.
 If you rename the tab, Qrow keeps your tab name when the conversation title changes.
-Open **Conversation actions** in the pane header to rename the current
-conversation, make a new title, or delete it. To use these actions on a
-conversation in the thread list, right-click it. You cannot rename or delete a
-conversation while it works or waits for approval. Two conversations can have the same title.
+Open **Conversation actions** in the pane header to pin or unpin the current
+conversation, rename it, make a new title, or delete it. To use these actions on a
+conversation in the thread list, right-click it. You can pin or unpin any conversation
+at any time. You cannot rename or delete a conversation while it works or waits for
+approval. Two conversations can have the same title.
 **Rename…** opens the **Rename Conversation** dialog with the current title
 selected. Type a title with 1 to 120 characters and select **Rename** or press
 **⌘Enter**.
