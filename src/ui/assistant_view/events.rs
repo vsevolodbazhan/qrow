@@ -310,10 +310,15 @@ impl Qrow {
                     first.text.clone(),
                     first.mentions.clone(),
                     false,
+                    None,
                     cx,
                 ) {
                     if let Some(fork) = pending_fork {
+                        self.assistant_state.loaded_threads.remove(&id);
+                        self.assistant_state.local.remove(&id);
                         self.assistant_state.transcripts.remove(&id);
+                        self.assistant_state.unstarted_threads.remove(&id);
+                        self.assistant_state.runs.remove(&id);
                         self.assistant
                             .conversations
                             .retain(|conversation| conversation.thread_id != id);
@@ -424,33 +429,42 @@ impl Qrow {
                 self.acknowledge_notes(&thread_id, true, cx);
             }
             AssistantServiceEvent::TurnStarted { thread_id, turn } => {
-                let started_prompt = self
-                    .thread_run_mut(&thread_id)
-                    .sent_messages
-                    .pop_front()
-                    .map(|msg| msg.text);
+                let started = self.thread_run_mut(&thread_id).sent_messages.pop_front();
                 self.acknowledge_notes(&thread_id, true, cx);
-                self.assistant_state.unstarted_threads.remove(&thread_id);
+                let was_unstarted = self.assistant_state.unstarted_threads.remove(&thread_id);
                 let starting = self.thread_run_mut(&thread_id).starting_entry.take();
+                let target_entry_id =
+                    starting.or_else(|| started.as_ref().and_then(|m| m.entry_id));
                 if let Some(entry) = self
                     .assistant_state
                     .transcripts
                     .get_mut(&thread_id)
                     .and_then(|entries| {
-                        entries.iter_mut().rev().find(|entry| match starting {
-                            Some(id) => entry.id == id,
-                            None => entry.speaker == Speaker::User && entry.turn_id.is_none(),
-                        })
+                        entries
+                            .iter_mut()
+                            .rev()
+                            .find(|entry| match target_entry_id {
+                                Some(id) => entry.id == id,
+                                None => entry.speaker == Speaker::User && entry.turn_id.is_none(),
+                            })
                     })
                 {
                     entry.turn_id = Some(turn.id.clone());
                 }
                 let run = self.thread_run_mut(&thread_id);
                 run.active_turn = Some(turn.id.clone());
+                let (started_prompt, started_mentions) = match started {
+                    Some(msg) => (Some(msg.text), msg.mentions),
+                    None => (None, Vec::new()),
+                };
                 run.active_turn_prompt = started_prompt;
-                run.pending_fork_restore = None;
+                run.active_turn_mentions = started_mentions;
+                let confirmed_fork = run.pending_fork_restore.take().is_some();
                 if let Some(target) = &mut run.target {
                     target.turn_id = turn.id;
+                }
+                if was_unstarted || confirmed_fork {
+                    self.schedule_transcript_save(cx);
                 }
                 if self.displayed_thread().as_deref() == Some(thread_id.as_str()) {
                     self.scroll_assistant_to_bottom(cx);
@@ -537,6 +551,7 @@ impl Qrow {
                 }
                 run.active_turn = None;
                 let failed_turn_prompt = run.active_turn_prompt.take();
+                let failed_turn_mentions = std::mem::take(&mut run.active_turn_mentions);
                 run.target = None;
                 run.web_search_turn = None;
                 let searches = std::mem::take(&mut run.web_searches);
@@ -578,7 +593,8 @@ impl Qrow {
                         .or_default()
                         .push(
                             TranscriptEntry::new(Speaker::Error, error, Some(turn.id))
-                                .with_retry_prompt(failed_turn_prompt),
+                                .with_retry_prompt(failed_turn_prompt)
+                                .with_mentions(failed_turn_mentions),
                         );
                 }
                 self.save_transcripts(Some(&thread_id));

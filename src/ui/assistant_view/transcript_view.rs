@@ -343,16 +343,12 @@ fn message_entry(
     };
     let is_error = entry.speaker == Speaker::Error;
     let is_user = entry.speaker == Speaker::User;
-    let popover_bg = cx.theme().popover.opacity(0.94);
-    let border_color = cx.theme().border;
+    let retry_mentions = entry.mentions().to_vec();
     let style_action = move |button: Button| {
         if is_error {
             button
         } else {
             button
-                .bg(popover_bg)
-                .border_1()
-                .border_color(border_color)
                 .opacity(0.0)
                 .group_hover("assistant-msg", |style| style.opacity(1.0))
                 .focus_visible(|style| style.opacity(1.0))
@@ -362,17 +358,9 @@ fn message_entry(
         let retry_thread = shown.thread.clone();
         let fork_thread = shown.thread.clone();
         h_flex()
-            .gap_1()
-            .when(is_error, |row| row.pt_0p5())
-            // User messages align right inside 80% width, leaving the left
-            // gutter free; assistant messages place actions at the bottom-right
-            // so top-right code block Copy buttons stay unobstructed.
-            .when(!is_error && is_user, |row| {
-                row.absolute().top_0p5().left_0()
-            })
-            .when(!is_error && !is_user, |row| {
-                row.absolute().bottom_0p5().right_1()
-            })
+            .flex_shrink_0()
+            .gap_0p5()
+            .when(is_error, |row| row.pt_0p5().gap_1())
             .child(style_action(
                 Button::new(format!("assistant-msg-copy-{entry_id}"))
                     .ghost()
@@ -395,6 +383,7 @@ fn message_entry(
                     }),
             ))
             .when_some(retry_prompt.zip(retry_thread), |row, (prompt, thread)| {
+                let retry_mentions = retry_mentions.clone();
                 row.child(style_action(
                     Button::new(format!("assistant-msg-retry-{entry_id}"))
                         .ghost()
@@ -404,7 +393,13 @@ fn message_entry(
                         .accessibility_label("Retry")
                         .tooltip("Retry")
                         .on_click(on_qrow(handle, move |this, _, window, cx| {
-                            this.retry_assistant_message(&thread, prompt.clone(), window, cx);
+                            this.retry_assistant_message(
+                                &thread,
+                                prompt.clone(),
+                                retry_mentions.clone(),
+                                window,
+                                cx,
+                            );
                         })),
                 ))
             })
@@ -427,50 +422,76 @@ fn message_entry(
                 ))
             })
     });
-    v_flex()
-        .relative()
-        .group("assistant-msg")
+    let message = Message::new()
         .flex_shrink_0()
-        .w_full()
-        .min_w_0()
-        .child(
-            Message::new()
-                .flex_shrink_0()
-                .opacity(opacity)
-                .alignment(alignment)
-                .content(
-                    MessageContent::new()
-                        .map(|content| {
-                            if full_width {
-                                content.w_full()
-                            } else {
-                                content.w(relative(0.8))
-                            }
-                        })
-                        .bubble(
-                            Bubble::new()
-                                .with_variant(variant)
-                                .max_w_full()
-                                .when(full_width, |bubble| bubble.w_full())
-                                .content(
-                                    BubbleContent::new()
-                                        .text_base()
-                                        .when(full_width, |content| content.w_full()),
-                                )
-                                .child(
-                                    div()
-                                        .id(format!("assistant-entry-{}", entry.id))
-                                        .test_support()
-                                        .role(Role::Paragraph)
-                                        .aria_label(entry.label())
-                                        .whitespace_normal()
-                                        .child(content),
-                                ),
+        .opacity(opacity)
+        .alignment(alignment)
+        .content(
+            MessageContent::new()
+                .map(|content| {
+                    if full_width {
+                        content.w_full()
+                    } else {
+                        content.w(relative(0.8))
+                    }
+                })
+                .bubble(
+                    Bubble::new()
+                        .with_variant(variant)
+                        .max_w_full()
+                        .when(full_width, |bubble| bubble.w_full())
+                        .content(
+                            BubbleContent::new()
+                                .text_base()
+                                .when(full_width, |content| content.w_full()),
+                        )
+                        .child(
+                            div()
+                                .id(format!("assistant-entry-{}", entry.id))
+                                .test_support()
+                                .role(Role::Paragraph)
+                                .aria_label(entry.label())
+                                .whitespace_normal()
+                                .child(content),
                         ),
                 ),
-        )
-        .children(actions)
-        .into_any_element()
+        );
+    if is_error {
+        v_flex()
+            .group("assistant-msg")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .child(message)
+            .children(actions)
+            .into_any_element()
+    } else if is_user {
+        // Reserve a dedicated left rail beside right-aligned user messages so
+        // actions never overlap text and add zero vertical height.
+        h_flex()
+            .group("assistant-msg")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_1()
+            .children(actions)
+            .child(div().flex_1().min_w_0().child(message))
+            .into_any_element()
+    } else {
+        // Reserve a dedicated right rail beside assistant replies so actions
+        // never cover reply text, code-block Copy buttons, or drag-selection.
+        h_flex()
+            .group("assistant-msg")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_1()
+            .child(div().flex_1().min_w_0().child(message))
+            .children(actions)
+            .into_any_element()
+    }
 }
 
 /// A collapsed/expandable row grouping consecutive exploration tool calls in one turn.

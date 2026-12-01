@@ -88,6 +88,11 @@ impl TranscriptEntry {
             detail: self.detail.clone(),
             structured: self.structured.clone(),
             retry_prompt: self.retry_prompt().map(str::to_owned),
+            retry_mentions: self
+                .mentions()
+                .iter()
+                .map(ComposerMention::stored)
+                .collect(),
         }
     }
 
@@ -116,6 +121,15 @@ impl TranscriptEntry {
         entry.structured = stored.structured;
         if let Some(prompt) = stored.retry_prompt {
             entry = entry.with_retry_prompt(Some(prompt));
+        }
+        if !stored.retry_mentions.is_empty() {
+            entry = entry.with_mentions(
+                stored
+                    .retry_mentions
+                    .into_iter()
+                    .map(ComposerMention::from_stored)
+                    .collect(),
+            );
         }
         entry
     }
@@ -325,6 +339,8 @@ impl Qrow {
         }
         let conversations = &self.assistant;
         let cursors = &self.assistant_state.older_cursors;
+        let unstarted = &self.assistant_state.unstarted_threads;
+        let runs = &self.assistant_state.runs;
         for (thread, state) in &mut self.assistant_state.local {
             if thread_id.is_some_and(|id| id != thread) {
                 continue;
@@ -332,8 +348,14 @@ impl Qrow {
             let LocalTranscript::Loaded { saved } = state else {
                 continue;
             };
-            // A conversation without a turn is not saved.
-            if conversations.conversation(thread).is_none() {
+            // A conversation without a started turn (or a provisional fork
+            // awaiting TurnStarted) is not saved to disk.
+            if conversations.conversation(thread).is_none()
+                || unstarted.contains(thread)
+                || runs
+                    .get(thread)
+                    .is_some_and(|run| run.pending_fork_restore.is_some())
+            {
                 continue;
             }
             let Some(entries) = self.assistant_state.transcripts.get(thread) else {

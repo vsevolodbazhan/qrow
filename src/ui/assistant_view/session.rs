@@ -145,6 +145,9 @@ pub(in crate::ui) struct ThreadRun {
     /// The exact user prompt of the currently active turn, bound to any
     /// turn-completion error so Retry always resends that turn's prompt.
     pub active_turn_prompt: Option<String>,
+    /// The exact `@` mentions sent with the currently active turn, bound to any
+    /// turn-completion error so Retry preserves original tab identities.
+    pub active_turn_mentions: Vec<ComposerMention>,
     /// Backup of a pending fork promoted on `Created` until `TurnStarted`
     /// confirms the harness accepted the first turn.
     pub pending_fork_restore: Option<PendingForkRestore>,
@@ -154,6 +157,8 @@ pub(in crate::ui) struct ThreadRun {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::ui) struct SentMessage {
     pub text: String,
+    pub entry_id: Option<Uuid>,
+    pub mentions: Vec<ComposerMention>,
     pub is_retry: bool,
 }
 

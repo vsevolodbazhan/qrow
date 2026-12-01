@@ -196,6 +196,11 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let latest_mode = self
+            .assistant
+            .conversation(thread_id)
+            .map(|conversation| conversation.execution_mode)
+            .unwrap_or(restore.mode);
         let extra_sent: Vec<String> = self
             .assistant_state
             .runs
@@ -223,7 +228,7 @@ impl Qrow {
                 .insert(restore.tab_id, restore.fork);
             self.assistant_state
                 .draft_modes
-                .insert(restore.tab_id, restore.mode);
+                .insert(restore.tab_id, latest_mode);
             if !restore.mentions.is_empty() {
                 self.assistant_state
                     .draft_mentions
@@ -280,6 +285,7 @@ impl Qrow {
             }
             run.active_turn = None;
             run.active_turn_prompt = None;
+            run.active_turn_mentions.clear();
             run.pending_reply = false;
             run.target = None;
             run.pending_query = None;
@@ -386,8 +392,9 @@ impl Qrow {
         let Some(sent) = run.sent_messages.pop_front() else {
             return;
         };
+        let target_entry_id = starting.or(sent.entry_id);
         if let Some(entries) = self.assistant_state.transcripts.get_mut(thread_id)
-            && let Some(position) = entries.iter().rposition(|entry| match starting {
+            && let Some(position) = entries.iter().rposition(|entry| match target_entry_id {
                 Some(id) => entry.id == id,
                 None => entry.speaker == Speaker::User && *entry.text() == sent.text,
             })

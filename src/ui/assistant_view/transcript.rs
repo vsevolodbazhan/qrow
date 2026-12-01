@@ -258,6 +258,8 @@ pub(in crate::ui) struct TranscriptEntry {
     pub structured: Option<crate::assistant::transcripts::StoredToolDetail>,
     /// Exact prompt that produced this turn error, when retrying is safe.
     retry_prompt: Option<String>,
+    /// Exact `@` mention identities captured when sending this prompt or turn.
+    mentions: Vec<ComposerMention>,
     expanded: bool,
     /// Counts the changes that can change the height of the entry.
     revision: u64,
@@ -278,6 +280,7 @@ impl TranscriptEntry {
             detail: None,
             structured: None,
             retry_prompt: None,
+            mentions: Vec::new(),
             expanded: false,
             revision: 0,
         };
@@ -292,6 +295,15 @@ impl TranscriptEntry {
 
     pub fn retry_prompt(&self) -> Option<&str> {
         self.retry_prompt.as_deref()
+    }
+
+    pub fn with_mentions(mut self, mentions: Vec<ComposerMention>) -> Self {
+        self.mentions = mentions;
+        self
+    }
+
+    pub fn mentions(&self) -> &[ComposerMention] {
+        &self.mentions
     }
 
     /// The first part of a streamed reply. Its text shows step by step.
@@ -512,6 +524,7 @@ impl TranscriptEntry {
             detail: self.detail.clone(),
             structured: self.structured.clone(),
             retry_prompt: None,
+            mentions: self.mentions.clone(),
             expanded: false,
             revision: 0,
         }

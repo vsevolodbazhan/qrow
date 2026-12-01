@@ -39,7 +39,9 @@ impl Qrow {
                     &thread_id, text, mentions, true, false, window, cx,
                 )
             } else {
-                self.send_assistant_message_with_mentions(&thread_id, text, mentions, false, cx)
+                self.send_assistant_message_with_mentions(
+                    &thread_id, text, mentions, false, None, cx,
+                )
             };
             if !sent {
                 return;
@@ -83,6 +85,7 @@ impl Qrow {
         &mut self,
         thread_id: &str,
         text: String,
+        mentions: Vec<ComposerMention>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -96,17 +99,9 @@ impl Qrow {
             return;
         }
         let sent = if self.assistant_state.browsed_thread.as_deref() == Some(thread_id) {
-            self.send_detached_assistant_message(
-                thread_id,
-                text,
-                Vec::new(),
-                false,
-                true,
-                window,
-                cx,
-            )
+            self.send_detached_assistant_message(thread_id, text, mentions, false, true, window, cx)
         } else {
-            self.send_assistant_message_with_mentions(thread_id, text, Vec::new(), true, cx)
+            self.send_assistant_message_with_mentions(thread_id, text, mentions, true, None, cx)
         };
         if sent {
             self.scroll_assistant_to_bottom(cx);
@@ -134,13 +129,16 @@ impl Qrow {
         let previous_follows = conversation.title_follows_conversation;
         let title = (conversation.title_source != AssistantTitleSource::Temporary)
             .then(|| conversation.title.clone());
-        let profile = previous_profile
-            .filter(|profile| {
-                self.profiles
-                    .iter()
-                    .any(|candidate| candidate.id == *profile)
-            })
-            .or_else(|| self.active_profile());
+        let saved_profile = previous_profile.filter(|profile| {
+            self.profiles
+                .iter()
+                .any(|candidate| candidate.id == *profile)
+        });
+        // If the detached conversation had no valid saved profile, the composer
+        // showed no catalog/dbt suggestions — do not silently resolve catalog or
+        // dbt mentions against an unrelated active workspace connection.
+        let mention_profile_override = Some(saved_profile);
+        let profile = saved_profile.or_else(|| self.active_profile());
         let preserved_draft = (!clear_composer)
             .then(|| self.assistant_composer(cx).read(cx).value().to_string())
             .filter(|draft| !draft.is_empty());
@@ -161,7 +159,14 @@ impl Qrow {
             conversation.detached_profile = None;
             conversation.title_follows_conversation = true;
         }
-        if !self.send_assistant_message_with_mentions(thread_id, text, mentions, is_retry, cx) {
+        if !self.send_assistant_message_with_mentions(
+            thread_id,
+            text,
+            mentions,
+            is_retry,
+            mention_profile_override,
+            cx,
+        ) {
             if let Some(conversation) = self.assistant.conversation_mut(thread_id) {
                 conversation.tab_id = None;
                 conversation.detached_profile = previous_profile;
@@ -208,6 +213,7 @@ impl Qrow {
         text: String,
         mentions: Vec<ComposerMention>,
         is_retry: bool,
+        mention_profile_override: Option<Option<Uuid>>,
         cx: &mut Context<Self>,
     ) -> bool {
         let should_queue = self.thread_run(thread_id).is_some_and(|run| {
@@ -216,6 +222,7 @@ impl Qrow {
         });
         if should_queue {
             let entry = TranscriptEntry::new(Speaker::User, text.clone(), None)
+                .with_mentions(mentions.clone())
                 .appearing(cx.background_executor().now());
             let run = self.thread_run_mut(thread_id);
             run.queued_messages.push_back(QueuedMessage {
@@ -232,7 +239,15 @@ impl Qrow {
             self.schedule_transcript_save(cx);
             return true;
         }
-        self.start_assistant_message(thread_id, text, mentions, true, is_retry, cx)
+        self.start_assistant_message(
+            thread_id,
+            text,
+            mentions,
+            true,
+            is_retry,
+            mention_profile_override,
+            cx,
+        )
     }
 
     /// Sends the oldest message that waited for the end of a turn. A message
@@ -255,6 +270,7 @@ impl Qrow {
             message.mentions.clone(),
             false,
             false,
+            None,
             cx,
         ) {
             self.thread_run_mut(thread_id).starting_entry = None;
@@ -320,6 +336,7 @@ impl Qrow {
 
     /// Starts a turn or steers the active turn. `show` adds the message to
     /// the transcript; a queued message is there already.
+    #[allow(clippy::too_many_arguments)]
     fn start_assistant_message(
         &mut self,
         thread_id: &str,
@@ -327,6 +344,7 @@ impl Qrow {
         mentions: Vec<ComposerMention>,
         show: bool,
         is_retry: bool,
+        mention_profile_override: Option<Option<Uuid>>,
         cx: &mut Context<Self>,
     ) -> bool {
         // The catalog tools read the cache of the tab connection. Load it now,
@@ -338,7 +356,14 @@ impl Qrow {
             self.ensure_catalog(profile);
         }
         let (notes, sent_notes) = self.assistant_notes(thread_id);
-        let mentioned_items = resolve_mentions(self, Some(thread_id), &text, &mentions, cx);
+        let mentioned_items = resolve_mentions(
+            self,
+            Some(thread_id),
+            mention_profile_override,
+            &text,
+            &mentions,
+            cx,
+        );
         let context = self.assistant_context_with_mentions(thread_id, notes, mentioned_items, cx);
         let active_turn = self
             .thread_run(thread_id)
@@ -372,12 +397,20 @@ impl Qrow {
         if !self.assistant_command(command, cx) {
             return false;
         }
+        let shown_entry = show.then(|| {
+            TranscriptEntry::new(Speaker::User, text.clone(), active_turn)
+                .with_mentions(mentions.clone())
+                .appearing(cx.background_executor().now())
+        });
+        let entry_id = shown_entry.as_ref().map(|entry| entry.id);
         let run = self.thread_run_mut(thread_id);
         run.target = new_target;
         run.unread = None;
         run.pending_reply = true;
         run.sent_messages.push_back(SentMessage {
-            text: text.clone(),
+            text,
+            entry_id,
+            mentions,
             is_retry,
         });
         run.pending_notes.push_back(sent_notes);
@@ -401,15 +434,12 @@ impl Qrow {
             conversation.sent_notes = Some(crate::assistant::notes::unknown());
             self.changed(cx);
         }
-        if show {
+        if let Some(entry) = shown_entry {
             self.assistant_state
                 .transcripts
                 .entry(thread_id.to_owned())
                 .or_default()
-                .push(
-                    TranscriptEntry::new(Speaker::User, text, active_turn)
-                        .appearing(cx.background_executor().now()),
-                );
+                .push(entry);
         }
         self.request_assistant_title(thread_id, cx);
         self.schedule_transcript_save(cx);

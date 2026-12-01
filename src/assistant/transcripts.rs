@@ -111,6 +111,20 @@ pub struct StoredTool {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StoredMentionKind {
+    Table { schema: String, relation: String },
+    DbtModel { unique_id: String, name: String },
+    Tab { tab_id: Uuid, title: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StoredMention {
+    pub token: String,
+    pub kind: StoredMentionKind,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StoredEntry {
     pub id: Uuid,
     pub speaker: StoredSpeaker,
@@ -128,6 +142,9 @@ pub struct StoredEntry {
     /// Exact user prompt bound to a failed turn's error entry for Retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_prompt: Option<String>,
+    /// Exact `@` mention identities bound to a user message or failed turn error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_mentions: Vec<StoredMention>,
 }
 
 /// A saved conversation: its entries, oldest first, and the harness cursor
@@ -503,6 +520,7 @@ mod tests {
             detail: None,
             structured: None,
             retry_prompt: None,
+            retry_mentions: Vec::new(),
         }
     }
 

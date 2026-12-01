@@ -5,6 +5,7 @@ use crate::assistant::broker::{
     MAX_MENTIONED_CONTEXT_BYTES, MAX_MENTIONED_TAB_SQL_BYTES, MentionedColumn, MentionedContext,
     MentionedDbtColumn, MentionedDbtModel, MentionedTab, MentionedTable,
 };
+use crate::assistant::transcripts::{StoredMention, StoredMentionKind};
 use crate::catalog::RelationKind;
 
 /// Maximum suggestions shown in the `@` mention popup.
@@ -49,10 +50,90 @@ impl ComposerMention {
             MentionKind::Tab { .. } => AssetIconName::FileCode,
         }
     }
+
+    pub(super) fn stored(&self) -> StoredMention {
+        StoredMention {
+            token: self.token.clone(),
+            kind: match &self.kind {
+                MentionKind::Table { schema, relation } => StoredMentionKind::Table {
+                    schema: schema.clone(),
+                    relation: relation.clone(),
+                },
+                MentionKind::DbtModel { unique_id, name } => StoredMentionKind::DbtModel {
+                    unique_id: unique_id.clone(),
+                    name: name.clone(),
+                },
+                MentionKind::Tab { tab_id, title } => StoredMentionKind::Tab {
+                    tab_id: *tab_id,
+                    title: title.clone(),
+                },
+            },
+        }
+    }
+
+    pub(super) fn from_stored(stored: StoredMention) -> Self {
+        let (label, kind) = match stored.kind {
+            StoredMentionKind::Table { schema, relation } => (
+                format!("{schema}.{relation}"),
+                MentionKind::Table { schema, relation },
+            ),
+            StoredMentionKind::DbtModel { unique_id, name } => {
+                (name.clone(), MentionKind::DbtModel { unique_id, name })
+            }
+            StoredMentionKind::Tab { tab_id, title } => {
+                (title.clone(), MentionKind::Tab { tab_id, title })
+            }
+        };
+        Self {
+            token: stored.token,
+            label,
+            detail: String::new(),
+            kind,
+        }
+    }
 }
 
+/// Characters that terminate an unquoted `@` mention token (or must follow a
+/// closing quote of a quoted mention token).
 fn is_mention_terminator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '"' | ')' | ']' | '}' | ',' | ';' | '?' | '!')
+}
+
+/// Whether `value` must be double-quoted inside an `@` mention token so
+/// formatting and parsing always agree on exact token boundaries.
+fn needs_quoting(value: &str) -> bool {
+    value.is_empty()
+        || value.ends_with('.')
+        || value
+            .chars()
+            .any(|ch| is_mention_terminator(ch) || matches!(ch, '\\' | '(' | '[' | '{'))
+}
+
+/// Consumes a double-quoted segment starting at `quoted_slice[0] == '"'`,
+/// returning `(unescaped_value, total_consumed_bytes)` when terminated by a
+/// closing `"` followed by either end-of-input or a mention terminator.
+fn parse_quoted_segment(slice: &str) -> Option<(String, usize)> {
+    let inner = slice.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            value.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            let consumed = 1 + idx + 1;
+            let next = slice[consumed..].chars().next();
+            if next.is_none_or(is_mention_terminator) {
+                return Some((value, consumed));
+            }
+            return None;
+        } else {
+            value.push(ch);
+        }
+    }
+    None
 }
 
 /// Detects an active `@query` token at `cursor` (byte offset).
@@ -79,10 +160,14 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
             return None;
         }
     }
-    let tail_len = text[caret..]
-        .char_indices()
-        .find(|&(_, ch)| is_mention_terminator(ch))
-        .map_or(text.len() - caret, |(idx, _)| idx);
+    let tail = &text[caret..];
+    let tail_len = if tail.starts_with('"') {
+        parse_quoted_segment(tail).map_or(0, |(_, consumed)| consumed)
+    } else {
+        tail.char_indices()
+            .find(|&(_, ch)| is_mention_terminator(ch))
+            .map_or(tail.len(), |(idx, _)| idx)
+    };
     Some(ActiveMention {
         range: at..caret + tail_len,
         query: prefix[at + 1..].to_owned(),
@@ -95,11 +180,7 @@ fn escape_quoted(value: &str) -> String {
 
 fn format_table_token(schema: &str, relation: &str) -> String {
     let qualified = format!("{schema}.{relation}");
-    if !qualified.is_empty()
-        && !qualified
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '(' | ')' | ',' | ';'))
-    {
+    if !needs_quoting(&qualified) {
         format!("@{qualified}")
     } else {
         format!("@\"{}\"", escape_quoted(&qualified))
@@ -112,25 +193,27 @@ fn format_dbt_token(unique_id: &str, name: &str, name_is_unique: bool) -> String
     } else {
         unique_id
     };
-    if !raw
-        .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '(' | ')' | ',' | ';'))
-    {
+    if !needs_quoting(raw) {
         format!("@dbt:{raw}")
     } else {
         format!("@dbt:\"{}\"", escape_quoted(raw))
     }
 }
 
-fn format_tab_token(title: &str) -> String {
-    if !title.is_empty()
-        && !title
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\' | '(' | ')' | ',' | ';'))
-    {
-        format!("@tab:{title}")
+fn short_tab_tag(tab_id: Uuid) -> String {
+    let hex = tab_id.simple().to_string();
+    hex[..6].to_owned()
+}
+
+fn format_tab_token(title: &str, disambiguator: Option<Uuid>) -> String {
+    let value = match disambiguator {
+        Some(tab_id) => format!("{title}#{}", short_tab_tag(tab_id)),
+        None => title.to_owned(),
+    };
+    if !needs_quoting(&value) {
+        format!("@tab:{value}")
     } else {
-        format!("@tab:\"{}\"", escape_quoted(title))
+        format!("@tab:\"{}\"", escape_quoted(&value))
     }
 }
 
@@ -308,8 +391,14 @@ pub(super) fn mention_candidates(
         }
     }
 
-    // 3. Open query tabs.
+    // 3. Open query tabs (disambiguate duplicate titles with a short UUID suffix).
     if matches!(scope, ScopeFilter::All | ScopeFilter::Tab) {
+        let mut title_counts: HashMap<String, usize> = HashMap::new();
+        for tab in &qrow.tabs {
+            *title_counts
+                .entry(tab.saved.title.to_ascii_lowercase())
+                .or_default() += 1;
+        }
         for tab in &qrow.tabs {
             let connection = tab
                 .saved
@@ -326,12 +415,22 @@ pub(super) fn mention_candidates(
             let Some(score) = match_score(&needle, &tab.saved.title, connection) else {
                 continue;
             };
+            let duplicate_title = title_counts
+                .get(&tab.saved.title.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let disambiguator = duplicate_title.then_some(tab.saved.id);
             ranked.push((
                 score,
                 2,
-                tab.saved.title.to_ascii_lowercase(),
+                format!(
+                    "{}\0{}",
+                    tab.saved.title.to_ascii_lowercase(),
+                    short_tab_tag(tab.saved.id)
+                ),
                 ComposerMention {
-                    token: format_tab_token(&tab.saved.title),
+                    token: format_tab_token(&tab.saved.title, disambiguator),
                     label: tab.saved.title.clone(),
                     detail: format!("tab · {connection}"),
                     kind: MentionKind::Tab {
@@ -387,25 +486,8 @@ fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
         let rest = &text[start..];
         let (scope, after_prefix) = parse_scope_prefix(rest);
         let (raw_value, consumed_after_prefix, trimmed_end_offset) =
-            if let Some(quoted) = after_prefix.strip_prefix('"') {
-                let mut value = String::new();
-                let mut escaped = false;
-                let mut end_idx = None;
-                for (idx, ch) in quoted.char_indices() {
-                    if escaped {
-                        value.push(ch);
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        end_idx = Some(idx);
-                        break;
-                    } else {
-                        value.push(ch);
-                    }
-                }
-                if let Some(end_idx) = end_idx {
-                    let consumed = 1 + end_idx + 1;
+            if after_prefix.starts_with('"') {
+                if let Some((value, consumed)) = parse_quoted_segment(after_prefix) {
                     (value, consumed, consumed)
                 } else {
                     i = start;
@@ -466,9 +548,15 @@ fn resolve_table_name<'a>(
 
 /// Resolves mentions present in `message_text` (from recorded popup picks and
 /// any manually typed `@...` tokens) into a bounded [`MentionedContext`].
+///
+/// When `profile_override` is `Some(opt_id)`, catalog and dbt mentions resolve
+/// against `opt_id` instead of looking up the conversation's tab profile (so a
+/// detached conversation with no saved profile never silently resolves catalog
+/// items from an unrelated active workspace connection).
 pub(super) fn resolve_mentions(
     qrow: &Qrow,
     thread_id: Option<&str>,
+    profile_override: Option<Option<Uuid>>,
     message_text: &str,
     recorded: &[ComposerMention],
     cx: &App,
@@ -497,7 +585,10 @@ pub(super) fn resolve_mentions(
         }
     }
 
-    let profile = active_conversation_profile(qrow, thread_id);
+    let profile = match profile_override {
+        Some(id) => id.and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id)),
+        None => active_conversation_profile(qrow, thread_id),
+    };
     let catalog = profile
         .filter(|profile| profile.catalog.browses())
         .and_then(|profile| qrow.catalog.catalog(profile.id));
@@ -533,19 +624,38 @@ pub(super) fn resolve_mentions(
                 })
             }),
             ParsedToken::Tab(raw) => {
-                // Only resolve manually typed tab titles when the title uniquely
-                // identifies a single open tab so duplicate titles cannot attach
-                // SQL from the wrong connection.
-                let mut matches = qrow
-                    .tabs
-                    .iter()
-                    .filter(|tab| tab.saved.title.eq_ignore_ascii_case(&raw));
-                match (matches.next(), matches.next()) {
-                    (Some(tab), None) => Some(MentionKind::Tab {
-                        tab_id: tab.saved.id,
-                        title: tab.saved.title.clone(),
-                    }),
-                    _ => None,
+                // Support `#<6-hex>` disambiguated tab tokens (from duplicate titles)
+                // as well as uniquely matching tab titles.
+                if let Some((title_part, tag)) = raw.rsplit_once('#')
+                    && tag.len() == 6
+                    && tag.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    let tag_lower = tag.to_ascii_lowercase();
+                    qrow.tabs
+                        .iter()
+                        .find(|tab| {
+                            tab.saved.title.eq_ignore_ascii_case(title_part)
+                                && short_tab_tag(tab.saved.id) == tag_lower
+                        })
+                        .map(|tab| MentionKind::Tab {
+                            tab_id: tab.saved.id,
+                            title: tab.saved.title.clone(),
+                        })
+                } else {
+                    // Only resolve manually typed tab titles when the title uniquely
+                    // identifies a single open tab so duplicate titles cannot attach
+                    // SQL from the wrong connection.
+                    let mut matches = qrow
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.saved.title.eq_ignore_ascii_case(&raw));
+                    match (matches.next(), matches.next()) {
+                        (Some(tab), None) => Some(MentionKind::Tab {
+                            tab_id: tab.saved.id,
+                            title: tab.saved.title.clone(),
+                        }),
+                        _ => None,
+                    }
                 }
             }
         };
@@ -792,6 +902,14 @@ mod tests {
                 query: "public.ord".into(),
             })
         );
+        // Caret right before a quoted title replaces the whole quoted token.
+        assert_eq!(
+            active_mention_query("Check @tab:\"Old Title\" next", 11),
+            Some(ActiveMention {
+                range: 6..22,
+                query: "tab:".into(),
+            })
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -820,6 +938,18 @@ mod tests {
         let edited = parse_inline_mentions("Check @tab:Salesforce and contact@public.analytics.io");
         assert_eq!(edited.len(), 1);
         assert_eq!(edited[0].raw_token, "@tab:Salesforce");
+        // Quoted token with trailing non-terminator suffix is rejected.
+        assert!(parse_inline_mentions("Check @tab:\"Monthly Sales\"suffix").is_empty());
+        // Special terminator characters in tab names round-trip via quoting.
+        let token = format_tab_token("Sales?", None);
+        assert_eq!(token, "@tab:\"Sales?\"");
+        assert_eq!(
+            parse_inline_mentions(&format!("Check {token} please")),
+            vec![ParsedSpan {
+                raw_token: "@tab:\"Sales?\"".into(),
+                token: ParsedToken::Tab("Sales?".into()),
+            }]
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -865,9 +995,15 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn format_tokens_quote_titles_with_spaces() {
-        assert_eq!(format_tab_token("Query 1"), "@tab:\"Query 1\"");
-        assert_eq!(format_tab_token("orders"), "@tab:orders");
+    fn format_tokens_quote_titles_with_spaces_punctuation_or_duplicates() {
+        let id = Uuid::parse_str("a1b2c3d4-0000-0000-0000-000000000000").unwrap();
+        assert_eq!(format_tab_token("Query 1", None), "@tab:\"Query 1\"");
+        assert_eq!(
+            format_tab_token("Query 1", Some(id)),
+            "@tab:\"Query 1#a1b2c3\""
+        );
+        assert_eq!(format_tab_token("orders", None), "@tab:orders");
+        assert_eq!(format_tab_token("Sales?", None), "@tab:\"Sales?\"");
         assert_eq!(format_table_token("public", "orders"), "@public.orders");
         assert_eq!(
             format_dbt_token("model.shop.orders", "orders", true),
