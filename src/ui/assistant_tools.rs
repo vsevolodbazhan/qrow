@@ -2230,20 +2230,23 @@ impl Qrow {
         editor.update(cx, |editor, cx| {
             let current = editor.value();
             let statements = crate::sql::statement_ranges_for(&current, database_type);
-            let resolved = match (&range, expected_sql.as_deref().map(str::trim)) {
+            fn normalize(sql: &str) -> &str {
+                sql.trim().trim_end_matches(';').trim()
+            }
+            let resolved = match (&range, expected_sql.as_deref().map(normalize)) {
                 (Some(range), Some(expected)) if !expected.is_empty() => statements
                     .iter()
                     .find(|stmt| {
-                        *stmt == range
+                        (*stmt == range || (stmt.start == range.start && stmt.end >= range.end))
                             && current
                                 .get((*stmt).clone())
-                                .is_some_and(|text| text.trim() == expected)
+                                .is_some_and(|text| normalize(text) == expected)
                     })
                     .or_else(|| {
                         statements.iter().find(|stmt| {
                             current
                                 .get((*stmt).clone())
-                                .is_some_and(|text| text.trim() == expected)
+                                .is_some_and(|text| normalize(text) == expected)
                         })
                     })
                     .cloned(),
@@ -2252,7 +2255,7 @@ impl Qrow {
                     .find(|stmt| {
                         current
                             .get((*stmt).clone())
-                            .is_some_and(|text| text.trim() == expected)
+                            .is_some_and(|text| normalize(text) == expected)
                     })
                     .cloned(),
                 (Some(range), None) => statements.into_iter().find(|stmt| stmt == range),

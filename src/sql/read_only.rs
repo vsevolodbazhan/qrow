@@ -353,7 +353,11 @@ fn check_statement(
         );
     }
     if database_type == DatabaseType::Kyuubi
-        && words.iter().any(|w| w == "USING")
+        && tokens.windows(2).any(|pair| {
+            is_word(pair[0].0, pair[0].1)
+                && pair[0].0.eq_ignore_ascii_case("USING")
+                && pair[1].1 == Kind::String
+        })
         && words
             .iter()
             .any(|w| matches!(w.as_str(), "TRANSFORM" | "MAP" | "REDUCE"))
@@ -364,11 +368,23 @@ fn check_statement(
     }
     if strict_auto_run
         && database_type == DatabaseType::Kyuubi
-        && words
-            .iter()
-            .any(|w| matches!(w.as_str(), "REFLECT" | "JAVA_METHOD"))
+        && tokens.iter().any(|&(text, kind)| {
+            let name = if is_word(text, kind) {
+                Some(text)
+            } else if kind == Kind::Identifier {
+                quoted_name(text)
+            } else {
+                None
+            };
+            name.is_some_and(|name| {
+                name.eq_ignore_ascii_case("REFLECT")
+                    || name.eq_ignore_ascii_case("TRY_REFLECT")
+                    || name.eq_ignore_ascii_case("JAVA_METHOD")
+                    || name.eq_ignore_ascii_case("IDENTIFIER")
+            })
+        })
     {
-        anyhow::bail!("Spark reflect/java_method calls require approval.");
+        anyhow::bail!("Spark reflect/java_method/IDENTIFIER calls require approval.");
     }
     if strict_auto_run
         && (words
@@ -674,28 +690,23 @@ mod tests {
             assert!(check(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
             assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
         }
-        assert!(
-            check_auto_run(
-                "SELECT reflect('java.lang.Runtime', 'getRuntime')",
-                DatabaseType::Kyuubi
-            )
-            .is_err()
-        );
-        assert!(
-            check_auto_run(
-                "SELECT java_method('java.lang.Runtime', 'getRuntime')",
-                DatabaseType::Kyuubi
-            )
-            .is_err()
-        );
-        // JOIN ... USING and array TRANSFORM() without USING stay allowed.
-        assert!(check_auto_run("SELECT * FROM a JOIN b USING (id)", DatabaseType::Kyuubi).is_ok());
-        assert!(
-            check_auto_run(
-                "SELECT TRANSFORM(arr, x -> x + 1) FROM t",
-                DatabaseType::Kyuubi
-            )
-            .is_ok()
-        );
+        for sql in [
+            "SELECT reflect('java.lang.Runtime', 'getRuntime')",
+            "SELECT `reflect`('java.lang.Runtime', 'getRuntime')",
+            "SELECT try_reflect('java.lang.Runtime', 'getRuntime')",
+            "SELECT java_method('java.lang.Runtime', 'getRuntime')",
+            "SELECT IDENTIFIER('ref' || 'lect')('java.lang.Runtime', 'getRuntime')",
+        ] {
+            assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
+        }
+        // JOIN ... USING (including with map()) and array TRANSFORM() stay allowed.
+        for sql in [
+            "SELECT * FROM a JOIN b USING (id)",
+            "SELECT map('id', id) FROM a JOIN b USING (id)",
+            "SELECT TRANSFORM(arr, x -> x + 1) FROM t",
+        ] {
+            assert!(check(sql, DatabaseType::Kyuubi).is_ok(), "{sql}");
+            assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_ok(), "{sql}");
+        }
     }
 }

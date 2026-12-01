@@ -14,35 +14,39 @@ use std::sync::Arc;
 const MAX_HIGHLIGHT_SQL_BYTES: usize = 16 * 1024;
 const HIGHLIGHT_CACHE_CAPACITY: usize = 16;
 
-type HighlightCacheKey = (u64, usize, usize);
-type CachedHighlight = (HighlightCacheKey, Vec<(Range<usize>, HighlightStyle)>);
+type HighlightCacheKey = (u64, usize);
+type CachedHighlight = (
+    HighlightCacheKey,
+    Arc<HighlightTheme>,
+    Vec<(Range<usize>, HighlightStyle)>,
+);
 
 thread_local! {
     static HIGHLIGHT_CACHE: RefCell<VecDeque<CachedHighlight>> =
         const { RefCell::new(VecDeque::new()) };
 }
 
-fn cache_key(sql: &str, theme: &Arc<HighlightTheme>) -> HighlightCacheKey {
+fn cache_key(sql: &str) -> HighlightCacheKey {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     sql.hash(&mut hasher);
-    (hasher.finish(), sql.len(), Arc::as_ptr(theme) as usize)
+    (hasher.finish(), sql.len())
 }
 
 /// Builds syntax-highlighted `StyledText` for a read-only SQL snippet using
 /// GPUI Kit's tree-sitter SQL highlighter and the active highlight theme,
-/// cached by content and theme pointer and capped at `MAX_HIGHLIGHT_SQL_BYTES`.
+/// cached by content and retained theme `Arc` and capped at `MAX_HIGHLIGHT_SQL_BYTES`.
 pub(super) fn highlighted_sql(sql: &str, theme: &Arc<HighlightTheme>) -> StyledText {
     let text = SharedString::from(sql.to_owned());
     if sql.is_empty() || sql.len() > MAX_HIGHLIGHT_SQL_BYTES {
         return StyledText::new(text);
     }
-    let key = cache_key(sql, theme);
+    let key = cache_key(sql);
     if let Some(styles) = HIGHLIGHT_CACHE.with(|cache| {
         cache
             .borrow()
             .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, styles)| styles.clone())
+            .find(|(k, cached_theme, _)| *k == key && Arc::ptr_eq(cached_theme, theme))
+            .map(|(_, _, styles)| styles.clone())
     }) {
         return if styles.is_empty() {
             StyledText::new(text)
@@ -62,7 +66,7 @@ pub(super) fn highlighted_sql(sql: &str, theme: &Arc<HighlightTheme>) -> StyledT
         if cache.len() >= HIGHLIGHT_CACHE_CAPACITY {
             cache.pop_front();
         }
-        cache.push_back((key, styles.clone()));
+        cache.push_back((key, Arc::clone(theme), styles.clone()));
     });
     if styles.is_empty() {
         StyledText::new(text)

@@ -366,13 +366,15 @@ fn exploration_group_row(
                 .is_some_and(|tool| tool.state == ToolState::Failed)
         })
         .count();
-    let all_cancelled = !entries.is_empty()
-        && entries.iter().all(|entry| {
+    let cancelled_count = entries
+        .iter()
+        .filter(|entry| {
             entry
                 .tool
                 .as_ref()
                 .is_some_and(|tool| tool.state == ToolState::Cancelled)
-        });
+        })
+        .count();
     let has_subjects = subjects.is_some();
     let accessible_label = match &subjects {
         Some(subjects) => format!("{title}: {subjects}"),
@@ -426,8 +428,13 @@ fn exploration_group_row(
                     .child(format!("{failed_count} failed")),
             )
         })
-        .when(failed_count == 0 && all_cancelled, |row| {
-            row.child(div().flex_none().text_xs().child("Cancelled"))
+        .when(failed_count == 0 && cancelled_count > 0, |row| {
+            let label = if cancelled_count == entries.len() {
+                "Cancelled".to_owned()
+            } else {
+                format!("{cancelled_count} cancelled")
+            };
+            row.child(div().flex_none().text_xs().child(label))
         });
     let header = Button::new(format!("assistant-explore-group-{anchor_id}"))
         .ghost()
@@ -926,18 +933,12 @@ fn structured_tool_detail(
     }
 }
 
-/// Returns whether `url` is a syntactically safe `http` or `https` URL with a
-/// non-empty host and no whitespace or control characters.
+/// Returns whether `url` is a valid `http` or `https` URL with a host and no
+/// control characters.
 fn is_openable_http_url(url: &str) -> bool {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty()
+    url::Url::parse(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
 }
