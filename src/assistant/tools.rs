@@ -80,12 +80,20 @@ pub fn definitions() -> Vec<ToolDefinition> {
         })),
         ("query-cancel", "Request best-effort cancellation of the running query in the query tab of this conversation.", target_schema()),
         ("query-read-status", "Read the current query status and bounded result metadata for a tab.", tab_schema()),
-        ("query-read-results", "Read downloaded result rows only; does not fetch from the database. A finished query already returns its first rows. Use next_offset for the next read. Stop when more_downloaded_rows is false. omitted_row_offsets lists rows too large for this tool; do not retry them.", json!({
+        ("query-read-results", "Read downloaded result rows only; does not fetch from the database. Without result_id, it reads the tab's live result. Pass result_id from pinned_results in the workspace context or query-read-status to read a pinned result tab. A finished query already returns its first rows. Use next_offset for the next read. Stop when more_downloaded_rows is false. omitted_row_offsets lists rows too large for this tool; do not retry them.", json!({
             "type": "object", "properties": {
                 "version": {"const": 1}, "tab_id": {"type": "string", "format": "uuid"},
+                "result_id": {"type": "integer", "minimum": 1},
                 "offset": {"type": "integer", "minimum": 0},
                 "count": {"type": "integer", "minimum": 1, "maximum": 100}},
             "required": ["version", "tab_id", "offset", "count"], "additionalProperties": false
+        })),
+        ("query-pin-results", "Pin a result tab in the query tab of this conversation so later query runs keep it. Without result_id, it pins the tab's latest live result (or the shown result when no live result exists). Pass title to give the pinned result a short name for comparison.", json!({
+            "type": "object", "properties": {
+                "version": {"const": 1}, "tab_id": {"type": "string", "format": "uuid"},
+                "result_id": {"type": "integer", "minimum": 1},
+                "title": {"type": "string"}},
+            "required": ["version", "tab_id"], "additionalProperties": false
         })),
         ("query-fetch-results", "Fetch one more bounded preview batch from the existing cursor of the query tab of this conversation. The result returns the first fetched rows.", target_schema()),
         ("query-read-logs", "Read bounded Logs from a tab's latest execution or latest error.", json!({
@@ -97,6 +105,17 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ("catalog-list-schemas", "List the schemas of a connection from the schema catalog that Qrow keeps on this computer. It does not query the database. Each schema has its relation_count, or null when Qrow has not read its relations. fetched_at is a Unix time in seconds, and stale is true when the data is older than the refresh period of the connection. Read the next page from next_offset while it is not null.", json!({
             "type": "object", "properties": {
                 "version": {"const": 1}, "connection_id": {"type": "string", "format": "uuid"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": catalog::MAX_PAGE}},
+            "required": ["version", "connection_id"], "additionalProperties": false
+        })),
+        ("catalog-search", "Search tables, views, and cached columns across all visible schemas of a connection in the local schema catalog without querying the database. Provide relation_pattern (matches table name or schema.table), column_pattern (matches cached column names), or both; * matches any text and ? matches one character, without letter case. Optional schema_pattern and kind narrow the search. unloaded_relation_schemas and unloaded_column_relations report how many cached schemas or relations have not loaded relations or columns yet. Read the next page from next_offset while it is not null.", json!({
+            "type": "object", "properties": {
+                "version": {"const": 1}, "connection_id": {"type": "string", "format": "uuid"},
+                "schema_pattern": {"type": "string"},
+                "relation_pattern": {"type": "string"},
+                "column_pattern": {"type": "string"},
+                "kind": {"enum": ["table", "view"]},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": catalog::MAX_PAGE}},
             "required": ["version", "connection_id"], "additionalProperties": false
@@ -205,12 +224,28 @@ mod tests {
     fn tool_surface_has_unique_names_and_closed_input_schemas() {
         let tools = definitions();
         let names: BTreeSet<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 19);
         assert_eq!(names.len(), tools.len());
         assert!(
             tools
                 .iter()
                 .all(|tool| tool.input_schema["additionalProperties"] == false)
+        );
+        assert!(names.contains("catalog-search"));
+        assert!(names.contains("query-pin-results"));
+    }
+
+    #[test]
+    fn read_results_accepts_optional_result_id() {
+        let read = definitions()
+            .into_iter()
+            .find(|tool| tool.name == "query-read-results")
+            .unwrap();
+        let required = read.input_schema["required"].as_array().unwrap();
+        assert!(!required.iter().any(|field| field == "result_id"));
+        assert_eq!(
+            read.input_schema["properties"]["result_id"]["type"],
+            "integer"
         );
     }
 

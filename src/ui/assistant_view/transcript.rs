@@ -23,9 +23,11 @@ pub(in crate::ui) enum ToolKind {
     CancelQuery,
     QueryStatus,
     ReadResults,
+    PinResults,
     FetchRows,
     ReadLogs,
     ListSchemas,
+    SearchCatalog,
     ListRelations,
     DescribeRelation,
     SearchModels,
@@ -49,9 +51,11 @@ impl ToolKind {
             "query-cancel" => Self::CancelQuery,
             "query-read-status" => Self::QueryStatus,
             "query-read-results" => Self::ReadResults,
+            "query-pin-results" => Self::PinResults,
             "query-fetch-results" => Self::FetchRows,
             "query-read-logs" => Self::ReadLogs,
             "catalog-list-schemas" => Self::ListSchemas,
+            "catalog-search" => Self::SearchCatalog,
             "catalog-list-relations" => Self::ListRelations,
             "catalog-describe-relation" => Self::DescribeRelation,
             "dbt-search-models" => Self::SearchModels,
@@ -75,9 +79,11 @@ impl ToolKind {
             Self::CancelQuery => "query-cancel",
             Self::QueryStatus => "query-read-status",
             Self::ReadResults => "query-read-results",
+            Self::PinResults => "query-pin-results",
             Self::FetchRows => "query-fetch-results",
             Self::ReadLogs => "query-read-logs",
             Self::ListSchemas => "catalog-list-schemas",
+            Self::SearchCatalog => "catalog-search",
             Self::ListRelations => "catalog-list-relations",
             Self::DescribeRelation => "catalog-describe-relation",
             Self::SearchModels => "dbt-search-models",
@@ -99,9 +105,11 @@ impl ToolKind {
             Self::CancelQuery => "Cancel query",
             Self::QueryStatus => "Check query status",
             Self::ReadResults => "Read results",
+            Self::PinResults => "Pin results",
             Self::FetchRows => "Fetch more rows",
             Self::ReadLogs => "Read logs",
             Self::ListSchemas => "List schemas",
+            Self::SearchCatalog => "Search catalog",
             Self::ListRelations => "List tables",
             Self::DescribeRelation => "Describe table",
             Self::SearchModels => "Search dbt models",
@@ -123,9 +131,11 @@ impl ToolKind {
             Self::CancelQuery => AssetIconName::CircleStop,
             Self::QueryStatus => AssetIconName::Activity,
             Self::ReadResults => AssetIconName::Table,
+            Self::PinResults => AssetIconName::Pin,
             Self::FetchRows => AssetIconName::ListPlus,
             Self::ReadLogs => AssetIconName::ScrollText,
             Self::ListSchemas => AssetIconName::Database,
+            Self::SearchCatalog => AssetIconName::Search,
             Self::ListRelations => AssetIconName::Table2,
             Self::DescribeRelation => AssetIconName::Columns3,
             Self::SearchModels => AssetIconName::Search,
@@ -611,9 +621,11 @@ mod tests {
             ToolKind::CancelQuery,
             ToolKind::QueryStatus,
             ToolKind::ReadResults,
+            ToolKind::PinResults,
             ToolKind::FetchRows,
             ToolKind::ReadLogs,
             ToolKind::ListSchemas,
+            ToolKind::SearchCatalog,
             ToolKind::ListRelations,
             ToolKind::DescribeRelation,
             ToolKind::SearchModels,
@@ -634,9 +646,11 @@ mod tests {
                 | ToolKind::CancelQuery
                 | ToolKind::QueryStatus
                 | ToolKind::ReadResults
+                | ToolKind::PinResults
                 | ToolKind::FetchRows
                 | ToolKind::ReadLogs
                 | ToolKind::ListSchemas
+                | ToolKind::SearchCatalog
                 | ToolKind::ListRelations
                 | ToolKind::DescribeRelation
                 | ToolKind::SearchModels

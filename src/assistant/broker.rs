@@ -69,6 +69,33 @@ pub struct ResultSummary {
     pub more_rows_available: bool,
 }
 
+/// Summary of one pinned result tab kept in a query tab.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PinnedResultSummary {
+    pub id: u64,
+    pub title: String,
+    pub columns: Vec<String>,
+    pub downloaded_rows: usize,
+    pub more_rows_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+}
+
+/// The largest SQL preview included for a pinned result tab in workspace context.
+pub const MAX_PINNED_RESULT_SQL_BYTES: usize = 512;
+
+/// Cuts `sql` to at most `MAX_PINNED_RESULT_SQL_BYTES` bytes on a UTF-8 boundary.
+pub fn bound_pinned_sql(sql: &str) -> String {
+    if sql.len() <= MAX_PINNED_RESULT_SQL_BYTES {
+        return sql.to_owned();
+    }
+    let mut end = MAX_PINNED_RESULT_SQL_BYTES.saturating_sub('…'.len_utf8());
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &sql[..end])
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SelectedTabContext {
     #[serde(flatten)]
@@ -89,6 +116,10 @@ pub struct SelectedTabContext {
     pub statement_ranges_truncated: bool,
     pub editor_revision: u64,
     pub results: ResultSummary,
+    /// Pinned result tabs kept in this query tab. Pass `id` to
+    /// `query-read-results` as `result_id` to read their rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_results: Vec<PinnedResultSummary>,
     pub latest_error: Option<String>,
 }
 

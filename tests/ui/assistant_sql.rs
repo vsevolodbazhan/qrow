@@ -300,4 +300,89 @@ fn the_catalog_tools_read_the_cached_schemas_without_a_session(cx: &mut TestAppC
     app.send(cx, "Read the catalog again");
     app.wait_reply(cx, "Catalog: loaded True, referenced bookings;");
     assert_eq!(app.credentials.reads(), 0, "The tools must not connect");
+
+    // catalog-search finds tables and columns across schemas in one call.
+    app.send(cx, "Search the catalog");
+    app.wait_reply(
+        cx,
+        "relations avia.bookings; columns avia.bookings:gate; empty invalid_arguments",
+    );
+    app.wait_idle(cx);
+    assert_eq!(app.credentials.reads(), 0, "Search must not connect");
+}
+
+#[gpui_kit::test]
+fn assistant_pins_and_reads_pinned_result_tabs(cx: &mut TestAppContext) {
+    use crate::support::labelled;
+    use crate::support::trino_protocol::{Reply, Server, done};
+    use qrow::storage::Credentials;
+    use serde_json::json;
+
+    let server = Server::new(
+        false,
+        vec![
+            // 0: Trino connect probe
+            done(),
+            // 1: First query -> Baseline result
+            Reply::page(json!({
+                "id": "q1",
+                "columns": [{ "name": "metric", "type": "varchar" }, { "name": "total", "type": "integer" }],
+                "data": [["before", 10]],
+                "stats": { "state": "FINISHED" }
+            })),
+            // 2: Second query -> Live result (does not overwrite pinned Baseline)
+            Reply::page(json!({
+                "id": "q2",
+                "columns": [{ "name": "metric", "type": "varchar" }, { "name": "total", "type": "integer" }],
+                "data": [["after", 25]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let (directory, codex) = FakeCodex::new();
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let mut tab = SavedTab::new(1, Some(server.profile.id));
+    tab.sql = "SELECT 'before' AS metric, 10 AS total".into();
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, credentials);
+
+    // Run the first query so the tab has a live result.
+    app.click(cx, "run");
+    app.wait_status(cx, "Complete");
+
+    // Assistant pins and renames the live result tab.
+    app.open_assistant(cx);
+    app.send(cx, "Pin current results as Baseline");
+    app.wait_reply(cx, "Pinned id=1 title=Baseline rows=1");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert!(labelled(window, "Baseline, pinned").is_some());
+    });
+
+    // Run a second query; it opens Result 2 and keeps Baseline intact.
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-a");
+    app.type_sql(cx, "SELECT 'after' AS metric, 25 AS total");
+    app.click(cx, "run");
+    app.wait_for(cx, "result-tab-2");
+    app.wait_status(cx, "Complete");
+
+    // Assistant sees Baseline in pinned_results, reads it by result_id, and
+    // compares it with the live result.
+    app.send(cx, "Compare pinned Baseline with live results");
+    app.wait_reply(
+        cx,
+        "Baseline=[['before', '10']] Live=[['after', '25']] pinned_count=1",
+    );
+    app.wait_idle(cx);
+
+    // Duplicate pinned result title is rejected cleanly.
+    app.send(cx, "Pin duplicate title");
+    app.wait_reply(cx, "Duplicate pin: invalid_arguments");
+    app.wait_idle(cx);
 }

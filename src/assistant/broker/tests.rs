@@ -366,6 +366,7 @@ fn context_serialization_contains_only_allow_list_fields() {
                 downloaded_rows: 1,
                 more_rows_available: false,
             },
+            pinned_results: vec![],
             latest_error: None,
         }),
     );
@@ -373,9 +374,21 @@ fn context_serialization_contains_only_allow_list_fields() {
 
     assert!(json.contains("Analytics"));
     assert!(json.contains(r#""read_only":true"#));
+    assert!(!json.contains("pinned_results"));
     for forbidden in ["host", "port", "username", "password", "parameters"] {
         assert!(!json.contains(forbidden));
     }
+}
+
+#[test]
+fn pinned_result_sql_preview_is_bounded_on_utf8_boundaries() {
+    let short = "SELECT 1";
+    assert_eq!(bound_pinned_sql(short), short);
+
+    let wide = "ж".repeat(MAX_PINNED_RESULT_SQL_BYTES);
+    let bounded = bound_pinned_sql(&wide);
+    assert!(bounded.len() <= MAX_PINNED_RESULT_SQL_BYTES);
+    assert!(bounded.ends_with('…'));
 }
 
 #[test]

@@ -492,6 +492,7 @@ impl Qrow {
                     downloaded_rows: rows.row_count(),
                     more_rows_available: tab.more,
                 },
+                pinned_results: tab.pinned_result_summaries(cx),
                 latest_error: error,
             }
         });
