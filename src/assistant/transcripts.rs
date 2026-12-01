@@ -356,9 +356,16 @@ const MAX_SNIPPET_CHARS: usize = 72;
 /// stays visible in narrow (230px) thread list rows before ellipsis truncation.
 const MAX_LEADING_CONTEXT_CHARS: usize = 12;
 
+/// Normalizes one lowercased character for case-insensitive search so Greek
+/// final sigma (`ς`) and medial sigma (`σ`) fold to the same code point.
+#[inline]
+fn fold_search_char(ch: char) -> char {
+    if ch == 'ς' { 'σ' } else { ch }
+}
+
 /// Normalizes text or a search query with the same whitespace collapse and
-/// per-character Unicode lowercase mapping so queries and transcript text
-/// always agree (for example Greek `ΟΣ` and multi-space phrases).
+/// per-character Unicode case fold so queries and transcript text always agree
+/// (for example Greek `ΟΣ` / `ος` and multi-space phrases).
 pub fn normalize_search_query(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len().min(4096));
     let mut prev_space = true;
@@ -370,7 +377,7 @@ pub fn normalize_search_query(text: &str) -> String {
             }
         } else {
             for lc in ch.to_lowercase() {
-                normalized.push(lc);
+                normalized.push(fold_search_char(lc));
             }
             prev_space = false;
         }
@@ -424,16 +431,24 @@ pub fn match_snippet(text: &str, needle: &str) -> Option<String> {
     for (orig_idx, &ch) in orig_chars.iter().enumerate() {
         for lc in ch.to_lowercase() {
             let start = lower.len();
-            lower.push(lc);
+            lower.push(fold_search_char(lc));
             for _ in start..lower.len() {
                 lower_to_orig_char.push(orig_idx);
             }
         }
     }
     let match_byte = lower.find(&needle_norm)?;
+    let match_end_byte = (match_byte + needle_norm.len()).min(lower.len());
     let start_char = lower_to_orig_char[match_byte];
+    let end_char = if match_end_byte > 0 {
+        lower_to_orig_char[match_end_byte - 1] + 1
+    } else {
+        start_char
+    };
     let total_chars = orig_chars.len();
-    let win_start = start_char.saturating_sub(MAX_LEADING_CONTEXT_CHARS);
+    let match_len = end_char.saturating_sub(start_char);
+    let leading = MAX_LEADING_CONTEXT_CHARS.min(MAX_SNIPPET_CHARS.saturating_sub(match_len));
+    let win_start = start_char.saturating_sub(leading);
     let win_end = (win_start + MAX_SNIPPET_CHARS).min(total_chars);
     if win_start == 0 && win_end == total_chars {
         return Some(collapsed.to_owned());
@@ -460,8 +475,8 @@ struct SearchEntry {
 
 /// Searches a saved `.jsonl` transcript file for `needle`, inspecting only
 /// `User` and `Assistant` message text (skipping tool calls, tool details, and
-/// error entries). Streams records line-by-line and stops early when
-/// `is_cancelled()` becomes true.
+/// error entries). Streams records line-by-line (skipping malformed or invalid
+/// UTF-8 lines) and stops early when `is_cancelled()` becomes true.
 pub fn search_transcript_file_cancellable(
     directory: &Path,
     thread_id: &str,
@@ -475,11 +490,11 @@ pub fn search_transcript_file_cancellable(
     let path = transcript_path(directory, thread_id)?;
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file.take(MAX_TRANSCRIPT_BYTES as u64));
-    let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
+    let mut line = Vec::new();
+    if reader.read_until(b'\n', &mut line).ok()? == 0 {
         return None;
     }
-    let header: Header = serde_json::from_str(line.trim_end()).ok()?;
+    let header: Header = serde_json::from_slice(&line).ok()?;
     if header.version != TRANSCRIPT_VERSION {
         return None;
     }
@@ -488,15 +503,14 @@ pub fn search_transcript_file_cancellable(
             return None;
         }
         line.clear();
-        let read = reader.read_line(&mut line).ok()?;
+        let read = reader.read_until(b'\n', &mut line).ok()?;
         if read == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<SearchEntry>(trimmed) else {
+        let Ok(entry) = serde_json::from_slice::<SearchEntry>(&line) else {
             continue;
         };
         if matches!(
@@ -969,7 +983,14 @@ mod tests {
         assert!(match_snippet(unicode, "i\u{307}stanbul").is_some());
         // Greek final sigma and multi-space queries normalize identically to text.
         assert!(match_snippet("Check ΟΣ revenue", "ΟΣ").is_some());
+        assert!(match_snippet("Check ος revenue", "ΟΣ").is_some());
+        assert!(match_snippet("Check ΟΣ revenue", "ος").is_some());
         assert!(match_snippet("Count monthly bookings", "monthly   bookings").is_some());
+        // A match as long as MAX_SNIPPET_CHARS keeps the full match without leading context cutting it off.
+        let full_match = "a".repeat(MAX_SNIPPET_CHARS);
+        let text_with_full_match = format!("prefix text {full_match} trailing text");
+        let full_snippet = match_snippet(&text_with_full_match, &full_match).unwrap();
+        assert!(full_snippet.contains(&full_match));
         // Long text trims around the match with capped leading context so the
         // matched phrase stays visible in narrow rows.
         let long = format!(
@@ -1037,6 +1058,24 @@ mod tests {
         assert_eq!(
             search_transcript_file(&folder, "thread-search", "secret_detail_token_xyz"),
             None
+        );
+
+        // An invalid UTF-8 line is skipped without hiding later valid messages.
+        let corrupt_path = transcript_path(&folder, "thread-corrupt").unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(br#"{"version":1,"older_cursor":null}"#);
+        raw.push(b'\n');
+        raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        raw.extend_from_slice(
+            serde_json::to_string(&entry(StoredSpeaker::Assistant, "Survived bad UTF-8 line"))
+                .unwrap()
+                .as_bytes(),
+        );
+        raw.push(b'\n');
+        std::fs::write(&corrupt_path, raw).unwrap();
+        assert!(
+            search_transcript_file(&folder, "thread-corrupt", "survived bad utf-8")
+                .is_some_and(|s| s.contains("Survived bad UTF-8 line"))
         );
     }
 }

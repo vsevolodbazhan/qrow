@@ -409,11 +409,14 @@ impl AssistantPane {
             return;
         }
         self.transcript_search_dirty = false;
+        self.transcript_search_hits.clear();
+        self.transcript_search_pending = true;
         let generation = self
             .transcript_search_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         self.spawn_transcript_search(generation, Duration::ZERO, cx);
+        cx.notify();
     }
 
     fn start_transcript_search_for_query(
@@ -477,20 +480,6 @@ impl AssistantPane {
                         filter_profile.is_none_or(|profile_id| {
                             qrow.conversation_profile(conversation) == Some(profile_id)
                         })
-                    })
-                    .filter(|conversation| {
-                        // Skip conversations that already match by title, connection,
-                        // or "Tab closed" badge; only body-only hits need snippets.
-                        let (place, closed) = qrow.conversation_place(conversation);
-                        let title_match = crate::assistant::transcripts::normalize_search_query(
-                            &conversation.title,
-                        )
-                        .contains(&query);
-                        let place_match =
-                            crate::assistant::transcripts::normalize_search_query(&place)
-                                .contains(&query);
-                        let closed_match = closed && "tab closed".contains(&query);
-                        !(title_match || place_match || closed_match)
                     })
                     .map(|conversation| {
                         let fully_loaded = matches!(

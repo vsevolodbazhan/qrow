@@ -161,9 +161,30 @@ impl AssistantPane {
         rows
     }
 
-    /// Scrolls the conversation at `index` of the list fully into view.
-    pub(in crate::ui) fn reveal_listed_conversation(&self, index: usize) {
-        self.thread_list_scroll.scroll_to_item(index);
+    /// Returns the live body-match preview snippet for `conversation` when the
+    /// active search matches only its transcript body (not its header).
+    fn live_body_snippet(
+        &self,
+        qrow: &Qrow,
+        conversation: &AssistantConversation,
+        cx: &App,
+    ) -> Option<String> {
+        let search = crate::assistant::transcripts::normalize_search_query(
+            &self.thread_search.read(cx).value(),
+        );
+        if search.is_empty() || self.transcript_search_query != search {
+            return None;
+        }
+        let place = qrow.conversation_place(conversation);
+        let header_match = self.search_matches(&conversation.title, &search)
+            || self.search_matches(&place.0, &search)
+            || (place.1 && self.search_matches("Tab closed", &search));
+        if header_match {
+            return None;
+        }
+        self.transcript_search_hits
+            .get(&conversation.thread_id)
+            .cloned()
     }
 
     pub(super) fn thread_list(
@@ -319,9 +340,8 @@ impl AssistantPane {
                             let show_pin_divider = has_pinned && first_unpinned == Some(index);
                             let status = qrow.thread_status(&id);
                             let tooltip_thread = id.clone();
-                            let tooltip_snippet = body_snippet.clone();
                             let tooltip =
-                                StatusTooltip::live(self.qrow.clone(), None, move |qrow, _| {
+                                StatusTooltip::live(self.qrow.clone(), None, move |qrow, cx| {
                                     qrow.assistant
                                         .conversations
                                         .iter()
@@ -332,14 +352,17 @@ impl AssistantPane {
                                             let status_text = qrow
                                                 .thread_status(&tooltip_thread)
                                                 .tooltip_status();
+                                            let snippet = qrow
+                                                .assistant_pane
+                                                .read(cx)
+                                                .live_body_snippet(qrow, conversation, cx);
                                             StatusTooltip::new(
                                                 conversation.title.clone(),
                                                 status_text,
                                             )
-                                            .when_some(
-                                                tooltip_snippet.clone(),
-                                                |tooltip, snippet| tooltip.detail(snippet),
-                                            )
+                                            .when_some(snippet, |tooltip, snippet| {
+                                                tooltip.detail(snippet)
+                                            })
                                         })
                                 });
                             let selected = displayed.as_deref() == Some(id.as_str());
