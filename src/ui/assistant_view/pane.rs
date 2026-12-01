@@ -587,7 +587,7 @@ impl AssistantPane {
         let model_width = SELECTOR_CHROME + label_width(&model_label);
         let reasoning_width = SELECTOR_CHROME + label_width(&reasoning_label);
         let tier_width = SELECTOR_CHROME + label_width(&tier_label);
-        // Ask first and Send keep their labels; the selectors use the rest.
+        // The SQL mode selector and Send keep their labels; the selectors use the rest.
         let actions_width = 2. * COMPOSER_BUTTON_CHROME
             + label_width(displayed_mode.short_label())
             + label_width("Send")
@@ -1168,7 +1168,7 @@ impl AssistantPane {
                                         Button::new("assistant-send-mode")
                                             .ghost().small()
                                             .label(displayed_mode.short_label())
-                                            .icon(AssetIconName::ChevronDown)
+                                            .dropdown_caret(true)
                                             .accessibility_label(format!("SQL Mode: {}", displayed_mode.short_label()))
                                             .tooltip(displayed_mode.tooltip())
                                             .disabled(!controls_ready || first_message.is_some())

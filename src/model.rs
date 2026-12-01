@@ -445,9 +445,9 @@ impl AssistantExecutionMode {
     /// The compact label shown on the composer mode button.
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::AskBeforeRunning => "Ask first",
-            Self::AutoRunReadOnly => "Read-only auto",
-            Self::RunAutomatically => "Auto run",
+            Self::AskBeforeRunning => "Ask",
+            Self::AutoRunReadOnly => "Auto read-only",
+            Self::RunAutomatically => "Auto all",
         }
     }
 

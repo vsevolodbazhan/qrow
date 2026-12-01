@@ -488,8 +488,8 @@ to Latest** to return to the newest message.
 Qrow scrolls to the latest message when you send a message or Codex starts a
 new reply. New text in that reply follows the bottom while you stay near it.
 
-The SQL mode menu beside **Send** shows **Ask first** or **Auto run**. Select
-**Ask before running** or **Run automatically** from this menu to change the mode.
+The SQL mode menu beside **Send** shows **Ask**, **Auto read-only**, or **Auto all**. Select
+**Ask before running**, **Auto-run read-only SQL**, or **Run automatically** from this menu to change the mode.
 Changing the mode does not send a message. Select a model, reasoning level,
 and service tier below the message field. The harness supplies
 the available choices, and Qrow keeps the choices of each harness separately.

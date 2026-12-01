@@ -354,10 +354,10 @@ fn a_web_search_shows_as_a_card_and_holds_automatic_runs(cx: &mut TestAppContext
     app.click_labelled(cx, "Auto-run read-only SQL");
     app.wait_until(
         cx,
-        "Read-only auto mode selected",
+        "Auto read-only mode selected",
         REPLY_TIMEOUT,
         |window, _| {
-            label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Read-only auto")
+            label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto read-only")
         },
     );
     app.send(cx, "Search the web and write SELECT 1 into this tab");

@@ -155,8 +155,8 @@ fn the_assistant_runs_approved_and_automatic_queries_in_its_tab(cx: &mut TestApp
 
     app.choose_send_mode(cx, "Run automatically");
     app.click(cx, "confirm-conversation-auto-run");
-    app.wait_until(cx, "SQL Mode: Auto run", QUERY_TIMEOUT, |window, _| {
-        label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto run")
+    app.wait_until(cx, "SQL Mode: Auto all", QUERY_TIMEOUT, |window, _| {
+        label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto all")
     });
     app.type_sql(cx, "SELECT 2 AS assistant_value");
     app.send(cx, "Run selected SQL automatically");

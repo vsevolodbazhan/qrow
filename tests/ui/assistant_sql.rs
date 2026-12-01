@@ -54,7 +54,7 @@ fn appended_sql_keeps_earlier_queries_and_titles_the_conversation(cx: &mut TestA
         assert_tooltip_header_center(window, cx, "status-tooltip-shortcut");
         assert_eq!(
             label(window, "assistant-send-mode").as_deref(),
-            Some("SQL Mode: Ask first")
+            Some("SQL Mode: Ask")
         );
         assert!(
             bounds_of(window, "assistant-send-mode").right()
@@ -96,9 +96,9 @@ fn run_mode_needs_confirmation_and_reconnect_replaces_send(cx: &mut TestAppConte
     app.click(cx, "confirm-conversation-auto-run");
     app.wait_until(
         cx,
-        "SQL Mode: Auto run",
+        "SQL Mode: Auto all",
         std::time::Duration::from_secs(10),
-        |window, _| label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto run"),
+        |window, _| label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto all"),
     );
 
     // Reconnect replaces Send and Cancel while Codex is disconnected.
@@ -527,7 +527,7 @@ fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) 
     app.update(cx, |window, _| {
         assert_eq!(
             label(window, "assistant-send-mode").as_deref(),
-            Some("SQL Mode: Read-only auto")
+            Some("SQL Mode: Auto read-only")
         );
     });
     app.wait_until(
