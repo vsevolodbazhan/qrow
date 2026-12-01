@@ -58,6 +58,8 @@ struct FakeSession {
     transfer: qrow::model::transfer::Transfer,
     awaiting_commit: Option<usize>,
     empty_boundary: bool,
+    /// Like real connectors, the row count goes away when the operation closes.
+    open: bool,
 }
 struct Cancel(Arc<AtomicBool>, Arc<AtomicUsize>);
 impl Cancellation for Cancel {
@@ -100,6 +102,7 @@ impl Connector for Fixture {
             commits: self.commits.clone(),
             awaiting_commit: None,
             empty_boundary: self.commit_enforced,
+            open: false,
         }))
     }
 }
@@ -127,6 +130,7 @@ impl Session for FakeSession {
     }
     fn execute(&mut self, sql: &str) -> Result<Arc<dyn Cancellation>> {
         self.executions.lock().unwrap().push(sql.into());
+        self.open = true;
         self.offset = 0;
         self.slow = sql == "slow";
         self.progress_polls = (sql == "SELECT progress").then_some(0);
@@ -158,6 +162,9 @@ impl Session for FakeSession {
                 has_results: !self.no_result,
             }
         })
+    }
+    fn row_count(&self) -> Option<u64> {
+        (self.no_result && self.open).then_some(self.total_rows as u64)
     }
     fn progress_percentage(&self) -> Option<f64> {
         self.progress_polls
@@ -230,6 +237,7 @@ impl Session for FakeSession {
         Ok(Batch { rows })
     }
     fn close_operation(&mut self) -> Result<()> {
+        self.open = false;
         Ok(())
     }
     fn close(&mut self) -> Result<()> {
@@ -803,6 +811,34 @@ fn lifecycle_update_recomputes_the_heartbeat_deadline() {
     }));
     assert_eq!(fixture.connects.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.closes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_command_reports_its_row_count_before_the_operation_closes() {
+    let fixture = Arc::new(Fixture {
+        no_result: true,
+        total_rows: 50_000,
+        ..Default::default()
+    });
+    let worker = worker(fixture);
+    worker.run(Profile::default(), "DELETE FROM t".into());
+    let mut row_count = None;
+    loop {
+        match next(&worker) {
+            Event::RowCount(rows) => row_count = Some(rows),
+            Event::Ready { .. } => break,
+            Event::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(row_count, Some(50_000));
+    let logs: Vec<_> = worker.logs.try_iter().collect();
+    assert!(logs.iter().any(|event| {
+        event.kind == LogKind::ExecutionCompleted
+            && event
+                .text
+                .starts_with("Query finished on the server: 50,000 rows affected")
+    }));
 }
 
 #[test]

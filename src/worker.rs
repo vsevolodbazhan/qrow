@@ -1052,9 +1052,10 @@ impl Runner {
                         if !finished && self.finish_preview_execution()? {
                             return Ok(());
                         }
+                        // Read the row count before the operation closes.
+                        self.complete_execution(false);
                         self.session_mut()?.close_operation()?;
                         self.clear_target();
-                        self.complete_execution(false);
                         continue;
                     }
                     // Kyuubi/Spark synthesizes a 1-column `Result: STRING` schema with 0 rows for
@@ -1084,9 +1085,9 @@ impl Runner {
                             if !finished && self.finish_preview_execution()? {
                                 return Ok(());
                             }
+                            self.complete_execution(false);
                             self.session_mut()?.close_operation()?;
                             self.clear_target();
-                            self.complete_execution(false);
                             continue;
                         }
                         Some(batch)
