@@ -854,7 +854,7 @@ impl AssistantPane {
                     let safety_note = if pending.connection_read_only {
                         "This connection is read-only."
                     } else if pending.sql_read_only {
-                        "This statement appears to be read-only."
+                        "This statement looks read-only; functions with side effects cannot be checked."
                     } else {
                         "This statement may change data or schema."
                     };

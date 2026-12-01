@@ -429,6 +429,41 @@ for line in sys.stdin:
                 "sql": "-- Assistant value\nSELECT 3 AS assistant_value",
             }, appended_for_run)
             continue
+        if message.startswith("Explore and edit SQL"):
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+
+            def after_append(success, result):
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    "Explored and appended" if success else f"Append failed: {result}",
+                )
+
+            def after_read_sql(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Read SQL failed: {result}")
+                    return
+                call_tool(thread_id, turn_id, "tab-append-sql", {
+                    "version": 1,
+                    "tab_id": tab["id"],
+                    "connection_id": tab["connection_id"],
+                    "editor_revision": result["editor_revision"],
+                    "sql": "-- Explored query\nSELECT 42 AS answer",
+                }, after_append)
+
+            def after_workspace(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Workspace failed: {result}")
+                    return
+                call_tool(thread_id, turn_id, "tab-read-sql", {
+                    "version": 1,
+                    "tab_id": tab["id"],
+                    "offset": 0,
+                }, after_read_sql)
+
+            call_tool(thread_id, turn_id, "workspace-read-context", {"version": 1}, after_workspace)
+            continue
         if message.startswith("Title before first reply"):
             open(os.path.join(state_dir, "first-reply-pending"), "w").close()
 

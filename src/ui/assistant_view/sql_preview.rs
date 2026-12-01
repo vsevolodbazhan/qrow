@@ -1,5 +1,5 @@
-//! Read-only SQL syntax highlighting for assistant cards and query approval
-//! previews.
+//! Read-only SQL syntax highlighting and compact line diffs for assistant cards
+//! and query approval previews.
 use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_kit::component::input::Rope;
 use gpui_kit::{HighlightStyle, SharedString, StyledText};
@@ -24,5 +24,181 @@ pub(super) fn highlighted_sql(sql: &str, theme: &Arc<HighlightTheme>) -> StyledT
         StyledText::new(text)
     } else {
         StyledText::new(text).with_highlights(styles)
+    }
+}
+
+/// One line of a compact unified diff shown in an expanded SQL edit card.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum DiffLineKind {
+    Context,
+    Removed,
+    Added,
+    Omitted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DiffLine {
+    pub kind: DiffLineKind,
+    pub text: String,
+}
+
+const MAX_LCS_LINES: usize = 200;
+const DIFF_CONTEXT: usize = 2;
+const MAX_DIFF_LINES: usize = 120;
+
+/// Computes a compact unified line diff between `before` and `after`.
+pub(super) fn compact_line_diff(before: &str, after: &str) -> Vec<DiffLine> {
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+    if old == new {
+        return Vec::new();
+    }
+
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let max_suffix = old.len().min(new.len()).saturating_sub(prefix);
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let old_mid = &old[prefix..old.len() - suffix];
+    let new_mid = &new[prefix..new.len() - suffix];
+
+    let mut raw: Vec<DiffLine> = Vec::new();
+    let keep_prefix_start = prefix.saturating_sub(DIFF_CONTEXT);
+    if keep_prefix_start > 0 {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Omitted,
+            text: format!("… {keep_prefix_start} unchanged lines …"),
+        });
+    }
+    for &line in &old[keep_prefix_start..prefix] {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Context,
+            text: line.to_owned(),
+        });
+    }
+
+    if old_mid.len() <= MAX_LCS_LINES && new_mid.len() <= MAX_LCS_LINES {
+        let m = old_mid.len();
+        let n = new_mid.len();
+        let mut dp = vec![vec![0u16; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if old_mid[i] == new_mid[j] {
+                    dp[i + 1][j + 1].saturating_add(1)
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                raw.push(DiffLine {
+                    kind: DiffLineKind::Context,
+                    text: old_mid[i].to_owned(),
+                });
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                raw.push(DiffLine {
+                    kind: DiffLineKind::Removed,
+                    text: old_mid[i].to_owned(),
+                });
+                i += 1;
+            } else {
+                raw.push(DiffLine {
+                    kind: DiffLineKind::Added,
+                    text: new_mid[j].to_owned(),
+                });
+                j += 1;
+            }
+        }
+        while i < m {
+            raw.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                text: old_mid[i].to_owned(),
+            });
+            i += 1;
+        }
+        while j < n {
+            raw.push(DiffLine {
+                kind: DiffLineKind::Added,
+                text: new_mid[j].to_owned(),
+            });
+            j += 1;
+        }
+    } else {
+        for &line in old_mid {
+            raw.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                text: line.to_owned(),
+            });
+        }
+        for &line in new_mid {
+            raw.push(DiffLine {
+                kind: DiffLineKind::Added,
+                text: line.to_owned(),
+            });
+        }
+    }
+
+    let suffix_start = old.len() - suffix;
+    let keep_suffix_end = (suffix_start + DIFF_CONTEXT).min(old.len());
+    for &line in &old[suffix_start..keep_suffix_end] {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Context,
+            text: line.to_owned(),
+        });
+    }
+    let tail_omitted = old.len().saturating_sub(keep_suffix_end);
+    if tail_omitted > 0 {
+        raw.push(DiffLine {
+            kind: DiffLineKind::Omitted,
+            text: format!("… {tail_omitted} unchanged lines …"),
+        });
+    }
+
+    if raw.len() > MAX_DIFF_LINES {
+        let extra = raw.len() - MAX_DIFF_LINES;
+        raw.truncate(MAX_DIFF_LINES);
+        raw.push(DiffLine {
+            kind: DiffLineKind::Omitted,
+            text: format!("… {extra} more diff lines …"),
+        });
+    }
+    raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn line_diff_marks_removed_and_added_lines_with_context() {
+        let before = "SELECT\n  id,\n  amount\nFROM orders\nWHERE status = 'open';";
+        let after = "SELECT\n  id,\n  total_amount\nFROM orders\nWHERE status = 'paid';";
+        let diff = compact_line_diff(before, after);
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == DiffLineKind::Removed && l.text.contains("amount"))
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == DiffLineKind::Added && l.text.contains("total_amount"))
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l.kind == DiffLineKind::Context && l.text == "FROM orders")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn identical_sql_produces_empty_diff() {
+        assert!(compact_line_diff("SELECT 1;", "SELECT 1;").is_empty());
     }
 }

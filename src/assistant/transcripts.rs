@@ -58,9 +58,49 @@ pub enum StoredToolState {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StoredWebLink {
+    pub title: String,
+    pub url: String,
+}
+
+/// Structured payload for an expanded tool card, persisted alongside the plain
+/// text `detail` fallback for backwards compatibility.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StoredToolDetail {
+    SqlEdit {
+        before_sql: String,
+        after_sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement_start: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement_end: Option<usize>,
+        #[serde(default)]
+        reverted: bool,
+    },
+    SqlRun {
+        sql: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement_start: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement_end: Option<usize>,
+    },
+    WebSearch {
+        query: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<StoredWebLink>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StoredTool {
     /// The canonical Qrow tool name, for example `query-run`.
     pub name: String,
+    /// A short inline subject shown beside the tool name, for example `core.orders`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub state: StoredToolState,
@@ -78,6 +118,9 @@ pub struct StoredEntry {
     /// The text of an expanded tool card: its query tab, arguments, and result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Optional structured view for SQL edits, SQL runs, and web searches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured: Option<StoredToolDetail>,
 }
 
 /// A saved conversation: its entries, oldest first, and the harness cursor
@@ -114,25 +157,51 @@ pub fn encode(transcript: &StoredTranscript) -> Vec<u8> {
     encode_with_limit(transcript, MAX_TRANSCRIPT_BYTES)
 }
 
-/// The entry with at most `MAX_ENTRY_BYTES` of text and detail.
+/// The entry with at most `MAX_ENTRY_BYTES` of text, detail, and structured data.
 fn bounded(entry: &StoredEntry) -> Cow<'_, StoredEntry> {
-    let size = entry.text.len() + entry.detail.as_ref().map_or(0, String::len);
+    let structured_size = entry.structured.as_ref().map_or(0, |detail| match detail {
+        StoredToolDetail::SqlEdit {
+            before_sql,
+            after_sql,
+            ..
+        } => before_sql.len() + after_sql.len(),
+        StoredToolDetail::SqlRun { sql, .. } => sql.len(),
+        StoredToolDetail::WebSearch {
+            query,
+            links,
+            error,
+        } => {
+            query.len()
+                + error.as_ref().map_or(0, String::len)
+                + links
+                    .iter()
+                    .map(|link| link.title.len() + link.url.len())
+                    .sum::<usize>()
+        }
+    });
+    let size = entry.text.len() + entry.detail.as_ref().map_or(0, String::len) + structured_size;
     if size <= MAX_ENTRY_BYTES {
         return Cow::Borrowed(entry);
     }
-    let cut = |text: &str| {
-        let mut end = MAX_ENTRY_BYTES / 2;
-        if text.len() <= end {
+    let cut = |text: &str, max: usize| {
+        if text.len() <= max {
             return text.to_owned();
         }
+        let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         format!("{}{TRUNCATION_NOTE}", &text[..end])
     };
     let mut entry = entry.clone();
-    entry.text = cut(&entry.text);
-    entry.detail = entry.detail.as_deref().map(cut);
+    entry.text = cut(&entry.text, MAX_ENTRY_BYTES / 3);
+    entry.detail = entry
+        .detail
+        .as_deref()
+        .map(|detail| cut(detail, MAX_ENTRY_BYTES / 3));
+    if structured_size > MAX_ENTRY_BYTES / 3 {
+        entry.structured = None;
+    }
     Cow::Owned(entry)
 }
 
@@ -425,6 +494,7 @@ mod tests {
             turn_id: Some("turn-1".into()),
             tool: None,
             detail: None,
+            structured: None,
         }
     }
 
@@ -432,6 +502,7 @@ mod tests {
         let tool = |name: &str, state| StoredEntry {
             tool: Some(StoredTool {
                 name: name.into(),
+                subject: Some("core.orders".into()),
                 target: Some("Query 1".into()),
                 state,
             }),
@@ -440,22 +511,51 @@ mod tests {
             )),
             ..entry(StoredSpeaker::Activity, name)
         };
+        let mut edit_tool = tool(
+            "tab-append-sql",
+            StoredToolState::Done {
+                outcome: Some("Appended".into()),
+            },
+        );
+        edit_tool.structured = Some(StoredToolDetail::SqlEdit {
+            before_sql: "SELECT 1".into(),
+            after_sql: "SELECT 1;\nSELECT 2".into(),
+            statement_start: Some(10),
+            statement_end: Some(18),
+            reverted: false,
+        });
+        let mut run_tool = tool(
+            "query-run",
+            StoredToolState::QueryResult {
+                rows: 500,
+                more: true,
+                elapsed_ms: Some(1250),
+            },
+        );
+        run_tool.structured = Some(StoredToolDetail::SqlRun {
+            sql: "SELECT 2".into(),
+            statement_start: Some(10),
+            statement_end: Some(18),
+        });
+        let mut web_tool = tool(
+            "web-search",
+            StoredToolState::Done {
+                outcome: Some("1 link".into()),
+            },
+        );
+        web_tool.structured = Some(StoredToolDetail::WebSearch {
+            query: "trino approx_percentile".into(),
+            links: vec![StoredWebLink {
+                title: "Trino docs".into(),
+                url: "https://trino.io/docs/current/functions/aggregate.html".into(),
+            }],
+            error: None,
+        });
         vec![
             entry(StoredSpeaker::User, "Count paid bookings"),
-            tool(
-                "tab-append-sql",
-                StoredToolState::Done {
-                    outcome: Some("Appended".into()),
-                },
-            ),
-            tool(
-                "query-run",
-                StoredToolState::QueryResult {
-                    rows: 500,
-                    more: true,
-                    elapsed_ms: Some(1250),
-                },
-            ),
+            edit_tool,
+            run_tool,
+            web_tool,
             tool("query-read-logs", StoredToolState::Failed),
             tool("query-run", StoredToolState::Cancelled),
             tool(
@@ -486,6 +586,29 @@ mod tests {
             older_cursor: Some("cursor-1".into()),
         };
         assert_eq!(decode(&encode(&saved)), Some(saved));
+    }
+
+    #[test]
+    fn old_transcript_without_subject_or_structured_loads_cleanly() {
+        let id = Uuid::new_v4();
+        let line = serde_json::json!({
+            "id": id,
+            "speaker": "activity",
+            "text": "Run query: 1 row",
+            "turn_id": "turn-1",
+            "tool": {
+                "name": "query-run",
+                "target": "Query 1",
+                "state": { "kind": "query_result", "rows": 1, "more": false }
+            },
+            "detail": "Query:\nSELECT 1"
+        });
+        let raw = format!("{{\"version\":1}}\n{line}\n");
+        let loaded = decode(raw.as_bytes()).expect("old format should decode");
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].id, id);
+        assert!(loaded.entries[0].structured.is_none());
+        assert!(loaded.entries[0].tool.as_ref().unwrap().subject.is_none());
     }
 
     #[test]

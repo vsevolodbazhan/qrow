@@ -684,3 +684,127 @@ fn assistant_code_block_copy_is_keyboard_accessible(cx: &mut TestAppContext) {
         copied == "-- Пример\nSELECT '你好',\n    42;" || copied == "  second block\n\nlast line"
     );
 }
+
+#[gpui_kit::test]
+fn grouped_exploration_calls_and_structured_edit_diff_jump_and_revert_work(
+    cx: &mut TestAppContext,
+) {
+    let (directory, codex) = FakeCodex::new();
+    let profile = offline_profile("Synthetic");
+    let mut tab = SavedTab::new(1, Some(profile.id));
+    tab.sql = "SELECT 1".into();
+    let workspace = codex.workspace(Workspace {
+        tabs: vec![tab],
+        profiles: vec![profile],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    app.send(cx, "Explore and edit SQL");
+    app.wait_reply(cx, "Explored and appended");
+    app.wait_editor(cx, "SELECT 1;\n\n-- Explored query\nSELECT 42 AS answer");
+    app.wait_idle(cx);
+
+    // Consecutive workspace-read-context + tab-read-sql collapse into one group.
+    app.update(cx, |window, _| {
+        assert!(crate::support::labelled(window, "Explored 2 steps").is_some());
+        assert!(crate::support::labelled(window, "Tool Call: Read workspace").is_none());
+        assert!(crate::support::labelled(window, "Tool Call: Read query").is_none());
+    });
+    app.click_labelled(cx, "Explored 2 steps");
+    app.wait_until(
+        cx,
+        "expanded exploration children",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::labelled(window, "Tool Call: Read workspace").is_some()
+                && crate::support::labelled(window, "Tool Call: Read query").is_some()
+        },
+    );
+
+    // Expanding Append query shows the structured diff, Jump to query, and Revert edit.
+    let append_card = app.update(cx, |window, _| {
+        rows(window)
+            .into_iter()
+            .find_map(|(label, card)| {
+                (label == "Tool Call: Append query")
+                    .then_some(card)
+                    .flatten()
+            })
+            .expect("Append query card should be visible")
+    });
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-tool-{append_card}").into()),
+    );
+    app.wait_for(
+        cx,
+        ElementId::Name(format!("assistant-tool-diff-{append_card}").into()),
+    );
+    app.update(cx, |window, _| {
+        assert!(present(
+            window,
+            &ElementId::Name(format!("assistant-tool-jump-{append_card}").into())
+        ));
+        assert!(present(
+            window,
+            &ElementId::Name(format!("assistant-tool-revert-{append_card}").into())
+        ));
+    });
+
+    // Reverting restores the pre-edit SQL and marks the card reverted.
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-tool-revert-{append_card}").into()),
+    );
+    app.wait_until(cx, "reverted editor SQL", REPLY_TIMEOUT, |window, _| {
+        crate::support::assistant::editor_text(window).as_deref() == Some("SELECT 1")
+    });
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, format!("assistant-tool-revert-{append_card}")).as_deref(),
+            Some("Reverted")
+        );
+    });
+
+    // A second edit whose post-edit SQL is modified by the user refuses to clobber.
+    app.send(cx, "Write SELECT 2 into this tab");
+    app.wait_until(cx, "second appended SQL", REPLY_TIMEOUT, |window, _| {
+        crate::support::assistant::editor_text(window).is_some_and(|sql| sql.contains("SELECT 2"))
+    });
+    app.wait_idle(cx);
+    let second_card = app.update(cx, |window, _| {
+        rows(window)
+            .into_iter()
+            .rev()
+            .find_map(|(label, card)| {
+                (label == "Tool Call: Append query"
+                    && card.as_deref() != Some(append_card.as_str()))
+                .then_some(card)
+                .flatten()
+            })
+            .expect("second Append query card should be visible")
+    });
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-a");
+    app.type_sql(cx, "SELECT 999 AS user_edit");
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-tool-{second_card}").into()),
+    );
+    app.wait_for(
+        cx,
+        ElementId::Name(format!("assistant-tool-revert-{second_card}").into()),
+    );
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-tool-revert-{second_card}").into()),
+    );
+    app.update(cx, |window, _| {
+        assert_eq!(
+            crate::support::assistant::editor_text(window).as_deref(),
+            Some("SELECT 999 AS user_edit")
+        );
+    });
+}

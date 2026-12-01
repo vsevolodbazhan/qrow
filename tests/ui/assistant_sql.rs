@@ -481,6 +481,12 @@ fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) 
                 "data": [[2]],
                 "stats": { "state": "FINISHED" }
             })),
+            Reply::page(json!({
+                "id": "q3",
+                "columns": [{ "name": "v", "type": "integer" }],
+                "data": [[3]],
+                "stats": { "state": "FINISHED" }
+            })),
         ],
     );
     let (directory, codex) = FakeCodex::new();
@@ -558,7 +564,8 @@ fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) 
     app.wait_gone(cx, "assistant-query-approval");
     app.wait_idle(cx);
 
-    // Secondary+Enter with an empty composer approves a pending query.
+    // Secondary+Shift+Enter approves a pending query even while a draft sits
+    // in the composer (without sending the draft), and completes the query.
     app.click(cx, "sql-editor");
     app.press(cx, "secondary-a");
     app.type_sql(cx, "DELETE FROM items WHERE id = 2");
@@ -567,7 +574,16 @@ fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) 
         cx,
         "Run in Query 1 on Protocol test? DELETE FROM items WHERE id = 2",
     );
-    app.press(cx, "secondary-enter");
+    app.click(cx, "assistant-composer");
+    app.type_message(cx, "keep this draft");
+    app.press(cx, "secondary-shift-enter");
     app.wait_gone(cx, "assistant-query-approval");
+    app.wait_status(cx, "Complete");
     app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            crate::support::assistant::composer_text(window).as_deref(),
+            Some("keep this draft")
+        );
+    });
 }

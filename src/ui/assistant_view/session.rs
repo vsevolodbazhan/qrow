@@ -69,6 +69,7 @@ pub(in crate::ui) struct PendingQuery {
     pub tab_id: Uuid,
     pub revision: u64,
     pub sql: String,
+    pub statement_range: Option<Range<usize>>,
     pub approved: bool,
     pub started: bool,
     pub kind: PendingQueryKind,
@@ -76,12 +77,12 @@ pub(in crate::ui) struct PendingQuery {
     pub detached: bool,
     /// The first result row that this request adds, for the rows in its result.
     pub first_row: usize,
-    /// The conversation runs queries automatically, but this query waits,
-    /// because the assistant searched the web in its turn.
+    /// The assistant searched the web in this turn, so this query always waits
+    /// for approval and hides conversation-wide escalation actions.
     pub held_after_web_search: bool,
     /// The query tab's connection has read-only mode turned on.
     pub connection_read_only: bool,
-    /// Qrow's SQL read-only check accepted this statement as read-only.
+    /// Qrow's strict auto-run read-only check accepted this statement.
     pub sql_read_only: bool,
 }
 
@@ -316,6 +317,8 @@ pub(in crate::ui) struct AssistantState {
     pub local: BTreeMap<String, LocalTranscript>,
     /// Saves the changed transcripts after a short delay.
     pub save_transcripts: Option<Task<()>>,
+    /// Anchor entry IDs of expanded exploration tool-call groups.
+    pub expanded_groups: BTreeSet<Uuid>,
 }
 
 impl AssistantState {
@@ -354,6 +357,7 @@ impl AssistantState {
             store: None,
             local: BTreeMap::new(),
             save_transcripts: None,
+            expanded_groups: BTreeSet::new(),
         }
     }
 
@@ -403,8 +407,14 @@ pub(in crate::ui) struct Shown<'a> {
 
 impl Shown<'_> {
     /// The rows of the transcript list: the button for older messages, the
-    /// entries, and the line that shows while Codex works.
-    pub fn rows(&self, has_older: bool, active_tab: Option<Uuid>) -> TranscriptRows {
+    /// entries (with consecutive exploration calls grouped), and the line that
+    /// shows while Codex works.
+    pub fn rows(
+        &self,
+        has_older: bool,
+        active_tab: Option<Uuid>,
+        expanded_groups: &BTreeSet<Uuid>,
+    ) -> TranscriptRows {
         // A streamed reply takes the Working row's place. Keeping both
         // would move the transcript down when the turn drops the status.
         let has_reply = self.entries.last().is_some_and(|entry| {
@@ -415,27 +425,68 @@ impl Shown<'_> {
                         .is_some_and(|turn| entry.turn_id.as_deref() == Some(turn))
                 })
         });
-        let entries = self
-            .entries
-            .iter()
-            .chain(self.first_message.map(|first| &first.entry))
-            .map(|entry| Row::Entry {
+        let mut rows = Vec::with_capacity(self.entries.len() + 3);
+        if has_older {
+            rows.push(Row::Older);
+        }
+        let mut index = 0;
+        while index < self.entries.len() {
+            let entry = &self.entries[index];
+            if entry.is_exploration() {
+                let mut end = index + 1;
+                while end < self.entries.len()
+                    && self.entries[end].is_exploration()
+                    && self.entries[end].turn_id == entry.turn_id
+                {
+                    end += 1;
+                }
+                let count = end - index;
+                if count >= 2 {
+                    let revision = self.entries[index..end]
+                        .iter()
+                        .fold(0u64, |acc, item| acc.wrapping_add(item.revision()));
+                    rows.push(Row::ExplorationGroup {
+                        anchor_id: entry.id,
+                        count,
+                        expanded: expanded_groups.contains(&entry.id),
+                        revision,
+                    });
+                    index = end;
+                    continue;
+                }
+            }
+            rows.push(Row::Entry {
                 id: entry.id,
                 revision: entry.revision(),
             });
+            index += 1;
+        }
+        if let Some(first) = self.first_message {
+            rows.push(Row::Entry {
+                id: first.entry.id,
+                revision: first.entry.revision(),
+            });
+        }
+        if self.waiting_for_agent && !has_reply {
+            rows.push(Row::Working);
+        }
         TranscriptRows {
             source: match (&self.thread, active_tab) {
                 (Some(thread), _) => Some(thread.clone()),
                 (None, Some(tab)) => Some(tab.to_string()),
                 (None, None) => None,
             },
-            rows: has_older
-                .then_some(Row::Older)
-                .into_iter()
-                .chain(entries)
-                .chain((self.waiting_for_agent && !has_reply).then_some(Row::Working))
-                .collect(),
+            rows,
         }
+    }
+
+    /// The entries belonging to an exploration group starting at `anchor_id`.
+    pub fn group_entries(&self, anchor_id: Uuid, count: usize) -> Option<&[TranscriptEntry]> {
+        let start = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == anchor_id)?;
+        self.entries.get(start..start.saturating_add(count))
     }
 
     /// The entry `id` of the transcript or of the first message.
@@ -507,7 +558,11 @@ impl Qrow {
             .thread
             .as_ref()
             .is_some_and(|thread| self.assistant_state.older_cursors.contains_key(thread));
-        shown.rows(has_older, self.active_tab_id())
+        shown.rows(
+            has_older,
+            self.active_tab_id(),
+            &self.assistant_state.expanded_groups,
+        )
     }
 
     /// The index of a conversation's query tab.
@@ -721,6 +776,7 @@ mod tests {
             tab_id: Uuid::new_v4(),
             revision: 0,
             sql: "SELECT 1".into(),
+            statement_range: None,
             approved,
             started: false,
             kind: PendingQueryKind::Run,
@@ -766,5 +822,68 @@ mod tests {
         assert_eq!(urgent, ThreadStatus::Approval);
         assert!(ThreadStatus::Failed > ThreadStatus::Working);
         assert!(ThreadStatus::Working > ThreadStatus::Ready);
+    }
+
+    #[::core::prelude::v1::test]
+    fn consecutive_exploration_calls_collapse_into_groups() {
+        let tool = |kind, subject: Option<&str>, turn: &str| {
+            TranscriptEntry::tool(
+                ToolActivity {
+                    kind,
+                    subject: subject.map(str::to_owned),
+                    target: None,
+                    state: ToolState::Done(None),
+                },
+                turn.into(),
+            )
+        };
+        let entries = vec![
+            TranscriptEntry::new(Speaker::User, "Inspect orders", Some("turn-1".into())),
+            tool(ToolKind::ListSchemas, None, "turn-1"),
+            tool(ToolKind::DescribeRelation, Some("core.orders"), "turn-1"),
+            tool(ToolKind::DescribeRelation, Some("core.users"), "turn-1"),
+            tool(ToolKind::AppendQuery, Some("SELECT 1"), "turn-1"),
+            tool(ToolKind::ReadQuery, None, "turn-1"),
+            tool(ToolKind::ListSchemas, None, "turn-2"),
+        ];
+        let shown = Shown {
+            thread: Some("thread-1".into()),
+            run: None,
+            first_message: None,
+            pending_approval: None,
+            waiting_for_agent: false,
+            entries: &entries,
+        };
+        let mut expanded = BTreeSet::new();
+        let rows = shown.rows(false, None, &expanded).rows;
+        // User, Group(3), AppendQuery, single ReadQuery (turn-1), single ListSchemas (turn-2)
+        assert_eq!(rows.len(), 5);
+        assert!(matches!(rows[0], Row::Entry { id, .. } if id == entries[0].id));
+        assert!(matches!(
+            rows[1],
+            Row::ExplorationGroup {
+                anchor_id,
+                count: 3,
+                expanded: false,
+                ..
+            } if anchor_id == entries[1].id
+        ));
+        assert!(matches!(rows[2], Row::Entry { id, .. } if id == entries[4].id));
+        assert!(matches!(rows[3], Row::Entry { id, .. } if id == entries[5].id));
+        assert!(matches!(rows[4], Row::Entry { id, .. } if id == entries[6].id));
+
+        let group = shown.group_entries(entries[1].id, 3).unwrap();
+        assert_eq!(exploration_group_title(group), "Explored catalog (3)");
+        assert_eq!(
+            exploration_group_subjects(group).as_deref(),
+            Some("core.orders, core.users")
+        );
+
+        expanded.insert(entries[1].id);
+        let expanded_rows = shown.rows(false, None, &expanded).rows;
+        assert!(matches!(
+            expanded_rows[1],
+            Row::ExplorationGroup { expanded: true, .. }
+        ));
     }
 }

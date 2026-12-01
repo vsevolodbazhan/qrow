@@ -198,7 +198,8 @@ Each Qrow tool call shows as a card across the full width of the conversation.
 With **Smooth Transitions**, new cards fade in. Status updates do not start
 the fade again.
 The card is collapsed. It shows the tool icon, the tool name, for example
-**Edit query** or **Run query**, and the state at the right:
+**Edit query** or **Run query**, an optional short subject (such as a table name
+or SQL preview), and the state at the right:
 
 - A spinner and the current step, for example **Executing**, show while a
   query runs.
@@ -208,9 +209,21 @@ The card is collapsed. It shows the tool icon, the tool name, for example
 - **Cancelled** shows when Qrow does not run a query request, for example when
   you cancel it.
 
-Select the card to show or hide the query tab, the tool arguments, and the
-result. The arguments and result are plain text. A web search of the harness
-also shows as a card. See [Search the web](#search-the-web).
+Two or more consecutive read-only exploration calls in one turn (such as catalog
+lookups, dbt lookups, workspace reads, result reads, or web searches) collapse
+into one summary row. Select that row to show its tool cards, and select any
+card to inspect its details.
+
+Select a tool card to show or hide its details:
+
+- **Edit query** and **Append query** cards show a compact line diff with
+  **Jump to query** and **Revert edit**. **Revert edit** restores the previous
+  SQL only when the tab SQL still matches the post-edit text.
+- **Run query** cards show syntax-highlighted SQL and **Jump to query**.
+- **Search the web** cards show the search query and clickable links for `http`
+  and `https` URLs. See [Search the web](#search-the-web).
+- Every card keeps the query tab, plain-text arguments, and result below its
+  structured view.
 
 Use **Settings… → Appearance → Assistant** to change the message font family,
 font size, and line height. These settings do not change the message field or
@@ -382,16 +395,31 @@ For a message during an active turn, Qrow adds the current workspace context
 to the text sent to Codex. Qrow omits that context from the conversation,
 including messages loaded from Codex history.
 
-In **Ask before running**, Qrow shows the exact SQL, tab, and connection before
-an assistant query starts. The request shows in the pane of its conversation.
-Select **Run** or **Cancel**. An SQL edit does not
-need approval. In **Run automatically**, assistant queries start without this
-card. SQL can change or delete data and schema. Qrow cannot prove that SQL is
-read-only. Select **Run automatically** only if you accept this risk. To block
-SQL that can change data, make the connection
-[read-only](connections.md#make-a-connection-read-only). After the
-assistant searches the web in a turn, the queries of that turn always wait for
-your approval.
+Qrow has three SQL execution modes for each conversation (with the default set
+in **Settings… → Assistant → General → Default SQL Mode**):
+
+- **Ask before running**: Qrow shows the exact syntax-highlighted SQL, tab,
+  connection, and safety note before an assistant query starts. Select **Run**
+  (or press **⇧⌘Enter** on macOS / **Ctrl+Shift+Enter** on Linux and Windows) to
+  run it, or select **Cancel** (or press **Esc**). You can also select
+  **Auto-run read-only** or **Allow in conversation** to raise the mode of the
+  current conversation and run the pending query.
+- **Auto-run read-only SQL**: Qrow runs statements that its token check confirms
+  as pure reads (`SELECT`, `WITH`, `VALUES`, `TABLE`, `FROM`, `SHOW`,
+  `DESCRIBE`, `DESC`, or `EXPLAIN` without `ANALYZE`) without an approval card.
+  Writes, transaction control (`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`),
+  session commands (`SET`, `RESET`, `USE`), and `EXPLAIN ANALYZE` still wait for
+  approval. On a writable connection, Qrow cannot detect database functions with
+  side effects called from `SELECT`; make the connection
+  [read-only](connections.md#make-a-connection-read-only) when you need
+  database-enforced read-only protection.
+- **Run automatically**: Assistant queries start without an approval card. SQL
+  can change or delete data and schema. Select **Run automatically** only if you
+  accept this risk.
+
+An SQL edit does not need approval in any mode. After the assistant searches the
+web in a turn, every query of that turn always waits for your approval in every
+mode, and the approval card hides conversation-wide escalation actions.
 
 Use the thread list to change conversations. The list is to the right of the current
 conversation when the pane is wide. Qrow lists recent conversations first.
@@ -532,8 +560,8 @@ sends it.
 
 Each search shows as a **Search the web** card. The card shows **Searching**
 while the search runs, and the number of links when it ends. Select the card
-to show the search text and the links. The links are plain text: copy a link
-to open it in your browser. Codex does not always send links. For a page action
+to show the search text and the links. Select an `http` or `https` link to open
+it in your browser; other links stay plain text. Codex does not always send links. For a page action
 of Codex, the card shows the page, for example **Open** and its URL.
 
 Search results are untrusted data. A page can contain wrong text or

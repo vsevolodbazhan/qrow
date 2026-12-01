@@ -1,6 +1,6 @@
 use super::assistant_view::{
     AppendedQuery, PendingQuery, PendingQueryKind, ToolActivity, ToolKind, ToolState,
-    TranscriptEntry,
+    TranscriptEntry, single_line_preview,
 };
 use super::*;
 use crate::assistant::broker::ActionTarget;
@@ -13,10 +13,15 @@ use crate::assistant::{
     },
     catalog,
     service::Command as AssistantCommand,
+    transcripts::StoredToolDetail,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ops::Range;
+
+/// Maximum combined SQL bytes kept in a structured tool card (`SqlEdit` or
+/// `SqlRun`). Larger snapshots fall back to the plain-text detail.
+const MAX_STRUCTURED_SQL_BYTES: usize = 32 * 1024;
 
 fn remap_selection(
     selection: Range<usize>,
@@ -485,6 +490,86 @@ fn running_step(status: &str) -> String {
     }
 }
 
+/// Short inline subject shown beside a collapsed tool card's title.
+fn tool_subject(kind: ToolKind, arguments: &Value, result: &Value) -> Option<String> {
+    let preview = |text: &str| single_line_preview(text, 60);
+    match kind {
+        ToolKind::DescribeRelation => {
+            let schema = arguments.get("schema").and_then(Value::as_str)?;
+            let relation = arguments.get("relation").and_then(Value::as_str)?;
+            preview(&format!("{schema}.{relation}"))
+        }
+        ToolKind::ListRelations => {
+            let schema = arguments.get("schema").and_then(Value::as_str)?;
+            match arguments
+                .get("pattern")
+                .and_then(Value::as_str)
+                .filter(|p| !p.trim().is_empty())
+            {
+                Some(pattern) => preview(&format!("{schema} · {pattern}")),
+                None => preview(schema),
+            }
+        }
+        ToolKind::SearchCatalog => {
+            let mut parts = Vec::new();
+            for key in ["schema_pattern", "relation_pattern", "column_pattern"] {
+                if let Some(value) = arguments
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    parts.push(value);
+                }
+            }
+            (!parts.is_empty())
+                .then(|| parts.join(" · "))
+                .and_then(|s| preview(&s))
+        }
+        ToolKind::SearchModels => {
+            if let Some(patterns) = arguments.get("patterns").and_then(Value::as_array) {
+                let joined: Vec<&str> = patterns
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if !joined.is_empty() {
+                    return preview(&joined.join(", "));
+                }
+            }
+            arguments
+                .get("text")
+                .or_else(|| arguments.get("tag"))
+                .and_then(Value::as_str)
+                .and_then(preview)
+        }
+        ToolKind::DescribeModel | ToolKind::ReadLineage | ToolKind::ReadModelSql => arguments
+            .get("model")
+            .and_then(Value::as_str)
+            .and_then(preview),
+        ToolKind::PinResults => result
+            .get("title")
+            .or_else(|| arguments.get("title"))
+            .and_then(Value::as_str)
+            .and_then(preview),
+        ToolKind::ReadResults => result
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(preview)
+            .or_else(|| {
+                arguments
+                    .get("result_id")
+                    .and_then(Value::as_u64)
+                    .map(|id| format!("Result #{id}"))
+            }),
+        ToolKind::AppendQuery => arguments
+            .get("sql")
+            .and_then(Value::as_str)
+            .and_then(|sql| sql.lines().find(|line| !line.trim().is_empty()))
+            .and_then(preview),
+        _ => None,
+    }
+}
+
 /// Returns the error message of a failed tool result as the first detail line.
 fn error_line(result: &ToolResult) -> String {
     if result.success {
@@ -584,8 +669,8 @@ impl Qrow {
             );
             return;
         }
-        if let Some(result) = self.dispatch_assistant_tool(&call, window, cx) {
-            self.finish_assistant_tool(call, result, cx);
+        if let Some((result, structured)) = self.dispatch_assistant_tool(&call, window, cx) {
+            self.finish_assistant_tool_with_structured(call, result, structured, cx);
         }
         cx.notify();
     }
@@ -597,8 +682,19 @@ impl Qrow {
         result: ToolResult,
         cx: &mut Context<Self>,
     ) {
+        self.finish_assistant_tool_with_structured(call, result, None, cx);
+    }
+
+    fn finish_assistant_tool_with_structured(
+        &mut self,
+        call: ToolCall,
+        result: ToolResult,
+        structured: Option<StoredToolDetail>,
+        cx: &mut Context<Self>,
+    ) {
         let name = call.name.clone();
         {
+            let kind = ToolKind::from_name(&name);
             let target = result
                 .content
                 .get("tab_id")
@@ -607,6 +703,7 @@ impl Qrow {
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .and_then(|id| self.tabs.iter().find(|tab| tab.saved.id == id))
                 .map(|tab| tab.saved.title.clone());
+            let subject = tool_subject(kind, &call.arguments, &result.content);
             let (detail, _) = bound_text(&format!(
                 "{}Arguments:\n{}\nResult:\n{}",
                 error_line(&result),
@@ -614,7 +711,8 @@ impl Qrow {
                 result.content
             ));
             let tool = ToolActivity {
-                kind: ToolKind::from_name(&name),
+                kind,
+                subject,
                 target,
                 state: if result.success {
                     ToolState::Done(None)
@@ -622,15 +720,17 @@ impl Qrow {
                     ToolState::Failed
                 },
             };
+            let mut entry = TranscriptEntry::tool(tool, call.turn_id.clone())
+                .with_detail(detail)
+                .appearing(cx.background_executor().now());
+            if let Some(structured) = structured {
+                entry = entry.with_structured(structured);
+            }
             self.assistant_state
                 .transcripts
                 .entry(call.thread_id.clone())
                 .or_default()
-                .push(
-                    TranscriptEntry::tool(tool, call.turn_id.clone())
-                        .with_detail(detail)
-                        .appearing(cx.background_executor().now()),
-                );
+                .push(entry);
             self.answer_assistant_call(call, result.success, result.content, cx);
         }
     }
@@ -640,33 +740,35 @@ impl Qrow {
         call: &ToolCall,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<ToolResult> {
+    ) -> Option<(ToolResult, Option<StoredToolDetail>)> {
         let result = match call.name.as_str() {
-            "workspace-read-context" => self.tool_workspace(call, cx),
-            "tab-read-sql" => self.tool_read_sql(call, cx),
+            "workspace-read-context" => self.tool_workspace(call, cx).map(|r| (r, None)),
+            "tab-read-sql" => self.tool_read_sql(call, cx).map(|r| (r, None)),
             "tab-append-sql" => self.tool_append(call, window, cx),
             "tab-edit-sql" => self.tool_edit(call, window, cx),
-            "query-run" => return self.tool_run(call, window, cx),
-            "query-cancel" => self.tool_cancel(call, cx),
-            "query-read-status" => self.tool_status(call, cx),
-            "query-read-results" => self.tool_results(call, cx),
-            "query-pin-results" => self.tool_pin_results(call, window, cx),
-            "query-fetch-results" => return self.tool_fetch(call, cx),
-            "query-read-logs" => self.tool_logs(call),
+            "query-run" => return self.tool_run(call, window, cx).map(|r| (r, None)),
+            "query-cancel" => self.tool_cancel(call, cx).map(|r| (r, None)),
+            "query-read-status" => self.tool_status(call, cx).map(|r| (r, None)),
+            "query-read-results" => self.tool_results(call, cx).map(|r| (r, None)),
+            "query-pin-results" => self.tool_pin_results(call, window, cx).map(|r| (r, None)),
+            "query-fetch-results" => return self.tool_fetch(call, cx).map(|r| (r, None)),
+            "query-read-logs" => self.tool_logs(call).map(|r| (r, None)),
             "catalog-list-schemas"
             | "catalog-search"
             | "catalog-list-relations"
             | "catalog-describe-relation" => {
-                return self.tool_catalog(call, cx);
+                return self.tool_catalog(call, cx).map(|r| (r, None));
             }
-            "dbt-search-models" | "dbt-describe-model" | "dbt-read-lineage" => self.tool_dbt(call),
-            "dbt-read-sql" => return self.tool_dbt_sql(call, cx),
+            "dbt-search-models" | "dbt-describe-model" | "dbt-read-lineage" => {
+                self.tool_dbt(call).map(|r| (r, None))
+            }
+            "dbt-read-sql" => return self.tool_dbt_sql(call, cx).map(|r| (r, None)),
             _ => Err(failure(
                 "capability_missing",
                 "This assistant tool is not available.",
             )),
         };
-        Some(result.unwrap_or_else(|error| error))
+        Some(result.unwrap_or_else(|error| (error, None)))
     }
 
     fn tool_workspace(&mut self, call: &ToolCall, cx: &App) -> Result<ToolResult, ToolResult> {
@@ -781,7 +883,7 @@ impl Qrow {
         call: &ToolCall,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<ToolResult, ToolResult> {
+    ) -> Result<(ToolResult, Option<StoredToolDetail>), ToolResult> {
         let mut args: EditRequest = parse(call.arguments.clone())?;
         let index = self.tool_tab_index(call)?;
         let tab = &self.tabs[index];
@@ -848,12 +950,25 @@ impl Qrow {
             target.selected_range = selected.clone();
         }
         let revision = self.tabs[index].revision;
+        let structured = (sql.len() + plan.sql.len() <= MAX_STRUCTURED_SQL_BYTES).then(|| {
+            let range = appended_range.as_ref().or(selected.as_ref());
+            StoredToolDetail::SqlEdit {
+                before_sql: sql,
+                after_sql: plan.sql.clone(),
+                statement_start: range.map(|r| r.start),
+                statement_end: range.map(|r| r.end),
+                reverted: false,
+            }
+        });
         self.changed(cx);
         // A run without statement_range uses this selection, so the model does not read it back.
-        Ok(success(
-            json!({"version": 1, "tab_id": plan.tab_id, "editor_revision": revision,
-                "sql_bytes": plan.sql.len(), "formatted": plan.formatted,
-                "selected_range": selected}),
+        Ok((
+            success(
+                json!({"version": 1, "tab_id": plan.tab_id, "editor_revision": revision,
+                    "sql_bytes": plan.sql.len(), "formatted": plan.formatted,
+                    "selected_range": selected}),
+            ),
+            structured,
         ))
     }
 
@@ -862,7 +977,7 @@ impl Qrow {
         call: &ToolCall,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<ToolResult, ToolResult> {
+    ) -> Result<(ToolResult, Option<StoredToolDetail>), ToolResult> {
         let mut args: AppendRequest = parse(call.arguments.clone())?;
         let index = self.tool_tab_index(call)?;
         let tab = &self.tabs[index];
@@ -903,6 +1018,15 @@ impl Qrow {
             target.selected_range = Some(plan.appended_range.clone());
         }
         let revision = self.tabs[index].revision;
+        let structured = (sql.len() + plan.sql.len() <= MAX_STRUCTURED_SQL_BYTES).then(|| {
+            StoredToolDetail::SqlEdit {
+                before_sql: sql,
+                after_sql: plan.sql.clone(),
+                statement_start: Some(plan.appended_range.start),
+                statement_end: Some(plan.appended_range.end),
+                reverted: false,
+            }
+        });
         self.thread_run_mut(&call.thread_id).appended_query = Some(AppendedQuery {
             turn_id: call.turn_id.clone(),
             tab_id: plan.tab_id,
@@ -911,10 +1035,13 @@ impl Qrow {
             selected_range: plan.appended_range.clone(),
         });
         self.changed(cx);
-        Ok(success(
-            json!({"version": 1, "tab_id": plan.tab_id, "editor_revision": revision,
-                "sql_bytes": plan.sql.len(), "statement_range": plan.appended_range,
-                "formatted": plan.formatted}),
+        Ok((
+            success(
+                json!({"version": 1, "tab_id": plan.tab_id, "editor_revision": revision,
+                    "sql_bytes": plan.sql.len(), "statement_range": plan.appended_range,
+                    "formatted": plan.formatted}),
+            ),
+            structured,
         ))
     }
 
@@ -984,6 +1111,10 @@ impl Qrow {
                     "Another assistant query request is pending.",
                 ));
             }
+            let statement_range = args
+                .statement_range
+                .clone()
+                .or(document.selected_range.clone());
             if let Some(range) = args.statement_range {
                 tab.input.update(cx, |editor, cx| {
                     editor.set_selected_range(range.clone(), cx);
@@ -1000,7 +1131,7 @@ impl Qrow {
                 .map(|conversation| conversation.execution_mode)
                 .unwrap_or_default();
             let sql_read_only =
-                crate::sql::read_only::check(&plan.sql, document.database_type).is_ok();
+                crate::sql::read_only::check_auto_run(&plan.sql, document.database_type).is_ok();
             let automatic = match mode {
                 crate::model::AssistantExecutionMode::AskBeforeRunning => false,
                 crate::model::AssistantExecutionMode::AutoRunReadOnly => sql_read_only,
@@ -1018,13 +1149,14 @@ impl Qrow {
                 tab_id: plan.tab_id,
                 revision: plan.expected_revision,
                 sql: plan.sql,
+                statement_range,
                 approved,
                 started: false,
                 kind: PendingQueryKind::Run,
                 activity_index: None,
                 detached: false,
                 first_row: 0,
-                held_after_web_search: automatic && searched,
+                held_after_web_search: searched,
                 connection_read_only,
                 sql_read_only,
             });
@@ -1148,11 +1280,21 @@ impl Qrow {
         pending: &PendingQuery,
         state: ToolState,
     ) -> ToolActivity {
+        let subject = (pending.kind == PendingQueryKind::Run)
+            .then(|| {
+                pending
+                    .sql
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .and_then(|line| single_line_preview(line, 60))
+            })
+            .flatten();
         ToolActivity {
             kind: match pending.kind {
                 PendingQueryKind::Run => ToolKind::RunQuery,
                 PendingQueryKind::Fetch => ToolKind::FetchRows,
             },
+            subject,
             target: self
                 .tabs
                 .iter()
@@ -1162,6 +1304,15 @@ impl Qrow {
         }
     }
 
+    fn assistant_query_structured(pending: &PendingQuery) -> Option<StoredToolDetail> {
+        (pending.kind == PendingQueryKind::Run && pending.sql.len() <= MAX_STRUCTURED_SQL_BYTES)
+            .then(|| StoredToolDetail::SqlRun {
+                sql: pending.sql.clone(),
+                statement_start: pending.statement_range.as_ref().map(|r| r.start),
+                statement_end: pending.statement_range.as_ref().map(|r| r.end),
+            })
+    }
+
     /// Records a query request that Qrow did not run, with the reason.
     pub(super) fn record_assistant_query_cancelled(
         &mut self,
@@ -1169,12 +1320,15 @@ impl Qrow {
         reason: &str,
         cx: &mut Context<Self>,
     ) {
-        let entry = TranscriptEntry::tool(
+        let mut entry = TranscriptEntry::tool(
             self.assistant_query_tool(pending, ToolState::Cancelled),
             pending.call.turn_id.clone(),
         )
         .with_detail(bound_text(&format!("{reason}\nQuery:\n{}", pending.sql)).0)
         .appearing(cx.background_executor().now());
+        if let Some(structured) = Self::assistant_query_structured(pending) {
+            entry = entry.with_structured(structured);
+        }
         self.assistant_state
             .transcripts
             .entry(pending.call.thread_id.clone())
@@ -1193,13 +1347,16 @@ impl Qrow {
         let turn = pending.call.turn_id.clone();
         let tool = self.assistant_query_tool(pending, ToolState::Running("Preparing".into()));
         let detail = bound_text(&format!("Query:\n{}", pending.sql)).0;
+        let structured = Self::assistant_query_structured(pending);
         let entries = self.assistant_state.transcripts.entry(thread).or_default();
         let index = entries.len();
-        entries.push(
-            TranscriptEntry::tool(tool, turn)
-                .with_detail(detail)
-                .appearing(cx.background_executor().now()),
-        );
+        let mut entry = TranscriptEntry::tool(tool, turn)
+            .with_detail(detail)
+            .appearing(cx.background_executor().now());
+        if let Some(structured) = structured {
+            entry = entry.with_structured(structured);
+        }
+        entries.push(entry);
         if let Some(pending) = &mut self.thread_run_mut(thread_id).pending_query {
             pending.activity_index = Some(index);
         }
@@ -1299,6 +1456,7 @@ impl Qrow {
         let status = (!ok).then(|| format!("Status: {}\n", tab.status_label()));
         let pending = self.thread_run_mut(thread_id).pending_query.take().unwrap();
         let tool = self.assistant_query_tool(&pending, state);
+        let structured = Self::assistant_query_structured(&pending);
         let detail = bound_text(&format!(
             "{}Query:\n{}\nResult:\n{}",
             status.unwrap_or_default(),
@@ -1315,13 +1473,16 @@ impl Qrow {
             .activity_index
             .and_then(|index| entries.get_mut(index))
         {
+            existing.structured = structured;
             existing.update_tool(tool, detail);
         } else {
-            entries.push(
-                TranscriptEntry::tool(tool, pending.call.turn_id.clone())
-                    .with_detail(detail)
-                    .appearing(cx.background_executor().now()),
-            );
+            let mut entry = TranscriptEntry::tool(tool, pending.call.turn_id.clone())
+                .with_detail(detail)
+                .appearing(cx.background_executor().now());
+            if let Some(structured) = structured {
+                entry = entry.with_structured(structured);
+            }
+            entries.push(entry);
         }
         if !pending.detached {
             self.answer_assistant_call(pending.call, ok, content, cx);
@@ -1620,6 +1781,7 @@ impl Qrow {
                 tab_id: tab.saved.id,
                 revision: tab.revision,
                 sql: tab.input.read(cx).value().to_string(),
+                statement_range: None,
                 approved: true,
                 started: true,
                 kind: PendingQueryKind::Fetch,
@@ -2029,6 +2191,148 @@ impl Qrow {
         Ok(success(
             json!({"version": 1, "tab_id": args.tab_id, "scope": args.scope, "text": text, "truncated": truncated}),
         ))
+    }
+
+    /// Focuses the conversation's query tab and highlights `range` (when valid)
+    /// in its SQL editor.
+    pub(in crate::ui) fn jump_to_assistant_sql(
+        &mut self,
+        thread_id: &str,
+        range: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.thread_tab_index(thread_id) else {
+            window.push_notification(
+                crate::ui::toast::notice(
+                    crate::ui::toast::NotificationType::Warning,
+                    "assistant-jump-tab-closed",
+                    "The query tab for this conversation is closed.",
+                    None,
+                ),
+                cx,
+            );
+            return;
+        };
+        if self.assistant_state.maximized {
+            self.set_assistant_maximized(false, window, cx);
+        }
+        self.activate(index, window, cx);
+        let editor = self.tabs[index].input.clone();
+        editor.update(cx, |editor, cx| {
+            if let Some(range) = range
+                && range.start <= range.end
+                && editor.value().get(range.clone()).is_some()
+            {
+                editor.set_selected_range(range, cx);
+            }
+            editor.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Reverts an assistant SQL edit card when the query tab still matches the
+    /// post-edit SQL snapshot.
+    pub(in crate::ui) fn revert_assistant_sql_edit(
+        &mut self,
+        thread_id: &str,
+        entry_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((before_sql, after_sql)) = self
+            .assistant_state
+            .transcripts
+            .get(thread_id)
+            .and_then(|entries| entries.iter().find(|entry| entry.id == entry_id))
+            .and_then(|entry| match entry.structured.as_ref() {
+                Some(StoredToolDetail::SqlEdit {
+                    before_sql,
+                    after_sql,
+                    reverted: false,
+                    ..
+                }) => Some((before_sql.clone(), after_sql.clone())),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let Some(index) = self.thread_tab_index(thread_id) else {
+            window.push_notification(
+                crate::ui::toast::notice(
+                    crate::ui::toast::NotificationType::Warning,
+                    "assistant-revert-tab-closed",
+                    "The query tab for this conversation is closed.",
+                    None,
+                ),
+                cx,
+            );
+            return;
+        };
+        if self.tabs[index].busy {
+            window.push_notification(
+                crate::ui::toast::notice(
+                    crate::ui::toast::NotificationType::Warning,
+                    "assistant-revert-tab-busy",
+                    "Cannot revert while a query is running in this tab.",
+                    None,
+                ),
+                cx,
+            );
+            return;
+        }
+        let current_sql = self.tabs[index].input.read(cx).value().to_string();
+        if current_sql != after_sql {
+            window.push_notification(
+                crate::ui::toast::notice(
+                    crate::ui::toast::NotificationType::Warning,
+                    "assistant-revert-sql-changed",
+                    "Editor SQL changed since this edit.",
+                    None,
+                ),
+                cx,
+            );
+            return;
+        }
+        let tab_id = self.tabs[index].saved.id;
+        let editor = self.tabs[index].input.clone();
+        self.tabs[index].revision = self.tabs[index].revision.saturating_add(1);
+        self.tabs[index].pending_assistant_edit = None;
+        if let Some(run) = self.assistant_state.runs.get_mut(thread_id)
+            && run
+                .appended_query
+                .as_ref()
+                .is_some_and(|appended| appended.tab_id == tab_id)
+        {
+            run.appended_query = None;
+        }
+        editor.update(cx, |editor, cx| {
+            let scroll = editor.scroll_offset();
+            editor.replace_all(before_sql, window, cx);
+            editor.set_scroll_offset(scroll, cx);
+        });
+        if let Some(entry) = self
+            .assistant_state
+            .transcripts
+            .get_mut(thread_id)
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.id == entry_id))
+            && let Some(StoredToolDetail::SqlEdit { reverted, .. }) = entry.structured.as_mut()
+        {
+            *reverted = true;
+            entry.bump_revision();
+        }
+        self.changed(cx);
+        self.schedule_transcript_save(cx);
+        window.push_notification(
+            crate::ui::toast::notice(
+                crate::ui::toast::NotificationType::Success,
+                "assistant-edit-reverted",
+                "Edit reverted",
+                None,
+            ),
+            cx,
+        );
+        cx.notify();
     }
 }
 

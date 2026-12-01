@@ -83,6 +83,7 @@ use session::*;
 use transcript::*;
 use transcript_view::*;
 
+pub(super) use events::single_line_preview;
 pub(super) use local::transcript_store;
 pub(super) use pane::AssistantPane;
 pub use session::CODEX_IDLE_TIMEOUT;
