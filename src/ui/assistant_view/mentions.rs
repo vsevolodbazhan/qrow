@@ -115,12 +115,17 @@ fn needs_quoting(value: &str) -> bool {
 }
 
 /// Strips trailing sentence punctuation (`.`, `:`) and closing Markdown
-/// emphasis delimiters (`*`, `~~`) from an unquoted mention token without
-/// stripping a literal single `~` (such as `@tab:Orders~` or `@tab:Orders~Archive`).
-fn trim_unquoted_mention_tail(mut value: &str) -> &str {
+/// emphasis delimiters (`*`, `~~`, or a single `~` when the mention opened with
+/// `~`) from an unquoted mention token without stripping a literal `~` in names
+/// like `@tab:Orders~` or `@tab:Orders~Archive`.
+fn trim_unquoted_mention_tail(mut value: &str, opened_with_tilde: bool) -> &str {
     loop {
         let next = value.trim_end_matches(['.', ':', '*']);
-        let next = next.strip_suffix("~~").unwrap_or(next);
+        let next = if opened_with_tilde {
+            next.trim_end_matches('~')
+        } else {
+            next.strip_suffix("~~").unwrap_or(next)
+        };
         if next.len() == value.len() {
             return value;
         }
@@ -185,12 +190,15 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
         }
     }
     let at = at_index?;
-    if at > 0 {
-        let prev = prefix[..at].chars().next_back()?;
-        if !is_allowed_before_mention(prev) {
+    let prev = if at > 0 {
+        let ch = prefix[..at].chars().next_back()?;
+        if !is_allowed_before_mention(ch) {
             return None;
         }
-    }
+        Some(ch)
+    } else {
+        None
+    };
     // Compute full token end from `@` so completing inside a scope prefix like
     // `@t|ab:"Monthly Sales"` replaces the entire old token including the quote,
     // without eating closing Markdown delimiters or subsequent lines of an
@@ -216,7 +224,7 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
             raw_end
         } else {
             let trim_start = scope_end.max(caret);
-            let trimmed = trim_unquoted_mention_tail(&text[trim_start..raw_end]);
+            let trimmed = trim_unquoted_mention_tail(&text[trim_start..raw_end], prev == Some('~'));
             trim_start + trimmed.len()
         }
     };
@@ -614,112 +622,125 @@ pub(super) fn map_markdown_source_range(
         return Some(target);
     }
 
-    let mut src_idx = 0;
-    let mut dec_idx = 0;
-    let mut mapped_start: Option<usize> = None;
+    fn walk(
+        node_source: &str,
+        decoded: &str,
+        target: &Range<usize>,
+        mut src_idx: usize,
+        mut dec_idx: usize,
+        mut mapped_start: Option<usize>,
+        budget: &mut usize,
+    ) -> Option<Range<usize>> {
+        while src_idx <= target.end {
+            if src_idx == target.start && mapped_start.is_none() {
+                mapped_start = Some(dec_idx);
+            }
+            if src_idx == target.end {
+                let start = mapped_start?;
+                return (start <= dec_idx
+                    && dec_idx <= decoded.len()
+                    && decoded.is_char_boundary(start)
+                    && decoded.is_char_boundary(dec_idx))
+                .then_some(start..dec_idx);
+            }
 
-    while src_idx <= target.end {
-        if src_idx == target.start && mapped_start.is_none() {
-            mapped_start = Some(dec_idx);
-        }
-        if src_idx == target.end {
-            let start = mapped_start?;
-            return (start <= dec_idx
-                && dec_idx <= decoded.len()
-                && decoded.is_char_boundary(start)
-                && decoded.is_char_boundary(dec_idx))
-            .then_some(start..dec_idx);
-        }
+            let src_rest = &node_source[src_idx..];
+            let dec_rest = decoded.get(dec_idx..)?;
+            let src_ch = src_rest.chars().next()?;
+            let dec_ch = dec_rest.chars().next()?;
 
-        let src_rest = &node_source[src_idx..];
-        let dec_rest = decoded.get(dec_idx..)?;
-        let src_ch = src_rest.chars().next()?;
-        let dec_ch = dec_rest.chars().next()?;
-
-        // 1. Line ending normalization (`\r\n` or `\r` -> `\n` or `' '`).
-        if src_rest.starts_with("\r\n") && matches!(dec_ch, '\n' | ' ') {
-            src_idx += 2;
-            dec_idx += 1;
-            continue;
-        }
-        if matches!(src_ch, '\r' | '\n') && matches!(dec_ch, '\n' | ' ') {
-            src_idx += 1;
-            dec_idx += 1;
-            continue;
-        }
-
-        // 2. CommonMark ASCII punctuation escape (`\<punct>` -> `<punct>`).
-        if src_ch == '\\'
-            && let Some(next_src) = src_rest[1..].chars().next()
-            && next_src.is_ascii_punctuation()
-            && dec_ch == next_src
-        {
-            src_idx += 1 + next_src.len_utf8();
-            dec_idx += dec_ch.len_utf8();
-            continue;
-        }
-
-        // 3. HTML character reference (`&amp;`, `&#123;`, `&#x1F600;`) when
-        //    decoded rather than preserved literally.
-        if src_ch == '&'
-            && let Some(semi) = src_rest[1..].find(';')
-            && semi > 0
-            && semi <= 32
-        {
-            let entity = &src_rest[..=semi + 1];
-            let valid_entity = entity[1..entity.len() - 1]
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'#');
-            if valid_entity && !dec_rest.starts_with(entity) {
-                src_idx += entity.len();
-                if src_idx == node_source.len() {
-                    dec_idx = decoded.len();
-                    continue;
-                }
-                let c1_len = dec_ch.len_utf8();
-                let next_src = &node_source[src_idx..];
-                let expected = next_src.chars().next();
-                let matches_expected = |offset: usize| -> bool {
-                    let Some(after) = decoded.get(offset..) else {
-                        return false;
-                    };
-                    let Some(got) = after.chars().next() else {
-                        return false;
-                    };
-                    match expected {
-                        Some('\\') => next_src[1..]
-                            .chars()
-                            .next()
-                            .is_some_and(|p| p.is_ascii_punctuation() && got == p),
-                        Some('\r' | '\n') => matches!(got, '\n' | ' '),
-                        Some(ch) => got == ch,
-                        None => false,
+            // 1. Line ending normalization (`\r\n`, `\r`, `\n` -> `\n` or `' '`),
+            //    followed by optional CommonMark continuation indentation or
+            //    blockquote `>` prefixes stripped from the decoded text node.
+            if (src_rest.starts_with("\r\n") || matches!(src_ch, '\r' | '\n'))
+                && matches!(dec_ch, '\n' | ' ')
+            {
+                src_idx += if src_rest.starts_with("\r\n") { 2 } else { 1 };
+                dec_idx += 1;
+                while src_idx < target.start {
+                    let next_src = node_source[src_idx..].chars().next();
+                    let next_dec = decoded.get(dec_idx..).and_then(|s| s.chars().next());
+                    if matches!(next_src, Some(' ' | '\t' | '>')) && next_src != next_dec {
+                        src_idx += 1;
+                    } else {
+                        break;
                     }
-                };
-                if matches_expected(dec_idx + c1_len) {
-                    dec_idx += c1_len;
-                } else if let Some(c2) = decoded
-                    .get(dec_idx + c1_len..)
-                    .and_then(|s| s.chars().next())
-                    && matches_expected(dec_idx + c1_len + c2.len_utf8())
-                {
-                    dec_idx += c1_len + c2.len_utf8();
-                } else {
-                    dec_idx += c1_len;
                 }
                 continue;
             }
-        }
 
-        // 4. Ordinary 1:1 character match.
-        if src_ch == dec_ch {
-            src_idx += src_ch.len_utf8();
-            dec_idx += dec_ch.len_utf8();
-            continue;
+            // 2. CommonMark ASCII punctuation escape (`\<punct>` -> `<punct>`).
+            if src_ch == '\\'
+                && let Some(next_src) = src_rest[1..].chars().next()
+                && next_src.is_ascii_punctuation()
+                && dec_ch == next_src
+            {
+                src_idx += 1 + next_src.len_utf8();
+                dec_idx += dec_ch.len_utf8();
+                continue;
+            }
+
+            // 3. HTML character reference (`&amp;`, `&#123;`, `&NotEqualTilde;`).
+            //    Try decoded 1-char, decoded 2-char, and literal `&` branches
+            //    with a bounded search budget so nested strings like `&amp;amp;`
+            //    and adjacent two-scalar entities synchronize accurately.
+            if src_ch == '&'
+                && let Some(semi) = src_rest[1..].find(';')
+                && semi > 0
+                && semi <= 32
+            {
+                let entity = &src_rest[..=semi + 1];
+                let valid_entity = entity[1..entity.len() - 1]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'#');
+                if valid_entity && *budget > 0 {
+                    *budget -= 1;
+                    let after_entity = src_idx + entity.len();
+                    if after_entity <= target.end {
+                        let c1_len = dec_ch.len_utf8();
+                        if let Some(found) = walk(
+                            node_source,
+                            decoded,
+                            target,
+                            after_entity,
+                            dec_idx + c1_len,
+                            mapped_start,
+                            budget,
+                        ) {
+                            return Some(found);
+                        }
+                        if let Some(c2) = decoded
+                            .get(dec_idx + c1_len..)
+                            .and_then(|s| s.chars().next())
+                            && let Some(found) = walk(
+                                node_source,
+                                decoded,
+                                target,
+                                after_entity,
+                                dec_idx + c1_len + c2.len_utf8(),
+                                mapped_start,
+                                budget,
+                            )
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+
+            // 4. Ordinary 1:1 character match.
+            if src_ch == dec_ch {
+                src_idx += src_ch.len_utf8();
+                dec_idx += dec_ch.len_utf8();
+                continue;
+            }
+            return None;
         }
-        return None;
+        None
     }
-    None
+
+    let mut budget = 16;
+    walk(node_source, decoded, &target, 0, 0, None, &mut budget)
 }
 
 /// Whether `ch` may immediately precede `@` to start a mention token.
@@ -773,9 +794,9 @@ pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
                     .find(|&(_, ch)| is_mention_terminator(ch))
                     .map_or(after_prefix.len(), |(idx, _)| idx);
                 // Strip trailing sentence punctuation and closing Markdown
-                // emphasis delimiters (`**`, `~~`, `:`, `.`) without splitting
-                // mid-token punctuation or a single trailing `~`.
-                let value = trim_unquoted_mention_tail(&after_prefix[..end_idx]);
+                // emphasis delimiters (`**`, `~~`, `:`, `.`, or single `~`
+                // when opened with `~`) without stripping literal `~`.
+                let value = trim_unquoted_mention_tail(&after_prefix[..end_idx], prev == Some('~'));
                 (value.to_owned(), end_idx, value.len())
             };
         let prefix_len = rest.len() - after_prefix.len();
@@ -1459,7 +1480,7 @@ mod tests {
         // (`**See @public.orders**`, `**@tab:Orders**:`) resolve cleanly.
         assert_eq!(
             parse_inline_mentions(
-                "Check @tab:Orders~Archive, @tab:Orders~, **See @public.orders**, **@tab:Orders**:, and ~~@public.orders~~."
+                "Check @tab:Orders~Archive, @tab:Orders~, ~@tab:Orders~, **See @public.orders**, **@tab:Orders**:, and ~~@public.orders~~."
             ),
             vec![
                 ParsedSpan {
@@ -1473,17 +1494,22 @@ mod tests {
                     token: ParsedToken::Tab("Orders~".into()),
                 },
                 ParsedSpan {
-                    range: 47..61,
-                    raw_token: "@public.orders".into(),
-                    token: ParsedToken::Table("public.orders".into()),
-                },
-                ParsedSpan {
-                    range: 67..78,
+                    range: 42..53,
                     raw_token: "@tab:Orders".into(),
                     token: ParsedToken::Tab("Orders".into()),
                 },
                 ParsedSpan {
-                    range: 89..103,
+                    range: 62..76,
+                    raw_token: "@public.orders".into(),
+                    token: ParsedToken::Table("public.orders".into()),
+                },
+                ParsedSpan {
+                    range: 82..93,
+                    raw_token: "@tab:Orders".into(),
+                    token: ParsedToken::Tab("Orders".into()),
+                },
+                ParsedSpan {
+                    range: 104..118,
                     raw_token: "@public.orders".into(),
                     token: ParsedToken::Table("public.orders".into()),
                 },
@@ -1539,6 +1565,33 @@ mod tests {
         assert_eq!(
             map_markdown_source_range(quote_src, quote_dec, 37..61),
             Some(37..60)
+        );
+        // Indented list continuations, blockquote markers, `&amp;amp;`, and
+        // adjacent two-scalar HTML entities all synchronize cleanly.
+        let list_src = "See this\n  @tab:Orders";
+        let list_dec = "See this\n@tab:Orders";
+        assert_eq!(
+            map_markdown_source_range(list_src, list_dec, 11..22),
+            Some(9..20)
+        );
+        let bq_src = "See this\n> @tab:Orders";
+        let bq_dec = "See this\n@tab:Orders";
+        assert_eq!(
+            map_markdown_source_range(bq_src, bq_dec, 11..22),
+            Some(9..20)
+        );
+        let nested_entity_src = "See &amp;amp; @tab:Orders";
+        let nested_entity_dec = "See &amp; @tab:Orders";
+        assert_eq!(
+            map_markdown_source_range(nested_entity_src, nested_entity_dec, 14..25),
+            Some(10..21)
+        );
+        let two_scalar_src = "&NotEqualTilde;&NotEqualTilde; @tab:Orders";
+        let two_scalar_dec = "\u{2242}\u{0338}\u{2242}\u{0338} @tab:Orders";
+        let expected_start = "\u{2242}\u{0338}\u{2242}\u{0338} ".len();
+        assert_eq!(
+            map_markdown_source_range(two_scalar_src, two_scalar_dec, 31..42),
+            Some(expected_start..expected_start + 11)
         );
     }
 
