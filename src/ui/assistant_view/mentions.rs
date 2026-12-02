@@ -257,6 +257,19 @@ fn tab_mention_entries(qrow: &Qrow, current_profile: Option<&Profile>) -> Vec<Ta
         })
         .map(|tab| tab.saved.title.to_ascii_lowercase())
         .collect();
+    let mut used_labels: std::collections::HashSet<(String, Option<Uuid>)> = qrow
+        .tabs
+        .iter()
+        .filter(|tab| {
+            let title_lower = tab.saved.title.to_ascii_lowercase();
+            title_conn_counts
+                .get(&(title_lower, tab.saved.profile))
+                .copied()
+                .unwrap_or(0)
+                == 1
+        })
+        .map(|tab| (tab.saved.title.to_ascii_lowercase(), tab.saved.profile))
+        .collect();
     let mut seen_ordinals: HashMap<(String, Option<Uuid>), usize> = HashMap::new();
     let mut entries = Vec::with_capacity(qrow.tabs.len());
     for tab in &qrow.tabs {
@@ -299,7 +312,12 @@ fn tab_mention_entries(qrow: &Qrow, current_profile: Option<&Profile>) -> Vec<Ta
                         format!("{} ({connection} {})", tab.saved.title, *count),
                     )
                 };
-                if used_names.insert(token_candidate.to_ascii_lowercase()) {
+                let label_key = (label_candidate.to_ascii_lowercase(), tab.saved.profile);
+                if !used_names.contains(&token_candidate.to_ascii_lowercase())
+                    && !used_labels.contains(&label_key)
+                {
+                    used_names.insert(token_candidate.to_ascii_lowercase());
+                    used_labels.insert(label_key);
                     break (label_candidate, token_candidate);
                 }
             }
@@ -401,12 +419,14 @@ pub(super) fn mention_candidates(
     let (scope, raw_needle) = parse_scope_prefix(query);
     let needle = raw_needle.to_ascii_lowercase();
 
-    let mut ranked: Vec<(u8, u8, String, ComposerMention)> = Vec::new();
+    let mut tab_ranked: Vec<(u8, u8, String, ComposerMention)> = Vec::new();
+    let mut table_ranked: Vec<(u8, u8, String, ComposerMention)> = Vec::new();
     let profile = active_conversation_profile(qrow, thread_id);
-    let dbt_project = profile.and_then(|profile| {
-        let state = profile.dbt.as_ref().and(qrow.dbt.state(profile.id))?;
-        qrow.dbt_project(profile, Some(state))
-    });
+    // Use the per-profile cached O(1) dbt lookup (which also preserves
+    // PostgreSQL exact case), and skip dbt lookups completely for bare `@`.
+    let dbt_lookup = (!needle.is_empty())
+        .then(|| profile.and_then(|profile| qrow.dbt_lookup(profile.id)))
+        .flatten();
 
     // 1. Open query tabs (current connection first, then other connections) so
     // query references stay immediately reachable without being buried under
@@ -419,7 +439,7 @@ pub(super) fn mention_candidates(
                 continue;
             };
             let group = if entry.same_connection { 0 } else { 1 };
-            ranked.push((
+            tab_ranked.push((
                 score,
                 group,
                 entry.token_name.to_ascii_lowercase(),
@@ -438,7 +458,7 @@ pub(super) fn mention_candidates(
 
     // 2. Cached catalog tables and views on the conversation's connection.
     // dbt metadata is attached automatically on resolve (and searchable by dbt
-    // model name) instead of duplicating every table as a separate dbt item.
+    // model name via the cached O(1) lookup) instead of duplicating every table.
     if matches!(scope, ScopeFilter::All | ScopeFilter::Table)
         && let Some(profile) = profile
         && profile.catalog.browses()
@@ -454,17 +474,15 @@ pub(super) fn mention_candidates(
             };
             for relation_name in relations.keys() {
                 let qualified = format!("{schema_name}.{relation_name}");
-                let dbt_name = dbt_project.as_ref().and_then(|project| {
-                    project
-                        .entry_for(schema_name, relation_name)
-                        .map(|pos| project.index.entry(pos).name.as_ref())
-                });
-                let Some(score) = match_score(&needle, relation_name, &qualified)
-                    .or_else(|| dbt_name.and_then(|name| match_score(&needle, name, &qualified)))
-                else {
+                let Some(score) = match_score(&needle, relation_name, &qualified).or_else(|| {
+                    let name = dbt_lookup
+                        .as_ref()?
+                        .entry_name(schema_name, relation_name)?;
+                    match_score(&needle, name, &qualified)
+                }) else {
                     continue;
                 };
-                ranked.push((
+                table_ranked.push((
                     score,
                     2,
                     qualified.to_ascii_lowercase(),
@@ -482,8 +500,19 @@ pub(super) fn mention_candidates(
         }
     }
 
+    // Reserve slots for matching open tabs so large catalogs never push
+    // matching query tab references out of the capped list.
+    tab_ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    table_ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+    let reserved_tabs = tab_ranked.len().min(MAX_MENTION_CANDIDATES / 2);
+    let table_cap = MAX_MENTION_CANDIDATES.saturating_sub(reserved_tabs);
+    table_ranked.truncate(table_cap);
+    let tab_cap = MAX_MENTION_CANDIDATES.saturating_sub(table_ranked.len());
+    tab_ranked.truncate(tab_cap);
+
+    let mut ranked = tab_ranked;
+    ranked.extend(table_ranked);
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    ranked.truncate(MAX_MENTION_CANDIDATES);
     ranked.into_iter().map(|(_, _, _, item)| item).collect()
 }
 
@@ -646,6 +675,7 @@ pub(super) fn resolve_mentions(
         let state = profile.dbt.as_ref().and(qrow.dbt.state(profile.id))?;
         qrow.dbt_project(profile, Some(state))
     });
+    let dbt_lookup = profile.and_then(|profile| qrow.dbt_lookup(profile.id));
 
     // Resolve uncovered manually typed `@...` tokens.
     for (span_idx, span) in parsed_spans.into_iter().enumerate() {
@@ -783,9 +813,9 @@ pub(super) fn resolve_mentions(
                 else {
                     continue;
                 };
-                let dbt_pos = dbt_project
+                let dbt_pos = dbt_lookup
                     .as_ref()
-                    .and_then(|project| project.entry_for(schema_name, relation_name));
+                    .and_then(|lookup| lookup.entry_index(schema_name, relation_name));
                 let dbt_model = dbt_pos.and_then(|pos| {
                     let project = dbt_project.as_ref()?;
                     let unique_id = project.index.entry(pos).unique_id.to_string();

@@ -969,7 +969,7 @@ fn composer_at_mentions_popup_and_context_injection(cx: &mut TestAppContext) {
         |window, _| {
             label(window, "assistant-mention-popup").is_none()
                 && crate::support::assistant::composer_text(window).as_deref()
-                    == Some("Report mentioned items @tab:\"Revenue Report\" ")
+                    == Some("Report mentioned items @tab:\"Revenue Report\"")
         },
     );
 
@@ -1058,7 +1058,7 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
             Some("Query 1 (Analytics)")
         );
     });
-    // Accepting item 0 inserts clean `@tab:"Query 1"` for Warehouse.
+    // Accepting item 0 inserts clean `@tab:"Query 1"` with NO trailing space.
     app.press(cx, "enter");
     app.wait_until(
         cx,
@@ -1066,12 +1066,12 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
         REPLY_TIMEOUT,
         |window, _| {
             let text = crate::support::assistant::composer_text(window);
-            text.as_deref() == Some("Report mentioned items @tab:\"Query 1\" ")
+            text.as_deref() == Some("Report mentioned items @tab:\"Query 1\"")
         },
     );
     // Also mention the cross-connection Analytics tab via `@tab:` -> Down -> Enter.
     app.update(cx, |window, cx| {
-        gpui_kit::test::TestWindowExt::input(window, "and @tab:", cx);
+        gpui_kit::test::TestWindowExt::input(window, " and @tab:", cx);
     });
     app.wait_for(cx, "assistant-mention-popup");
     app.press(cx, "down");
@@ -1083,7 +1083,7 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
         |window, _| {
             let text = crate::support::assistant::composer_text(window);
             text.as_deref()
-                == Some("Report mentioned items @tab:\"Query 1\" and @tab:\"Query 1 (Analytics)\" ")
+                == Some("Report mentioned items @tab:\"Query 1\" and @tab:\"Query 1 (Analytics)\"")
         },
     );
     app.press(cx, "enter");
@@ -1142,4 +1142,29 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
             "Scrolling up over the mention popup must not scroll the transcript behind it"
         );
     });
+
+    // Accepting an unquoted table mention inserts no trailing space and keeps
+    // the popup closed so trailing punctuation (like `?`) works naturally.
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "unquoted table mention accepted without trailing space",
+        REPLY_TIMEOUT,
+        |window, _| {
+            label(window, "assistant-mention-popup").is_none()
+                && crate::support::assistant::composer_text(window).as_deref()
+                    == Some("@public.tbl_00")
+        },
+    );
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, "?", cx);
+    });
+    app.wait_until(
+        cx,
+        "question mark appended cleanly",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::assistant::composer_text(window).as_deref() == Some("@public.tbl_00?")
+        },
+    );
 }

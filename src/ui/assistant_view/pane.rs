@@ -366,12 +366,17 @@ impl AssistantPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let replacement = format!("{} ", mention.token);
+        let replacement = mention.token.clone();
         self.composer.update(cx, |composer, cx| {
             composer.set_selected_range(range, cx);
             composer.replace(replacement, window, cx);
             composer.focus(window, cx);
         });
+        let active_after = {
+            let composer = self.composer.read(cx);
+            active_mention_query(&composer.value(), composer.cursor())
+                .map(|active| (active.range, active.query))
+        };
         let _ = self.qrow.update(cx, |qrow, _| {
             if let Some(target) = qrow.assistant_state.composer_target.clone() {
                 let list = qrow
@@ -386,8 +391,8 @@ impl AssistantPane {
             }
         });
         self.mention_selected = 0;
-        self.mention_last_query = None;
-        self.mention_dismissed = None;
+        self.mention_last_query = active_after.clone();
+        self.mention_dismissed = active_after;
         self.mention_scroll.scroll_to_item(0);
         cx.notify();
     }
@@ -1175,7 +1180,7 @@ impl AssistantPane {
                     .border_color(cx.theme().border)
                     .when_some(mention_popup, |composer_box, (active, candidates)| {
                         let range = active.range;
-                        let scrollable = candidates.len() > 6;
+                        let scrollable = candidates.len() > 7;
                         composer_box.child(
                             div()
                                 .absolute()
