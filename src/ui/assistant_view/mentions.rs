@@ -1570,7 +1570,7 @@ mod tests {
             map_one_opts(r"\&amp; @tab:Orders", r"\& @tab:Orders", true, true, 7..18),
             Some(3..14)
         );
-        // Entity CR/LF combinations (`&#13;&#10;` and `&#13;\n`).
+        // Entity CR/LF combinations (`&#13;&#10;`, `&#13;\n`, and raw `\r` + `&#10;`).
         assert_eq!(
             map_one("a&#13;&#10;@tab:Orders", "a\n@tab:Orders", 11..22),
             Some(2..13)
@@ -1578,6 +1578,50 @@ mod tests {
         assert_eq!(
             map_one("a&#13;\n  @tab:Orders", "a\n@tab:Orders", 9..20),
             Some(2..13)
+        );
+        let raw_cr_lf_src = "See @tab:Orders\r&#10; @tab:Orders";
+        let raw_cr_lf_dec = "See @tab:Orders\n @tab:Orders";
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                raw_cr_lf_src,
+                raw_cr_lf_dec,
+                true,
+                false,
+                &[4..15, raw_cr_lf_src.len() - 11..raw_cr_lf_src.len()],
+            ),
+            vec![Some(4..15), Some(17..28)]
+        );
+        // Long literal `>` runs on list+blockquote continuation lines (both 17
+        // and 65,000 `>`s, including nested list+blockquote) map in O(N) time.
+        let gt17_src = format!(
+            "intro @tab:Orders\n     >     {}text @tab:Orders",
+            ">".repeat(17)
+        );
+        let gt17_dec = format!("intro @tab:Orders\n{}text @tab:Orders", ">".repeat(17));
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                &gt17_src,
+                &gt17_dec,
+                true,
+                false,
+                &[6..17, gt17_src.len() - 11..gt17_src.len()],
+            ),
+            vec![Some(6..17), Some(gt17_dec.len() - 11..gt17_dec.len())]
+        );
+        let gt65k_src = format!(
+            "intro @tab:Orders\n     >   >     {} text @tab:Orders",
+            ">".repeat(65_000)
+        );
+        let gt65k_dec = format!("intro @tab:Orders\n{} text @tab:Orders", ">".repeat(65_000));
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                &gt65k_src,
+                &gt65k_dec,
+                true,
+                false,
+                &[6..17, gt65k_src.len() - 11..gt65k_src.len()],
+            ),
+            vec![Some(6..17), Some(gt65k_dec.len() - 11..gt65k_dec.len())]
         );
         // Escaped opening tilde (`\~@tab:Orders~`) keeps the literal trailing `~`.
         assert_eq!(
