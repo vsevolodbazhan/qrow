@@ -97,11 +97,7 @@ impl ComposerMention {
 /// Characters that terminate an unquoted `@` mention token (or must follow a
 /// closing quote of a quoted mention token).
 fn is_mention_terminator(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '"' | ')' | ']' | '}' | ',' | ';' | '?' | '!' | '*' | '~'
-        )
+    ch.is_whitespace() || matches!(ch, '"' | ')' | ']' | '}' | ',' | ';' | '?' | '!')
 }
 
 /// Whether `value` must be double-quoted inside an `@` mention token so
@@ -117,32 +113,41 @@ fn needs_quoting(value: &str) -> bool {
 /// Consumes a double-quoted segment starting at `quoted_slice[0] == '"'`,
 /// returning `(unescaped_value, total_consumed_bytes, valid_boundary)`.
 /// When a closing `"` exists but is followed by a non-terminator suffix, or
-/// when a line break interrupts the quoted span before a closing `"`,
-/// `valid_boundary` is `false` so callers skip past the rejected span without
-/// re-scanning `@...` text inside it.
+/// when a line break interrupts the quoted span, `valid_boundary` is `false`
+/// and `consumed` advances past the closing quote (or to the first line break
+/// if unclosed) so callers never re-scan `@...` text inside the rejected span.
 fn scan_quoted_segment(slice: &str) -> Option<(String, usize, bool)> {
     let inner = slice.strip_prefix('"')?;
     let mut value = String::new();
     let mut escaped = false;
+    let mut first_newline: Option<usize> = None;
     for (idx, ch) in inner.char_indices() {
         if matches!(ch, '\n' | '\r') {
-            return Some((String::new(), 1 + idx, false));
+            first_newline.get_or_insert(1 + idx);
+            escaped = false;
+            continue;
         }
         if escaped {
-            value.push(ch);
+            if first_newline.is_none() {
+                value.push(ch);
+            }
             escaped = false;
         } else if ch == '\\' {
             escaped = true;
         } else if ch == '"' {
             let consumed = 1 + idx + 1;
+            if first_newline.is_some() {
+                return Some((String::new(), consumed, false));
+            }
             let next = slice[consumed..].chars().next();
-            let valid = next.is_none_or(|ch| is_mention_terminator(ch) || ch == '.');
+            let valid = next
+                .is_none_or(|ch| is_mention_terminator(ch) || ch == '.' || matches!(ch, '*' | '~'));
             return Some((value, consumed, valid));
-        } else {
+        } else if first_newline.is_none() {
             value.push(ch);
         }
     }
-    None
+    first_newline.map(|consumed| (String::new(), consumed, false))
 }
 
 /// Detects an active `@query` token at `cursor` (byte offset).
@@ -589,7 +594,7 @@ pub(super) fn is_allowed_before_mention(ch: char) -> bool {
 
 /// Whether `ch` may immediately follow a matched decoded mention alias.
 pub(super) fn is_allowed_after_mention_alias(ch: char) -> bool {
-    is_mention_terminator(ch) || ch == '.'
+    is_mention_terminator(ch) || matches!(ch, '.' | '*' | '~')
 }
 
 pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
@@ -601,13 +606,14 @@ pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
             i += 1;
             continue;
         }
-        if i > 0 {
-            let prev = text[..i].chars().next_back();
-            let allowed = prev.is_none_or(is_allowed_before_mention);
-            if !allowed {
-                i += 1;
-                continue;
-            }
+        let prev = if i > 0 {
+            text[..i].chars().next_back()
+        } else {
+            None
+        };
+        if !prev.is_none_or(is_allowed_before_mention) {
+            i += 1;
+            continue;
         }
         let start = i + 1;
         if start >= bytes.len() {
@@ -636,7 +642,13 @@ pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
                     .char_indices()
                     .find(|&(_, ch)| is_mention_terminator(ch))
                     .map_or(after_prefix.len(), |(idx, _)| idx);
-                let value = after_prefix[..end_idx].trim_end_matches('.');
+                let mut value = after_prefix[..end_idx].trim_end_matches('.');
+                // Only trim closing Markdown emphasis delimiters (`*`, `~`) when
+                // the matching delimiter opened the mention before `@`, so
+                // literal names like `@tab:Orders~Archive` stay intact.
+                if let Some(delim) = prev.filter(|ch| matches!(ch, '*' | '~')) {
+                    value = value.trim_end_matches(delim).trim_end_matches('.');
+                }
                 (value.to_owned(), end_idx, value.len())
             };
         let prefix_len = rest.len() - after_prefix.len();
@@ -1329,20 +1341,29 @@ mod tests {
             }]
         );
         // Quoted tokens must not span newlines, and inner `@...` text inside a
-        // rejected multiline quote must not be re-scanned as a separate mention.
+        // rejected multiline quote (before or after the newline) must not be
+        // re-scanned as a separate mention.
         assert!(parse_inline_mentions("Check @tab:\"Line1\nLine2\" please").is_empty());
         assert!(parse_inline_mentions("Check @tab:\"Draft @public.orders\ncontinued\"").is_empty());
-        // Markdown emphasis boundaries (`**...**`) work in both send and render paths.
+        assert!(parse_inline_mentions("Check @tab:\"Draft\nsee @public.orders\"").is_empty());
+        // Literal punctuation like `~` stays intact when not wrapped in emphasis.
         assert_eq!(
-            parse_inline_mentions("Check **@tab:Orders** and ~~@public.orders~~."),
+            parse_inline_mentions(
+                "Check @tab:Orders~Archive and **@tab:Orders** and ~~@public.orders~~."
+            ),
             vec![
                 ParsedSpan {
-                    range: 8..19,
+                    range: 6..25,
+                    raw_token: "@tab:Orders~Archive".into(),
+                    token: ParsedToken::Tab("Orders~Archive".into()),
+                },
+                ParsedSpan {
+                    range: 32..43,
                     raw_token: "@tab:Orders".into(),
                     token: ParsedToken::Tab("Orders".into()),
                 },
                 ParsedSpan {
-                    range: 28..42,
+                    range: 52..66,
                     raw_token: "@public.orders".into(),
                     token: ParsedToken::Table("public.orders".into()),
                 },

@@ -34,16 +34,9 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         _cx: &MarkdownParseContext<'_>,
     ) -> Vec<(Range<usize>, MarkdownNode)> {
         let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::new();
-        for span in parse_inline_mentions(text) {
-            let Some(rendered) = self.mentions.get(&span.raw_token).cloned() else {
-                continue;
-            };
-            let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
-                .text(rendered.raw_token.clone())
-                .markdown(rendered.raw_token)
-                .accessibility_label(rendered.accessible_label);
-            out.push((span.range, node));
-        }
+        // Match unique, non-colliding decoded aliases first (longest-first) so
+        // an escaped-quote title containing another `@...` token claims its full
+        // span before the inner text is scanned separately.
         for (alias, rendered) in &self.decoded_aliases {
             if alias.is_empty() {
                 continue;
@@ -74,6 +67,22 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
                     search_from = start + 1;
                 }
             }
+        }
+        for span in parse_inline_mentions(text) {
+            let overlaps = out.iter().any(|(existing, _)| {
+                span.range.start < existing.end && existing.start < span.range.end
+            });
+            if overlaps {
+                continue;
+            }
+            let Some(rendered) = self.mentions.get(&span.raw_token).cloned() else {
+                continue;
+            };
+            let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
+                .text(rendered.raw_token.clone())
+                .markdown(rendered.raw_token)
+                .accessibility_label(rendered.accessible_label);
+            out.push((span.range, node));
         }
         out
     }
