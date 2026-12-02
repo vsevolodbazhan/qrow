@@ -225,7 +225,7 @@ fn parse_paragraph(
             };
             let mut text_parse_cx = MarkdownParseContext::new(source, cx.offset);
             text_parse_cx.text_range = span.map(|s| s.start..s.end);
-            text_parse_cx.keeps_line_breaks = cx.markdown_extensions.keeps_line_breaks();
+            text_parse_cx.text_value = Some(&val.value);
             let splits = cx
                 .markdown_extensions
                 .parse_inline_text(&normalized, &text_parse_cx);

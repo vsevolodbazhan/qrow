@@ -1422,11 +1422,11 @@ mod tests {
         // Exact source-to-decoded mapping never shifts onto an earlier escaped
         // mention or drops mentions followed by a colon after HTML entities.
         let map_one_opts =
-            |src: &str, dec: &str, keeps_line_breaks: bool, escaped: bool, target: Range<usize>| {
+            |src: &str, raw: &str, norm: &str, escaped: bool, target: Range<usize>| {
                 gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                     src,
-                    dec,
-                    keeps_line_breaks,
+                    raw,
+                    norm,
                     escaped,
                     std::slice::from_ref(&target),
                 )
@@ -1434,9 +1434,8 @@ mod tests {
                 .next()
                 .flatten()
             };
-        let map_one = |src: &str, dec: &str, target: Range<usize>| {
-            map_one_opts(src, dec, true, false, target)
-        };
+        let map_one =
+            |src: &str, dec: &str, target: Range<usize>| map_one_opts(src, dec, dec, false, target);
         let escaped_src = r"\@tab:Orders and @tab:Orders";
         let escaped_dec = "@tab:Orders and @tab:Orders";
         assert_eq!(map_one(escaped_src, escaped_dec, 17..28), Some(16..27));
@@ -1449,7 +1448,7 @@ mod tests {
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 quote_src,
                 quote_dec,
-                true,
+                quote_dec,
                 false,
                 &[8..20, 37..61],
             ),
@@ -1468,9 +1467,16 @@ mod tests {
         let nested_bq_dec = "See this\n@tab:Orders";
         assert_eq!(map_one(nested_bq_src, nested_bq_dec, 17..28), Some(9..20));
         let trailing_ws_src = "See this \n  @tab:Orders";
-        let trailing_ws_dec = "See this @tab:Orders";
+        let trailing_ws_raw = "See this\n@tab:Orders";
+        let trailing_ws_norm = "See this @tab:Orders";
         assert_eq!(
-            map_one_opts(trailing_ws_src, trailing_ws_dec, false, false, 12..23),
+            map_one_opts(
+                trailing_ws_src,
+                trailing_ws_raw,
+                trailing_ws_norm,
+                false,
+                12..23
+            ),
             Some(9..20)
         );
         let nested_entity_src = "See &amp;amp; @tab:Orders";
@@ -1525,7 +1531,7 @@ mod tests {
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 &torture_src,
                 &torture_dec,
-                true,
+                &torture_dec,
                 false,
                 &torture_targets,
             ),
@@ -1560,32 +1566,51 @@ mod tests {
             map_one_opts(
                 "&amp; &lt; @tab:Orders",
                 "&amp; < @tab:Orders",
-                true,
+                "&amp; < @tab:Orders",
                 true,
                 11..22
             ),
             Some(8..19)
         );
         assert_eq!(
-            map_one_opts(r"\&amp; @tab:Orders", r"\& @tab:Orders", true, true, 7..18),
+            map_one_opts(
+                r"\&amp; @tab:Orders",
+                r"\& @tab:Orders",
+                r"\& @tab:Orders",
+                true,
+                7..18
+            ),
             Some(3..14)
         );
         // Entity CR/LF combinations (`&#13;&#10;`, `&#13;\n`, and raw `\r` + `&#10;`).
         assert_eq!(
-            map_one("a&#13;&#10;@tab:Orders", "a\n@tab:Orders", 11..22),
+            map_one_opts(
+                "a&#13;&#10;@tab:Orders",
+                "a\r\n@tab:Orders",
+                "a\n@tab:Orders",
+                false,
+                11..22
+            ),
             Some(2..13)
         );
         assert_eq!(
-            map_one("a&#13;\n  @tab:Orders", "a\n@tab:Orders", 9..20),
+            map_one_opts(
+                "a&#13;\n  @tab:Orders",
+                "a\r\n@tab:Orders",
+                "a\n@tab:Orders",
+                false,
+                9..20
+            ),
             Some(2..13)
         );
         let raw_cr_lf_src = "See @tab:Orders\r&#10; @tab:Orders";
-        let raw_cr_lf_dec = "See @tab:Orders\n @tab:Orders";
+        let raw_cr_lf_raw = "See @tab:Orders\r\n @tab:Orders";
+        let raw_cr_lf_norm = "See @tab:Orders\n @tab:Orders";
         assert_eq!(
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 raw_cr_lf_src,
-                raw_cr_lf_dec,
-                true,
+                raw_cr_lf_raw,
+                raw_cr_lf_norm,
                 false,
                 &[4..15, raw_cr_lf_src.len() - 11..raw_cr_lf_src.len()],
             ),
@@ -1602,7 +1627,7 @@ mod tests {
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 &gt17_src,
                 &gt17_dec,
-                true,
+                &gt17_dec,
                 false,
                 &[6..17, gt17_src.len() - 11..gt17_src.len()],
             ),
@@ -1617,58 +1642,57 @@ mod tests {
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 &gt65k_src,
                 &gt65k_dec,
-                true,
+                &gt65k_dec,
                 false,
                 &[6..17, gt65k_src.len() - 11..gt65k_src.len()],
             ),
             vec![Some(6..17), Some(gt65k_dec.len() - 11..gt65k_dec.len())]
         );
         // Bare CR followed by literal `>` and `&#10;` (does NOT merge CRLF)
-        // and flattened line breaks (`keeps_line_breaks = false`) with a
-        // continuation line containing only literal `>`.
+        // and flattened line breaks (`keeps_line_breaks = false`) with
+        // consecutive `>`-starting continuation lines.
         let cr_gt_lf_src = "intro @tab:Orders\r>      >     >&#10; @tab:Orders";
-        let cr_gt_lf_dec = "intro @tab:Orders\n>\n @tab:Orders";
+        let cr_gt_lf_raw = "intro @tab:Orders\r>\n @tab:Orders";
+        let cr_gt_lf_norm = "intro @tab:Orders\n>\n @tab:Orders";
         assert_eq!(
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 cr_gt_lf_src,
-                cr_gt_lf_dec,
-                true,
+                cr_gt_lf_raw,
+                cr_gt_lf_norm,
                 false,
                 &[6..17, cr_gt_lf_src.len() - 11..cr_gt_lf_src.len()],
             ),
             vec![
                 Some(6..17),
-                Some(cr_gt_lf_dec.len() - 11..cr_gt_lf_dec.len()),
+                Some(cr_gt_lf_norm.len() - 11..cr_gt_lf_norm.len()),
             ]
         );
-        let cr_gt_lf_flat_dec = "intro @tab:Orders >  @tab:Orders";
+        let cr_gt_lf_flat_norm = "intro @tab:Orders >  @tab:Orders";
         assert_eq!(
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 cr_gt_lf_src,
-                cr_gt_lf_flat_dec,
-                false,
+                cr_gt_lf_raw,
+                cr_gt_lf_flat_norm,
                 false,
                 &[6..17, cr_gt_lf_src.len() - 11..cr_gt_lf_src.len()],
             ),
             vec![
                 Some(6..17),
-                Some(cr_gt_lf_flat_dec.len() - 11..cr_gt_lf_flat_dec.len()),
+                Some(cr_gt_lf_flat_norm.len() - 11..cr_gt_lf_flat_norm.len()),
             ]
         );
-        let flat_gt_only_src = "intro @tab:Orders\n>      >     >\n>      > @tab:Orders";
-        let flat_gt_only_dec = "intro @tab:Orders > @tab:Orders";
+        let flat_gt_only_src = "intro @tab:Orders\n>      >     >\n>      >     > @tab:Orders";
+        let flat_gt_only_raw = "intro @tab:Orders\n>\n> @tab:Orders";
+        let flat_gt_only_norm = "intro @tab:Orders > > @tab:Orders";
         assert_eq!(
             gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
                 flat_gt_only_src,
-                flat_gt_only_dec,
-                false,
+                flat_gt_only_raw,
+                flat_gt_only_norm,
                 false,
                 &[6..17, flat_gt_only_src.len() - 11..flat_gt_only_src.len()],
             ),
-            vec![
-                Some(6..17),
-                Some(flat_gt_only_dec.len() - 11..flat_gt_only_dec.len()),
-            ]
+            vec![Some(6..17), Some(22..33)]
         );
         // Escaped opening tilde (`\~@tab:Orders~`) keeps the literal trailing `~`.
         assert_eq!(

@@ -96,7 +96,7 @@ pub struct MarkdownParseContext<'a> {
     source: &'a str,
     offset: usize,
     pub(crate) text_range: Option<Range<usize>>,
-    pub(crate) keeps_line_breaks: bool,
+    pub(crate) text_value: Option<&'a str>,
 }
 
 impl<'a> MarkdownParseContext<'a> {
@@ -105,7 +105,7 @@ impl<'a> MarkdownParseContext<'a> {
             source,
             offset,
             text_range: None,
-            keeps_line_breaks: false,
+            text_value: None,
         }
     }
 
@@ -171,10 +171,11 @@ impl<'a> MarkdownParseContext<'a> {
         if rel_targets.is_empty() {
             return vec![None; targets.len()];
         }
+        let raw_value = self.text_value.unwrap_or(decoded);
         let mapped = Self::map_markdown_source_ranges(
             node_source,
+            raw_value,
             decoded,
-            self.keeps_line_breaks,
             escaped_start,
             &rel_targets,
         );
@@ -187,21 +188,18 @@ impl<'a> MarkdownParseContext<'a> {
 
     /// Map UTF-8 byte ranges relative to a raw Markdown `Node::Text` source
     /// slice `node_source` into the corresponding UTF-8 byte ranges inside its
-    /// decoded and line-break-normalized text `decoded`.
+    /// decoded (`raw_value`, directly from `mdast::Text::value`) and
+    /// line-break-normalized (`normalized`) text.
     pub fn map_markdown_source_ranges(
         node_source: &str,
-        decoded: &str,
-        keeps_line_breaks: bool,
+        raw_value: &str,
+        normalized: &str,
         starts_with_escaped_punct: bool,
         targets: &[Range<usize>],
     ) -> Vec<Option<Range<usize>>> {
-        map_markdown_source_ranges_impl(
-            node_source,
-            decoded,
-            keeps_line_breaks,
-            starts_with_escaped_punct,
-            targets,
-        )
+        let raw_ranges =
+            map_source_to_raw_value(node_source, raw_value, starts_with_escaped_punct, targets);
+        map_raw_to_normalized(raw_value, normalized, raw_ranges)
     }
 
     /// Source slice for a specific mdast node.
@@ -315,12 +313,10 @@ fn consume_continuation_prefix(src: &str) -> usize {
     }
 }
 
-/// Count leading `(' ' | '\t' | '>')` bytes emitted into `decoded` by
-/// `src_tail` (immediately after a continuation line's leading
-/// `(' ' | '\t' | '>')*` prefix when at least one literal `'>'` precedes
-/// `src_tail`), using the same escape, entity, and EOL rules as
-/// [`try_decode_line`]. Returns `(emitted_ws_bytes, reached_end)`.
-fn measure_tail_ws_len(src_tail: &str, line_ends_with_lf: bool, expected_eol: u8) -> (usize, bool) {
+/// Count leading `(' ' | '\t' | '>')` bytes emitted into unflattened
+/// `raw_value` by `src_tail` (immediately after a continuation line's leading
+/// `(' ' | '\t' | '>')*` prefix).
+fn measure_tail_ws_len(src_tail: &str) -> usize {
     let mut rel = 0usize;
     let mut ws = 0usize;
     while rel < src_tail.len() {
@@ -334,49 +330,18 @@ fn measure_tail_ws_len(src_tail: &str, line_ends_with_lf: bool, expected_eol: u8
                 rel += 2;
                 continue;
             }
-            return (ws, false);
+            return ws;
         }
         if s.as_bytes()[0] == b'&'
             && let Some((ent_len, ent_dec)) = decode_markdown_entity(s)
         {
-            if ent_dec == "\r" {
-                let next_rel = rel + ent_len;
-                if let Some((lf_len, lf_dec)) = decode_markdown_entity(&s[ent_len..])
-                    && lf_dec == "\n"
-                {
-                    if expected_eol == b' ' {
-                        ws += 1;
-                        rel = next_rel + lf_len;
-                        continue;
-                    }
-                    return (ws, false);
-                }
-                if next_rel == src_tail.len() && line_ends_with_lf {
-                    rel = next_rel;
-                    continue;
-                }
-                if expected_eol == b' ' {
-                    ws += 1;
-                    rel = next_rel;
-                    continue;
-                }
-                return (ws, false);
-            }
-            if ent_dec == "\n" {
-                if expected_eol == b' ' {
-                    ws += 1;
-                    rel += ent_len;
-                    continue;
-                }
-                return (ws, false);
-            }
             let prefix_ws = ent_dec
                 .bytes()
                 .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
                 .count();
             ws += prefix_ws;
             if prefix_ws < ent_dec.len() {
-                return (ws, false);
+                return ws;
             }
             rel += ent_len;
             continue;
@@ -386,9 +351,9 @@ fn measure_tail_ws_len(src_tail: &str, line_ends_with_lf: bool, expected_eol: u8
             rel += 1;
             continue;
         }
-        return (ws, false);
+        return ws;
     }
-    (ws, true)
+    ws
 }
 
 struct LineMatch {
@@ -432,11 +397,8 @@ fn try_decode_line(
     content_end: usize,
     cut: usize,
     first_char_literal: bool,
-    merge_leading_lf_entity: bool,
-    has_line_ending: bool,
-    line_ends_with_lf: bool,
-    expected_eol: u8,
-    decoded: &str,
+    line_ending: &str,
+    raw_value: &str,
     dec_start: usize,
     starts: &[(usize, usize)],
     ends: &[(usize, usize)],
@@ -461,7 +423,7 @@ fn try_decode_line(
         );
 
         let s = &line_src[rel..content_end];
-        let d = decoded.get(dec..)?;
+        let d = raw_value.get(dec..)?;
 
         if !(rel == 0 && first_char_literal) {
             // 1. CommonMark ASCII punctuation escape (`\<punct>` -> `<punct>`).
@@ -481,44 +443,6 @@ fn try_decode_line(
             if s.as_bytes()[0] == b'&'
                 && let Some((ent_len, ent_dec)) = decode_markdown_entity(s)
             {
-                // A bare `\r` at the end of the previous source line combined
-                // with a leading `\n` entity (`&#10;` / `&NewLine;`) into one
-                // normalized CRLF line ending already consumed at line end.
-                if rel == cut && merge_leading_lf_entity && ent_dec == "\n" {
-                    rel += ent_len;
-                    continue;
-                }
-                if ent_dec == "\r" {
-                    let next_rel = rel + ent_len;
-                    if let Some((lf_len, lf_dec)) = decode_markdown_entity(&s[ent_len..])
-                        && lf_dec == "\n"
-                    {
-                        if d.as_bytes().first() != Some(&expected_eol) {
-                            return None;
-                        }
-                        rel = next_rel + lf_len;
-                        dec += 1;
-                        continue;
-                    }
-                    if next_rel == content_end && line_ends_with_lf {
-                        rel = next_rel;
-                        continue;
-                    }
-                    if d.as_bytes().first() != Some(&expected_eol) {
-                        return None;
-                    }
-                    rel = next_rel;
-                    dec += 1;
-                    continue;
-                }
-                if ent_dec == "\n" {
-                    if d.as_bytes().first() != Some(&expected_eol) {
-                        return None;
-                    }
-                    rel += ent_len;
-                    dec += 1;
-                    continue;
-                }
                 if !d.starts_with(&ent_dec) {
                     return None;
                 }
@@ -550,18 +474,18 @@ fn try_decode_line(
         &mut out_ends,
     );
 
-    if has_line_ending {
-        if decoded.as_bytes().get(dec) != Some(&expected_eol) {
+    if !line_ending.is_empty() {
+        if !raw_value.get(dec..)?.starts_with(line_ending) {
             return None;
         }
         Some(LineMatch {
-            next_dec: dec + 1,
+            next_dec: dec + line_ending.len(),
             next_start_cursor: start_cursor,
             next_end_cursor: end_cursor,
             starts: out_starts,
             ends: out_ends,
         })
-    } else if dec == decoded.len() {
+    } else if dec == raw_value.len() {
         Some(LineMatch {
             next_dec: dec,
             next_start_cursor: start_cursor,
@@ -574,10 +498,9 @@ fn try_decode_line(
     }
 }
 
-fn map_markdown_source_ranges_impl(
+fn map_source_to_raw_value(
     node_source: &str,
-    decoded: &str,
-    keeps_line_breaks: bool,
+    raw_value: &str,
     starts_with_escaped_punct: bool,
     targets: &[Range<usize>],
 ) -> Vec<Option<Range<usize>>> {
@@ -586,7 +509,7 @@ fn map_markdown_source_ranges_impl(
     }
 
     let mut out = vec![None; targets.len()];
-    if node_source == decoded {
+    if node_source == raw_value {
         for (idx, target) in targets.iter().enumerate() {
             if target.start <= target.end
                 && target.end <= node_source.len()
@@ -624,8 +547,6 @@ fn map_markdown_source_ranges_impl(
     let mut src_idx = 0usize;
     let mut dec_idx = 0usize;
     let mut line_start = false;
-    let mut prev_ended_with_bare_cr = false;
-    let expected_eol = if keeps_line_breaks { b'\n' } else { b' ' };
     let bytes = node_source.as_bytes();
 
     loop {
@@ -633,10 +554,19 @@ fn map_markdown_source_ranges_impl(
         while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
             line_end += 1;
         }
-        let has_line_ending = line_end < bytes.len();
-        let line_ends_with_lf = bytes.get(line_end) == Some(&b'\n');
+        let line_ending = if line_end < bytes.len() {
+            if bytes[line_end] == b'\r' && bytes.get(line_end + 1) == Some(&b'\n') {
+                "\r\n"
+            } else if bytes[line_end] == b'\r' {
+                "\r"
+            } else {
+                "\n"
+            }
+        } else {
+            ""
+        };
         let line_src = &node_source[src_idx..line_end];
-        let content_end = if has_line_ending {
+        let content_end = if !line_ending.is_empty() {
             line_src.trim_end_matches([' ', '\t']).len()
         } else {
             line_src.len()
@@ -650,11 +580,8 @@ fn map_markdown_source_ranges_impl(
                 content_end,
                 0,
                 first_char_literal,
-                false,
-                has_line_ending,
-                line_ends_with_lf,
-                expected_eol,
-                decoded,
+                line_ending,
+                raw_value,
                 dec_idx,
                 &starts,
                 &ends,
@@ -678,7 +605,7 @@ fn map_markdown_source_ranges_impl(
             // 1. Standard CommonMark blockquote + indent (`cut1`)
             // 2. Full stripped prefix (`prefix_end`) for deeply nested list+blockquote
             // 3. List-indented blockquote + indent (`cut3`)
-            // 4. Exact prefix-length difference against `decoded` (`cut4`)
+            // 4. Exact prefix-length difference against unflattened `raw_value` (`cut4`)
             let mut candidates: [Option<usize>; 4] = [Some(cut1), None, None, None];
             let mut n_candidates = 1usize;
             for cand in [prefix_end, cut3] {
@@ -696,11 +623,8 @@ fn map_markdown_source_ranges_impl(
                     content_end,
                     cand,
                     false,
-                    prev_ended_with_bare_cr,
-                    has_line_ending,
-                    line_ends_with_lf,
-                    expected_eol,
-                    decoded,
+                    line_ending,
+                    raw_value,
                     dec_idx,
                     &starts,
                     &ends,
@@ -712,18 +636,14 @@ fn map_markdown_source_ranges_impl(
                 }
             }
 
-            if found.is_none() && prefix_end > 0 && decoded.as_bytes().get(dec_idx) == Some(&b'>') {
-                let (tail_ws_len, reached_end) = measure_tail_ws_len(
-                    &line_src[prefix_end..content_end],
-                    line_ends_with_lf,
-                    expected_eol,
-                );
-                let extra_eol = usize::from(reached_end && has_line_ending && expected_eol == b' ');
-                let dec_ws_len = decoded[dec_idx..]
+            if found.is_none() && prefix_end > 0 && raw_value.as_bytes().get(dec_idx) == Some(&b'>')
+            {
+                let tail_ws_len = measure_tail_ws_len(&line_src[prefix_end..content_end]);
+                let dec_ws_len = raw_value[dec_idx..]
                     .bytes()
                     .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
                     .count();
-                if let Some(literal_len) = dec_ws_len.checked_sub(tail_ws_len + extra_eol)
+                if let Some(literal_len) = dec_ws_len.checked_sub(tail_ws_len)
                     && let Some(cut4) = prefix_end.checked_sub(literal_len)
                     && !candidates[..n_candidates].contains(&Some(cut4))
                 {
@@ -733,11 +653,8 @@ fn map_markdown_source_ranges_impl(
                         content_end,
                         cut4,
                         false,
-                        prev_ended_with_bare_cr,
-                        has_line_ending,
-                        line_ends_with_lf,
-                        expected_eol,
-                        decoded,
+                        line_ending,
+                        raw_value,
                         dec_idx,
                         &starts,
                         &ends,
@@ -762,27 +679,113 @@ fn map_markdown_source_ranges_impl(
         end_cursor = line_match.next_end_cursor;
         dec_idx = line_match.next_dec;
 
-        if !has_line_ending {
+        if line_ending.is_empty() {
             break;
         }
-        let is_crlf =
-            bytes.get(line_end) == Some(&b'\r') && bytes.get(line_end + 1) == Some(&b'\n');
-        prev_ended_with_bare_cr = bytes.get(line_end) == Some(&b'\r') && !is_crlf;
-        src_idx = if is_crlf { line_end + 2 } else { line_end + 1 };
+        src_idx = line_end + line_ending.len();
         line_start = true;
     }
 
     for idx in 0..targets.len() {
         if let (Some(start), Some(end)) = (mapped_starts[idx], mapped_ends[idx])
             && start <= end
-            && end <= decoded.len()
-            && decoded.is_char_boundary(start)
-            && decoded.is_char_boundary(end)
+            && end <= raw_value.len()
+            && raw_value.is_char_boundary(start)
+            && raw_value.is_char_boundary(end)
         {
             out[idx] = Some(start..end);
         }
     }
     out
+}
+
+/// Translate byte ranges inside unflattened `mdast::Text::value` (`raw_value`)
+/// into byte ranges inside `normalized` (where `\r\n` collapses to one `\n` or
+/// `' '` byte and remaining `\r`/`\n` map 1-for-1).
+fn map_raw_to_normalized(
+    raw_value: &str,
+    normalized: &str,
+    ranges: Vec<Option<Range<usize>>>,
+) -> Vec<Option<Range<usize>>> {
+    if raw_value == normalized {
+        return ranges;
+    }
+
+    let mut positions: Vec<usize> = Vec::with_capacity(ranges.len() * 2);
+    for range in ranges.iter().flatten() {
+        positions.push(range.start);
+        positions.push(range.end);
+    }
+    if positions.is_empty() {
+        return ranges;
+    }
+    positions.sort_unstable();
+    positions.dedup();
+
+    let raw_bytes = raw_value.as_bytes();
+    let norm_bytes = normalized.as_bytes();
+    let mut translated: Vec<Option<usize>> = vec![None; positions.len()];
+    let mut pos_idx = 0usize;
+    let mut raw_i = 0usize;
+    let mut norm_i = 0usize;
+
+    while raw_i < raw_bytes.len() {
+        while pos_idx < positions.len() && positions[pos_idx] < raw_i {
+            pos_idx += 1;
+        }
+        if pos_idx < positions.len() && positions[pos_idx] == raw_i {
+            translated[pos_idx] = Some(norm_i);
+            pos_idx += 1;
+        }
+        if raw_bytes[raw_i] == b'\r' && raw_bytes.get(raw_i + 1) == Some(&b'\n') {
+            if !matches!(norm_bytes.get(norm_i), Some(b'\n' | b' ')) {
+                return vec![None; ranges.len()];
+            }
+            raw_i += 2;
+            norm_i += 1;
+        } else if matches!(raw_bytes[raw_i], b'\r' | b'\n') {
+            if !matches!(norm_bytes.get(norm_i), Some(b'\n' | b' ')) {
+                return vec![None; ranges.len()];
+            }
+            raw_i += 1;
+            norm_i += 1;
+        } else {
+            if norm_bytes.get(norm_i) != Some(&raw_bytes[raw_i]) {
+                return vec![None; ranges.len()];
+            }
+            raw_i += 1;
+            norm_i += 1;
+        }
+    }
+    if norm_i != norm_bytes.len() {
+        return vec![None; ranges.len()];
+    }
+    while pos_idx < positions.len() && positions[pos_idx] < raw_i {
+        pos_idx += 1;
+    }
+    if pos_idx < positions.len() && positions[pos_idx] == raw_i {
+        translated[pos_idx] = Some(norm_i);
+    }
+
+    ranges
+        .into_iter()
+        .map(|range| {
+            let range = range?;
+            let start = positions
+                .binary_search(&range.start)
+                .ok()
+                .and_then(|i| translated[i])?;
+            let end = positions
+                .binary_search(&range.end)
+                .ok()
+                .and_then(|i| translated[i])?;
+            (start <= end
+                && end <= normalized.len()
+                && normalized.is_char_boundary(start)
+                && normalized.is_char_boundary(end))
+            .then_some(start..end)
+        })
+        .collect()
 }
 
 /// A custom Markdown node produced by [`MarkdownExtensions`].
