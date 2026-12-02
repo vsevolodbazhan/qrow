@@ -114,10 +114,24 @@ fn needs_quoting(value: &str) -> bool {
             .any(|ch| is_mention_terminator(ch) || matches!(ch, '\\' | '(' | '[' | '{'))
 }
 
+/// Whether `prefix` (the text before `@`) ends with an unescaped `~` delimiter
+/// (as in `~@tab:Orders~`, but not `\~@tab:Orders~`).
+fn opened_with_unescaped_tilde(prefix: &str) -> bool {
+    let Some(before_tilde) = prefix.strip_suffix('~') else {
+        return false;
+    };
+    let backslashes = before_tilde
+        .chars()
+        .rev()
+        .take_while(|&ch| ch == '\\')
+        .count();
+    backslashes % 2 == 0
+}
+
 /// Strips trailing sentence punctuation (`.`, `:`) and closing Markdown
 /// emphasis delimiters (`*`, `~~`, or a single `~` when the mention opened with
-/// `~`) from an unquoted mention token without stripping a literal `~` in names
-/// like `@tab:Orders~` or `@tab:Orders~Archive`.
+/// an unescaped `~`) from an unquoted mention token without stripping a literal
+/// `~` in names like `@tab:Orders~` or `@tab:Orders~Archive`.
 fn trim_unquoted_mention_tail(mut value: &str, opened_with_tilde: bool) -> &str {
     loop {
         let next = value.trim_end_matches(['.', ':', '*']);
@@ -190,15 +204,12 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
         }
     }
     let at = at_index?;
-    let prev = if at > 0 {
+    if at > 0 {
         let ch = prefix[..at].chars().next_back()?;
         if !is_allowed_before_mention(ch) {
             return None;
         }
-        Some(ch)
-    } else {
-        None
-    };
+    }
     // Compute full token end from `@` so completing inside a scope prefix like
     // `@t|ab:"Monthly Sales"` replaces the entire old token including the quote,
     // without eating closing Markdown delimiters or subsequent lines of an
@@ -224,7 +235,10 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
             raw_end
         } else {
             let trim_start = scope_end.max(caret);
-            let trimmed = trim_unquoted_mention_tail(&text[trim_start..raw_end], prev == Some('~'));
+            let trimmed = trim_unquoted_mention_tail(
+                &text[trim_start..raw_end],
+                opened_with_unescaped_tilde(&prefix[..at]),
+            );
             trim_start + trimmed.len()
         }
     };
@@ -622,6 +636,9 @@ pub(super) fn map_markdown_source_range(
         return Some(target);
     }
 
+    const MAX_VISITED_STATES: usize = 4096;
+
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         node_source: &str,
         decoded: &str,
@@ -629,8 +646,10 @@ pub(super) fn map_markdown_source_range(
         mut src_idx: usize,
         mut dec_idx: usize,
         mut mapped_start: Option<usize>,
-        budget: &mut usize,
+        at_line_start: bool,
+        visited: &mut std::collections::HashSet<(usize, usize, bool)>,
     ) -> Option<Range<usize>> {
+        let mut line_start = at_line_start;
         while src_idx <= target.end {
             if src_idx == target.start && mapped_start.is_none() {
                 mapped_start = Some(dec_idx);
@@ -643,29 +662,46 @@ pub(super) fn map_markdown_source_range(
                     && decoded.is_char_boundary(dec_idx))
                 .then_some(start..dec_idx);
             }
+            if visited.len() >= MAX_VISITED_STATES
+                || !visited.insert((src_idx, dec_idx, line_start))
+            {
+                return None;
+            }
 
             let src_rest = &node_source[src_idx..];
             let dec_rest = decoded.get(dec_idx..)?;
             let src_ch = src_rest.chars().next()?;
             let dec_ch = dec_rest.chars().next()?;
 
-            // 1. Line ending normalization (`\r\n`, `\r`, `\n` -> `\n` or `' '`),
-            //    followed by optional CommonMark continuation indentation or
-            //    blockquote `>` prefixes stripped from the decoded text node.
+            // 0. Optional CommonMark continuation indentation or blockquote `>`
+            //    markers stripped after a newline in the decoded text node.
+            if line_start && src_idx < target.start && matches!(src_ch, ' ' | '\t' | '>') {
+                if src_ch != dec_ch {
+                    src_idx += 1;
+                    continue;
+                }
+                if let Some(found) = walk(
+                    node_source,
+                    decoded,
+                    target,
+                    src_idx + 1,
+                    dec_idx,
+                    mapped_start,
+                    true,
+                    visited,
+                ) {
+                    return Some(found);
+                }
+            }
+            line_start = false;
+
+            // 1. Line ending normalization (`\r\n`, `\r`, `\n` -> `\n` or `' '`).
             if (src_rest.starts_with("\r\n") || matches!(src_ch, '\r' | '\n'))
                 && matches!(dec_ch, '\n' | ' ')
             {
                 src_idx += if src_rest.starts_with("\r\n") { 2 } else { 1 };
                 dec_idx += 1;
-                while src_idx < target.start {
-                    let next_src = node_source[src_idx..].chars().next();
-                    let next_dec = decoded.get(dec_idx..).and_then(|s| s.chars().next());
-                    if matches!(next_src, Some(' ' | '\t' | '>')) && next_src != next_dec {
-                        src_idx += 1;
-                    } else {
-                        break;
-                    }
-                }
+                line_start = true;
                 continue;
             }
 
@@ -681,9 +717,9 @@ pub(super) fn map_markdown_source_range(
             }
 
             // 3. HTML character reference (`&amp;`, `&#123;`, `&NotEqualTilde;`).
-            //    Try decoded 1-char, decoded 2-char, and literal `&` branches
-            //    with a bounded search budget so nested strings like `&amp;amp;`
-            //    and adjacent two-scalar entities synchronize accurately.
+            //    Memoized DP over `(src_idx, dec_idx, line_start)` tries decoded
+            //    1-char, decoded 2-char, and literal `&` branches in linear time
+            //    for normal inputs without dropping runs with many entities.
             if src_ch == '&'
                 && let Some(semi) = src_rest[1..].find(';')
                 && semi > 0
@@ -693,8 +729,7 @@ pub(super) fn map_markdown_source_range(
                 let valid_entity = entity[1..entity.len() - 1]
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'#');
-                if valid_entity && *budget > 0 {
-                    *budget -= 1;
+                if valid_entity {
                     let after_entity = src_idx + entity.len();
                     if after_entity <= target.end {
                         let c1_len = dec_ch.len_utf8();
@@ -705,7 +740,8 @@ pub(super) fn map_markdown_source_range(
                             after_entity,
                             dec_idx + c1_len,
                             mapped_start,
-                            budget,
+                            false,
+                            visited,
                         ) {
                             return Some(found);
                         }
@@ -719,7 +755,8 @@ pub(super) fn map_markdown_source_range(
                                 after_entity,
                                 dec_idx + c1_len + c2.len_utf8(),
                                 mapped_start,
-                                budget,
+                                false,
+                                visited,
                             )
                         {
                             return Some(found);
@@ -739,8 +776,17 @@ pub(super) fn map_markdown_source_range(
         None
     }
 
-    let mut budget = 16;
-    walk(node_source, decoded, &target, 0, 0, None, &mut budget)
+    let mut visited = std::collections::HashSet::new();
+    walk(
+        node_source,
+        decoded,
+        &target,
+        0,
+        0,
+        None,
+        false,
+        &mut visited,
+    )
 }
 
 /// Whether `ch` may immediately precede `@` to start a mention token.
@@ -795,8 +841,11 @@ pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
                     .map_or(after_prefix.len(), |(idx, _)| idx);
                 // Strip trailing sentence punctuation and closing Markdown
                 // emphasis delimiters (`**`, `~~`, `:`, `.`, or single `~`
-                // when opened with `~`) without stripping literal `~`.
-                let value = trim_unquoted_mention_tail(&after_prefix[..end_idx], prev == Some('~'));
+                // when opened with an unescaped `~`) without stripping literal `~`.
+                let value = trim_unquoted_mention_tail(
+                    &after_prefix[..end_idx],
+                    opened_with_unescaped_tilde(&text[..i]),
+                );
                 (value.to_owned(), end_idx, value.len())
             };
         let prefix_len = rest.len() - after_prefix.len();
@@ -1592,6 +1641,36 @@ mod tests {
         assert_eq!(
             map_markdown_source_range(two_scalar_src, two_scalar_dec, 31..42),
             Some(expected_start..expected_start + 11)
+        );
+        // Many entities in one paragraph and blockquote markers followed by `&gt;`.
+        let many_src = format!("{} @tab:Orders", "&amp;".repeat(20));
+        let many_dec = format!("{} @tab:Orders", "&".repeat(20));
+        let many_start = many_src.len() - 11;
+        assert_eq!(
+            map_markdown_source_range(&many_src, &many_dec, many_start..many_src.len()),
+            Some(21..32)
+        );
+        let bq_gt_src = "See this\n> &gt; @tab:Orders";
+        let bq_gt_dec = "See this\n> @tab:Orders";
+        assert_eq!(
+            map_markdown_source_range(bq_gt_src, bq_gt_dec, 16..27),
+            Some(11..22)
+        );
+        // Escaped opening tilde (`\~@tab:Orders~`) keeps the literal trailing `~`.
+        assert_eq!(
+            parse_inline_mentions(r"\~@tab:Orders~"),
+            vec![ParsedSpan {
+                range: 2..14,
+                raw_token: "@tab:Orders~".into(),
+                token: ParsedToken::Tab("Orders~".into()),
+            }]
+        );
+        assert_eq!(
+            active_mention_query(r"\~@tab:Orders~", 10),
+            Some(ActiveMention {
+                range: 2..14,
+                query: "tab:Ord".into(),
+            })
         );
     }
 
