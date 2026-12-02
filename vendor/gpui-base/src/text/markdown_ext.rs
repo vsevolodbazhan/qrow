@@ -636,7 +636,12 @@ fn map_source_to_raw_value(
                 }
             }
 
-            if found.is_none() && prefix_end > 0 && raw_value.as_bytes().get(dec_idx) == Some(&b'>')
+            if found.is_none()
+                && prefix_end > 0
+                && raw_value
+                    .as_bytes()
+                    .get(dec_idx)
+                    .is_some_and(|b| matches!(b, b' ' | b'\t' | b'>'))
             {
                 let tail_ws_len = measure_tail_ws_len(&line_src[prefix_end..content_end]);
                 let dec_ws_len = raw_value[dec_idx..]

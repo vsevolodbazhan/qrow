@@ -1694,6 +1694,32 @@ mod tests {
             ),
             vec![Some(6..17), Some(22..33)]
         );
+        // Retained leading tab/space after blockquote `>` on a continuation line.
+        let bq_tab_src = "x @tab:Orders\n>\t@tab:Orders";
+        let bq_tab_dec = "x @tab:Orders\n\t@tab:Orders";
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                bq_tab_src,
+                bq_tab_dec,
+                bq_tab_dec,
+                false,
+                &[2..13, bq_tab_src.len() - 11..bq_tab_src.len()],
+            ),
+            vec![Some(2..13), Some(15..26)]
+        );
+        let bq_nested_tab_src = "s\n>\t   >\t >\t&#13;\n>\t   >\t  @tab:Orders";
+        let bq_nested_tab_raw = "s\n >\t\r\n@tab:Orders";
+        let bq_nested_tab_norm = "s  >\t @tab:Orders";
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                bq_nested_tab_src,
+                bq_nested_tab_raw,
+                bq_nested_tab_norm,
+                false,
+                std::slice::from_ref(&(bq_nested_tab_src.len() - 11..bq_nested_tab_src.len())),
+            ),
+            vec![Some(6..17)]
+        );
         // Escaped opening tilde (`\~@tab:Orders~`) keeps the literal trailing `~`.
         assert_eq!(
             parse_inline_mentions(r"\~@tab:Orders~"),
