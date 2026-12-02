@@ -34,12 +34,10 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         text: &str,
         cx: &MarkdownParseContext<'_>,
     ) -> Vec<(Range<usize>, MarkdownNode)> {
-        let Some(node_range) = cx.text_range() else {
+        let (Some(node_range), Some(node_source)) = (cx.text_range(), cx.text_source()) else {
             return Vec::new();
         };
-        let exact_source = cx.text_source() == Some(text);
         let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::new();
-        let mut cursor = 0;
 
         for (span, rendered) in &self.spans {
             if span.end <= node_range.start {
@@ -51,39 +49,8 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             if span.start < node_range.start || span.end > node_range.end {
                 continue;
             }
-            let mapped_range = if exact_source {
-                let start = span.start - node_range.start;
-                let end = span.end - node_range.start;
-                (start >= cursor
-                    && end <= text.len()
-                    && text.is_char_boundary(start)
-                    && text.is_char_boundary(end))
-                .then_some(start..end)
-            } else {
-                let decoded = unescape_commonmark_punctuation(&rendered.raw_token);
-                let mut found = None;
-                let mut search_from = cursor;
-                while let Some(rel) = text[search_from..].find(decoded.as_str()) {
-                    let start = search_from + rel;
-                    let end = start + decoded.len();
-                    let valid_before = text[..start]
-                        .chars()
-                        .next_back()
-                        .is_none_or(is_allowed_before_mention);
-                    let valid_after = text[end..]
-                        .chars()
-                        .next()
-                        .is_none_or(is_allowed_after_mention_alias);
-                    if valid_before && valid_after {
-                        found = Some(start..end);
-                        break;
-                    }
-                    search_from = start + 1;
-                }
-                found
-            };
-            if let Some(mapped) = mapped_range {
-                cursor = mapped.end;
+            let rel_target = (span.start - node_range.start)..(span.end - node_range.start);
+            if let Some(mapped) = map_markdown_source_range(node_source, text, rel_target) {
                 let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
                     .text(rendered.raw_token.clone())
                     .markdown(rendered.raw_token.clone())
