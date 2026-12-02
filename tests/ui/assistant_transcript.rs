@@ -1311,4 +1311,28 @@ fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
             "Compare @tab:\"Query 1 (spire (dev))\" and @tab:\"Sales \\\"East\\\"\" with @public.orders, ping @alex, ignore @tab:Missing and `@public.orders`"
         )
     );
+
+    // Leading escaped punctuation + HTML entities (`\&amp; &lt;`) still render
+    // the trailing `@public.orders` chip through real `markdown-rs` parsing.
+    app.send(cx, r"\&amp; &lt; @public.orders");
+    app.wait_until(
+        cx,
+        "escaped-start entity message renders public.orders chip",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let public_orders_chips = crate::support::elements(window)
+                .into_iter()
+                .filter(|node| {
+                    let id = node.path().last().map(|id| format!("{id:?}"));
+                    id.as_deref()
+                        .and_then(|s| s.strip_prefix("Name(\""))
+                        .and_then(|s| s.strip_suffix("\")"))
+                        .is_some_and(|name| name.starts_with("assistant-mention-chip-"))
+                        && node.label() == Some("public.orders")
+                })
+                .count();
+            public_orders_chips == 2
+        },
+    );
+    app.wait_idle(cx);
 }

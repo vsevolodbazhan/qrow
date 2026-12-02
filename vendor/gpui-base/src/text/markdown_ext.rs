@@ -96,6 +96,7 @@ pub struct MarkdownParseContext<'a> {
     source: &'a str,
     offset: usize,
     pub(crate) text_range: Option<Range<usize>>,
+    pub(crate) keeps_line_breaks: bool,
 }
 
 impl<'a> MarkdownParseContext<'a> {
@@ -104,6 +105,7 @@ impl<'a> MarkdownParseContext<'a> {
             source,
             offset,
             text_range: None,
+            keeps_line_breaks: false,
         }
     }
 
@@ -133,11 +135,559 @@ impl<'a> MarkdownParseContext<'a> {
         self.source.get(start..end)
     }
 
+    /// Map full-document UTF-8 source byte ranges inside [`Self::text_range`]
+    /// to their corresponding UTF-8 byte ranges inside the decoded `text`
+    /// passed to [`MarkdownPlugin::parse_inline_text`].
+    ///
+    /// Runs in a single linear pass over the current `Node::Text` slice using
+    /// exact CommonMark escape and HTML5 character-reference decoding. Any
+    /// target outside [`Self::text_range`] or whose endpoints cannot be mapped
+    /// cleanly produces `None`.
+    pub fn map_text_source_ranges(
+        &self,
+        decoded: &str,
+        targets: &[Range<usize>],
+    ) -> Vec<Option<Range<usize>>> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let (Some(range), Some(node_source)) = (self.text_range.as_ref(), self.text_source())
+        else {
+            return vec![None; targets.len()];
+        };
+        let Some(start_in_source) = range.start.checked_sub(self.offset) else {
+            return vec![None; targets.len()];
+        };
+        let escaped_start = starts_with_escaped_punct(self.source, start_in_source, node_source);
+        let mut rel_targets = Vec::with_capacity(targets.len());
+        let mut rel_indices = Vec::with_capacity(targets.len());
+        for (idx, target) in targets.iter().enumerate() {
+            if target.start >= range.start && target.end <= range.end && target.start <= target.end
+            {
+                rel_targets.push((target.start - range.start)..(target.end - range.start));
+                rel_indices.push(idx);
+            }
+        }
+        if rel_targets.is_empty() {
+            return vec![None; targets.len()];
+        }
+        let mapped = Self::map_markdown_source_ranges(
+            node_source,
+            decoded,
+            self.keeps_line_breaks,
+            escaped_start,
+            &rel_targets,
+        );
+        let mut out = vec![None; targets.len()];
+        for (idx, range) in rel_indices.into_iter().zip(mapped) {
+            out[idx] = range;
+        }
+        out
+    }
+
+    /// Map UTF-8 byte ranges relative to a raw Markdown `Node::Text` source
+    /// slice `node_source` into the corresponding UTF-8 byte ranges inside its
+    /// decoded and line-break-normalized text `decoded`.
+    pub fn map_markdown_source_ranges(
+        node_source: &str,
+        decoded: &str,
+        keeps_line_breaks: bool,
+        starts_with_escaped_punct: bool,
+        targets: &[Range<usize>],
+    ) -> Vec<Option<Range<usize>>> {
+        map_markdown_source_ranges_impl(
+            node_source,
+            decoded,
+            keeps_line_breaks,
+            starts_with_escaped_punct,
+            targets,
+        )
+    }
+
     /// Source slice for a specific mdast node.
     pub fn node_source(&self, node: &mdast::Node) -> Option<&'a str> {
         let position = node.position()?;
         self.source.get(position.start.offset..position.end.offset)
     }
+}
+
+/// Whether byte 0 of `node_source` at `start_in_source` was produced by a
+/// CommonMark `CharacterEscapeValue` whose leading `\` sits immediately before
+/// `node_source` in `full_source`.
+fn starts_with_escaped_punct(full_source: &str, start_in_source: usize, node_source: &str) -> bool {
+    let Some(&first) = node_source.as_bytes().first() else {
+        return false;
+    };
+    if !first.is_ascii_punctuation() || start_in_source == 0 {
+        return false;
+    }
+    let backslashes = full_source.as_bytes()[..start_in_source]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes % 2 == 1
+}
+
+/// Decode a CommonMark HTML character reference at the start of `src` using the
+/// exact rules of `markdown-rs` (`&#...;`, `&#x...;`, or HTML5 `&name;`).
+/// Returns `(consumed_source_bytes, decoded_string)`.
+fn decode_markdown_entity(src: &str) -> Option<(usize, String)> {
+    let bytes = src.as_bytes();
+    if *bytes.first()? != b'&' {
+        return None;
+    }
+    if bytes.get(1) == Some(&b'#') {
+        if matches!(bytes.get(2), Some(b'x' | b'X')) {
+            let mut len = 0;
+            while len < 6 && bytes.get(3 + len).is_some_and(u8::is_ascii_hexdigit) {
+                len += 1;
+            }
+            if len > 0 && bytes.get(3 + len) == Some(&b';') {
+                return Some((4 + len, markdown::decode_numeric(&src[3..3 + len], 16)));
+            }
+            return None;
+        }
+        let mut len = 0;
+        while len < 7 && bytes.get(2 + len).is_some_and(u8::is_ascii_digit) {
+            len += 1;
+        }
+        if len > 0 && bytes.get(2 + len) == Some(&b';') {
+            return Some((3 + len, markdown::decode_numeric(&src[2..2 + len], 10)));
+        }
+        return None;
+    }
+
+    let mut len = 0;
+    while len < 31 && bytes.get(1 + len).is_some_and(u8::is_ascii_alphanumeric) {
+        len += 1;
+    }
+    if len > 0 && bytes.get(1 + len) == Some(&b';') {
+        let name = &src[1..1 + len];
+        if let Some(decoded) = markdown::decode_named(name, true) {
+            return Some((2 + len, decoded));
+        }
+    }
+    None
+}
+
+/// Consume CommonMark blockquote markers (`[0..=3 cols] '>' [' ' | '\t']?`) and
+/// leading paragraph continuation indentation (`' ' | '\t'`) at the start of a
+/// continuation line.
+fn consume_continuation_prefix(src: &str) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut col = 0usize;
+    let mut indent = 0usize;
+    loop {
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b' ' => {
+                    i += 1;
+                    col += 1;
+                    indent += 1;
+                }
+                b'\t' => {
+                    let step = 4 - (col % 4);
+                    i += 1;
+                    col += step;
+                    indent += step;
+                }
+                _ => break,
+            }
+        }
+        if indent <= 3 && bytes.get(i) == Some(&b'>') {
+            i += 1;
+            col += 1;
+            indent = 0;
+            if bytes.get(i) == Some(&b' ') {
+                i += 1;
+                col += 1;
+            } else if bytes.get(i) == Some(&b'\t') {
+                let step = 4 - (col % 4);
+                i += 1;
+                col += step;
+                indent = step - 1;
+            }
+            continue;
+        }
+        return i;
+    }
+}
+
+struct LineMatch {
+    next_dec: usize,
+    next_start_cursor: usize,
+    next_end_cursor: usize,
+    starts: Vec<(usize, usize)>,
+    ends: Vec<(usize, usize)>,
+}
+
+fn record_boundaries(
+    src_pos: usize,
+    dec_pos: usize,
+    starts: &[(usize, usize)],
+    ends: &[(usize, usize)],
+    start_cursor: &mut usize,
+    end_cursor: &mut usize,
+    out_starts: &mut Vec<(usize, usize)>,
+    out_ends: &mut Vec<(usize, usize)>,
+) {
+    while *start_cursor < starts.len() && starts[*start_cursor].0 < src_pos {
+        *start_cursor += 1;
+    }
+    while *start_cursor < starts.len() && starts[*start_cursor].0 == src_pos {
+        out_starts.push((starts[*start_cursor].1, dec_pos));
+        *start_cursor += 1;
+    }
+    while *end_cursor < ends.len() && ends[*end_cursor].0 < src_pos {
+        *end_cursor += 1;
+    }
+    while *end_cursor < ends.len() && ends[*end_cursor].0 == src_pos {
+        out_ends.push((ends[*end_cursor].1, dec_pos));
+        *end_cursor += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_decode_line(
+    line_src: &str,
+    line_base: usize,
+    content_end: usize,
+    cut: usize,
+    first_char_literal: bool,
+    has_line_ending: bool,
+    line_ends_with_lf: bool,
+    expected_eol: u8,
+    decoded: &str,
+    dec_start: usize,
+    starts: &[(usize, usize)],
+    ends: &[(usize, usize)],
+    mut start_cursor: usize,
+    mut end_cursor: usize,
+) -> Option<LineMatch> {
+    let mut rel = cut;
+    let mut dec = dec_start;
+    let mut out_starts = Vec::new();
+    let mut out_ends = Vec::new();
+
+    while rel < content_end {
+        record_boundaries(
+            line_base + rel,
+            dec,
+            starts,
+            ends,
+            &mut start_cursor,
+            &mut end_cursor,
+            &mut out_starts,
+            &mut out_ends,
+        );
+
+        let s = &line_src[rel..content_end];
+        let d = decoded.get(dec..)?;
+
+        if !(rel == 0 && first_char_literal) {
+            // 1. CommonMark ASCII punctuation escape (`\<punct>` -> `<punct>`).
+            if s.as_bytes()[0] == b'\\'
+                && let Some(&next_b) = s.as_bytes().get(1)
+                && next_b.is_ascii_punctuation()
+            {
+                if d.as_bytes().first() != Some(&next_b) {
+                    return None;
+                }
+                rel += 2;
+                dec += 1;
+                continue;
+            }
+
+            // 2. CommonMark HTML character reference (`&amp;`, `&#123;`, etc.).
+            if s.as_bytes()[0] == b'&'
+                && let Some((ent_len, ent_dec)) = decode_markdown_entity(s)
+            {
+                if ent_dec == "\r" {
+                    let next_rel = rel + ent_len;
+                    if let Some((lf_len, lf_dec)) = decode_markdown_entity(&s[ent_len..])
+                        && lf_dec == "\n"
+                    {
+                        if d.as_bytes().first() != Some(&expected_eol) {
+                            return None;
+                        }
+                        rel = next_rel + lf_len;
+                        dec += 1;
+                        continue;
+                    }
+                    if next_rel == content_end && line_ends_with_lf {
+                        rel = next_rel;
+                        continue;
+                    }
+                    if d.as_bytes().first() != Some(&expected_eol) {
+                        return None;
+                    }
+                    rel = next_rel;
+                    dec += 1;
+                    continue;
+                }
+                if ent_dec == "\n" {
+                    if d.as_bytes().first() != Some(&expected_eol) {
+                        return None;
+                    }
+                    rel += ent_len;
+                    dec += 1;
+                    continue;
+                }
+                if !d.starts_with(&ent_dec) {
+                    return None;
+                }
+                rel += ent_len;
+                dec += ent_dec.len();
+                continue;
+            }
+        }
+
+        // 3. Literal UTF-8 character.
+        let src_ch = s.chars().next()?;
+        let dec_ch = d.chars().next()?;
+        if src_ch != dec_ch {
+            return None;
+        }
+        let ch_len = src_ch.len_utf8();
+        rel += ch_len;
+        dec += ch_len;
+    }
+
+    record_boundaries(
+        line_base + content_end,
+        dec,
+        starts,
+        ends,
+        &mut start_cursor,
+        &mut end_cursor,
+        &mut out_starts,
+        &mut out_ends,
+    );
+
+    if has_line_ending {
+        if decoded.as_bytes().get(dec) != Some(&expected_eol) {
+            return None;
+        }
+        Some(LineMatch {
+            next_dec: dec + 1,
+            next_start_cursor: start_cursor,
+            next_end_cursor: end_cursor,
+            starts: out_starts,
+            ends: out_ends,
+        })
+    } else if dec == decoded.len() {
+        Some(LineMatch {
+            next_dec: dec,
+            next_start_cursor: start_cursor,
+            next_end_cursor: end_cursor,
+            starts: out_starts,
+            ends: out_ends,
+        })
+    } else {
+        None
+    }
+}
+
+fn map_markdown_source_ranges_impl(
+    node_source: &str,
+    decoded: &str,
+    keeps_line_breaks: bool,
+    starts_with_escaped_punct: bool,
+    targets: &[Range<usize>],
+) -> Vec<Option<Range<usize>>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = vec![None; targets.len()];
+    if node_source == decoded {
+        for (idx, target) in targets.iter().enumerate() {
+            if target.start <= target.end
+                && target.end <= node_source.len()
+                && node_source.is_char_boundary(target.start)
+                && node_source.is_char_boundary(target.end)
+            {
+                out[idx] = Some(target.clone());
+            }
+        }
+        return out;
+    }
+
+    let mut starts: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    let mut ends: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+    for (idx, target) in targets.iter().enumerate() {
+        if target.start <= target.end
+            && target.end <= node_source.len()
+            && node_source.is_char_boundary(target.start)
+            && node_source.is_char_boundary(target.end)
+        {
+            starts.push((target.start, idx));
+            ends.push((target.end, idx));
+        }
+    }
+    if starts.is_empty() {
+        return out;
+    }
+    starts.sort_unstable_by_key(|&(pos, _)| pos);
+    ends.sort_unstable_by_key(|&(pos, _)| pos);
+
+    let mut mapped_starts: Vec<Option<usize>> = vec![None; targets.len()];
+    let mut mapped_ends: Vec<Option<usize>> = vec![None; targets.len()];
+    let mut start_cursor = 0usize;
+    let mut end_cursor = 0usize;
+    let mut src_idx = 0usize;
+    let mut dec_idx = 0usize;
+    let mut line_start = false;
+    let expected_eol = if keeps_line_breaks { b'\n' } else { b' ' };
+    let bytes = node_source.as_bytes();
+
+    loop {
+        let mut line_end = src_idx;
+        while line_end < bytes.len() && !matches!(bytes[line_end], b'\r' | b'\n') {
+            line_end += 1;
+        }
+        let has_line_ending = line_end < bytes.len();
+        let line_ends_with_lf = bytes.get(line_end) == Some(&b'\n');
+        let line_src = &node_source[src_idx..line_end];
+        let content_end = if has_line_ending {
+            line_src.trim_end_matches([' ', '\t']).len()
+        } else {
+            line_src.len()
+        };
+        let first_char_literal = src_idx == 0 && starts_with_escaped_punct;
+
+        let matched = if !line_start {
+            try_decode_line(
+                line_src,
+                src_idx,
+                content_end,
+                0,
+                first_char_literal,
+                has_line_ending,
+                line_ends_with_lf,
+                expected_eol,
+                decoded,
+                dec_idx,
+                &starts,
+                &ends,
+                start_cursor,
+                end_cursor,
+            )
+        } else {
+            let prefix_end = line_src[..content_end]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+                .count();
+            let cut1 = consume_continuation_prefix(&line_src[..content_end]);
+            let mut found = try_decode_line(
+                line_src,
+                src_idx,
+                content_end,
+                cut1,
+                false,
+                has_line_ending,
+                line_ends_with_lf,
+                expected_eol,
+                decoded,
+                dec_idx,
+                &starts,
+                &ends,
+                start_cursor,
+                end_cursor,
+            );
+            if found.is_none() && prefix_end != cut1 {
+                found = try_decode_line(
+                    line_src,
+                    src_idx,
+                    content_end,
+                    prefix_end,
+                    false,
+                    has_line_ending,
+                    line_ends_with_lf,
+                    expected_eol,
+                    decoded,
+                    dec_idx,
+                    &starts,
+                    &ends,
+                    start_cursor,
+                    end_cursor,
+                );
+            }
+            if found.is_none() && decoded.as_bytes().get(dec_idx) == Some(&b'>') {
+                let mut attempts = 0usize;
+                for cut in (0..prefix_end).rev() {
+                    if cut == cut1 || line_src.as_bytes()[cut] != b'>' {
+                        continue;
+                    }
+                    if !decoded[dec_idx..].starts_with(&line_src[cut..prefix_end]) {
+                        continue;
+                    }
+                    attempts += 1;
+                    if attempts > 16 {
+                        break;
+                    }
+                    found = try_decode_line(
+                        line_src,
+                        src_idx,
+                        content_end,
+                        cut,
+                        false,
+                        has_line_ending,
+                        line_ends_with_lf,
+                        expected_eol,
+                        decoded,
+                        dec_idx,
+                        &starts,
+                        &ends,
+                        start_cursor,
+                        end_cursor,
+                    );
+                    if found.is_some() {
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        let Some(line_match) = matched else {
+            return vec![None; targets.len()];
+        };
+        for (idx, pos) in line_match.starts {
+            mapped_starts[idx] = Some(pos);
+        }
+        for (idx, pos) in line_match.ends {
+            mapped_ends[idx] = Some(pos);
+        }
+        start_cursor = line_match.next_start_cursor;
+        end_cursor = line_match.next_end_cursor;
+        dec_idx = line_match.next_dec;
+
+        if !has_line_ending {
+            break;
+        }
+        src_idx = if bytes.get(line_end) == Some(&b'\r') && bytes.get(line_end + 1) == Some(&b'\n')
+        {
+            line_end + 2
+        } else {
+            line_end + 1
+        };
+        line_start = true;
+    }
+
+    for idx in 0..targets.len() {
+        if let (Some(start), Some(end)) = (mapped_starts[idx], mapped_ends[idx])
+            && start <= end
+            && end <= decoded.len()
+            && decoded.is_char_boundary(start)
+            && decoded.is_char_boundary(end)
+        {
+            out[idx] = Some(start..end);
+        }
+    }
+    out
 }
 
 /// A custom Markdown node produced by [`MarkdownExtensions`].

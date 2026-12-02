@@ -34,28 +34,38 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         text: &str,
         cx: &MarkdownParseContext<'_>,
     ) -> Vec<(Range<usize>, MarkdownNode)> {
-        let (Some(node_range), Some(node_source)) = (cx.text_range(), cx.text_source()) else {
+        let Some(node_range) = cx.text_range() else {
             return Vec::new();
         };
-        let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::new();
+        let start_idx = self
+            .spans
+            .partition_point(|(span, _)| span.end <= node_range.start);
+        let mut targets: Vec<Range<usize>> = Vec::new();
+        let mut matched_mentions: Vec<&RenderedMention> = Vec::new();
 
-        for (span, rendered) in &self.spans {
-            if span.end <= node_range.start {
-                continue;
-            }
+        for (span, rendered) in &self.spans[start_idx..] {
             if span.start >= node_range.end {
                 break;
             }
             if span.start < node_range.start || span.end > node_range.end {
                 continue;
             }
-            let rel_target = (span.start - node_range.start)..(span.end - node_range.start);
-            if let Some(mapped) = map_markdown_source_range(node_source, text, rel_target) {
+            targets.push(span.clone());
+            matched_mentions.push(rendered);
+        }
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let mapped = cx.map_text_source_ranges(text, &targets);
+        let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::with_capacity(targets.len());
+        for (mapped_range, rendered) in mapped.into_iter().zip(matched_mentions) {
+            if let Some(range) = mapped_range {
                 let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
                     .text(rendered.raw_token.clone())
                     .markdown(rendered.raw_token.clone())
                     .accessibility_label(rendered.accessible_label.clone());
-                out.push((mapped, node));
+                out.push((range, node));
             }
         }
         out

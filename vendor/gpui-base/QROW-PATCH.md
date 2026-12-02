@@ -185,10 +185,13 @@ as one unit.
   `src/text/node.rs`: `MarkdownPlugin::parse_inline_text` lets an inline plugin
   split plain-text runs (`mdast::Node::Text`) into custom inline
   `MarkdownNode`s while leaving inline code and code blocks untouched, omitting
-  `source_range` when Markdown decoding changed byte offsets. `Paragraph`'s
-  `selected_text` and `selected_source` preserve newline-only runs between
-  selected inline objects so drag-copying stacked chips keeps line breaks. Qrow
-  uses this path to render `@` references in sent assistant messages as inline
-  reference chips. The test
+  `source_range` when Markdown decoding changed byte offsets.
+  `MarkdownParseContext::map_text_source_ranges` maps raw Markdown byte ranges
+  into decoded `Node::Text` byte ranges in a single linear pass using
+  `markdown`'s exact CommonMark escape and HTML5 character-reference rules.
+  `Paragraph`'s `selected_text` and `selected_source` preserve newline-only runs
+  between selected inline objects so drag-copying stacked chips keeps line
+  breaks. Qrow uses this path to render `@` references in sent assistant
+  messages as inline reference chips. The test
   `inline_text_plugin_splits_plain_text_but_skips_code_spans` in
   `src/text/format/markdown.rs` checks the parser hook.

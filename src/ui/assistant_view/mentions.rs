@@ -617,152 +617,6 @@ pub(super) struct RenderedMentions {
     pub revision: u64,
 }
 
-/// Maps a UTF-8 byte range `target` inside raw Markdown `node_source` to the
-/// corresponding UTF-8 byte range inside the decoded/normalized `Node::Text`
-/// slice `decoded`. Returns `None` if decoding cannot be synchronized cleanly.
-pub(super) fn map_markdown_source_range(
-    node_source: &str,
-    decoded: &str,
-    target: Range<usize>,
-) -> Option<Range<usize>> {
-    if target.start > target.end
-        || target.end > node_source.len()
-        || !node_source.is_char_boundary(target.start)
-        || !node_source.is_char_boundary(target.end)
-    {
-        return None;
-    }
-    if node_source == decoded {
-        return Some(target);
-    }
-
-    const MAX_BRANCH_STATES: usize = 16_384;
-
-    let mut stack: Vec<(usize, usize, Option<usize>, bool)> = vec![(0, 0, None, false)];
-    let mut visited: std::collections::HashSet<(usize, usize, bool)> =
-        std::collections::HashSet::new();
-
-    while let Some((mut src_idx, mut dec_idx, mut mapped_start, mut line_start)) = stack.pop() {
-        while src_idx <= target.end {
-            if src_idx == target.start && mapped_start.is_none() {
-                mapped_start = Some(dec_idx);
-            }
-            if src_idx == target.end {
-                if let Some(start) = mapped_start
-                    && start <= dec_idx
-                    && dec_idx <= decoded.len()
-                    && decoded.is_char_boundary(start)
-                    && decoded.is_char_boundary(dec_idx)
-                {
-                    return Some(start..dec_idx);
-                }
-                break;
-            }
-
-            let Some(src_rest) = node_source.get(src_idx..) else {
-                break;
-            };
-            let Some(dec_rest) = decoded.get(dec_idx..) else {
-                break;
-            };
-            let (Some(src_ch), Some(dec_ch)) = (src_rest.chars().next(), dec_rest.chars().next())
-            else {
-                break;
-            };
-
-            // 0. Optional CommonMark continuation indentation or blockquote `>`
-            //    markers stripped after a newline in the decoded text node.
-            if line_start && src_idx < target.start && matches!(src_ch, ' ' | '\t' | '>') {
-                if src_ch != dec_ch {
-                    src_idx += 1;
-                    continue;
-                }
-                if visited.len() < MAX_BRANCH_STATES && visited.insert((src_idx, dec_idx, true)) {
-                    // Fallback branch: keep `src_ch` literally (`line_start = false`).
-                    stack.push((src_idx, dec_idx, mapped_start, false));
-                    // Primary branch: skip the continuation prefix character.
-                    src_idx += 1;
-                    continue;
-                }
-            }
-            line_start = false;
-
-            // 1. Line ending normalization (`\r\n`, `\r`, `\n` -> `\n` or `' '`).
-            if (src_rest.starts_with("\r\n") || matches!(src_ch, '\r' | '\n'))
-                && matches!(dec_ch, '\n' | ' ')
-            {
-                src_idx += if src_rest.starts_with("\r\n") { 2 } else { 1 };
-                dec_idx += 1;
-                line_start = true;
-                continue;
-            }
-
-            // 2. CommonMark ASCII punctuation escape (`\<punct>` -> `<punct>`).
-            if src_ch == '\\'
-                && let Some(next_src) = src_rest[1..].chars().next()
-                && next_src.is_ascii_punctuation()
-                && dec_ch == next_src
-            {
-                src_idx += 1 + next_src.len_utf8();
-                dec_idx += dec_ch.len_utf8();
-                continue;
-            }
-
-            // 3. HTML character reference (`&amp;`, `&#123;`, `&NotEqualTilde;`).
-            //    Iterative DFS with branch-point memoization: tries decoded
-            //    1-char, decoded 2-char, and literal `&` branches using heap
-            //    storage only so long entity runs never overflow worker stacks,
-            //    and plain 1:1 text never consumes branch states.
-            if src_ch == '&'
-                && let Some(semi) = src_rest[1..].find(';')
-                && semi > 0
-                && semi <= 32
-            {
-                let entity = &src_rest[..=semi + 1];
-                let valid_entity = entity[1..entity.len() - 1]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'#');
-                let after_entity = src_idx + entity.len();
-                if valid_entity
-                    && after_entity <= target.end
-                    && visited.len() < MAX_BRANCH_STATES
-                    && visited.insert((src_idx, dec_idx, false))
-                {
-                    let c1_len = dec_ch.len_utf8();
-                    // Push lower-priority branches first (LIFO):
-                    if dec_ch == '&' {
-                        stack.push((src_idx + 1, dec_idx + 1, mapped_start, false));
-                    }
-                    if let Some(c2) = decoded
-                        .get(dec_idx + c1_len..)
-                        .and_then(|s| s.chars().next())
-                    {
-                        stack.push((
-                            after_entity,
-                            dec_idx + c1_len + c2.len_utf8(),
-                            mapped_start,
-                            false,
-                        ));
-                    }
-                    // Primary branch: 1-scalar decoded entity — continue in place.
-                    src_idx = after_entity;
-                    dec_idx += c1_len;
-                    continue;
-                }
-            }
-
-            // 4. Ordinary 1:1 character match (consumes no branch states).
-            if src_ch == dec_ch {
-                src_idx += src_ch.len_utf8();
-                dec_idx += dec_ch.len_utf8();
-                continue;
-            }
-            break;
-        }
-    }
-    None
-}
-
 /// Whether `ch` may immediately precede `@` to start a mention token.
 fn is_allowed_before_mention(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ',' | ';' | '*' | '~')
@@ -1567,69 +1421,130 @@ mod tests {
         );
         // Exact source-to-decoded mapping never shifts onto an earlier escaped
         // mention or drops mentions followed by a colon after HTML entities.
+        let map_one_opts =
+            |src: &str, dec: &str, keeps_line_breaks: bool, escaped: bool, target: Range<usize>| {
+                gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                    src,
+                    dec,
+                    keeps_line_breaks,
+                    escaped,
+                    std::slice::from_ref(&target),
+                )
+                .into_iter()
+                .next()
+                .flatten()
+            };
+        let map_one = |src: &str, dec: &str, target: Range<usize>| {
+            map_one_opts(src, dec, true, false, target)
+        };
         let escaped_src = r"\@tab:Orders and @tab:Orders";
         let escaped_dec = "@tab:Orders and @tab:Orders";
-        assert_eq!(
-            map_markdown_source_range(escaped_src, escaped_dec, 17..28),
-            Some(16..27)
-        );
+        assert_eq!(map_one(escaped_src, escaped_dec, 17..28), Some(16..27));
         let entity_src = "See &amp; @tab:Orders:";
         let entity_dec = "See & @tab:Orders:";
-        assert_eq!(
-            map_markdown_source_range(entity_src, entity_dec, 10..21),
-            Some(6..17)
-        );
+        assert_eq!(map_one(entity_src, entity_dec, 10..21), Some(6..17));
         let quote_src = r#"Compare @tab:"Sales" yesterday" with @tab:"Sales\" yesterday""#;
         let quote_dec = r#"Compare @tab:"Sales" yesterday" with @tab:"Sales" yesterday""#;
         assert_eq!(
-            map_markdown_source_range(quote_src, quote_dec, 8..20),
-            Some(8..20)
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                quote_src,
+                quote_dec,
+                true,
+                false,
+                &[8..20, 37..61],
+            ),
+            vec![Some(8..20), Some(37..60)]
         );
-        assert_eq!(
-            map_markdown_source_range(quote_src, quote_dec, 37..61),
-            Some(37..60)
-        );
-        // Indented list continuations, blockquote markers, `&amp;amp;`, and
-        // adjacent two-scalar HTML entities all synchronize cleanly.
+        // Indented list continuations, blockquote markers, deeply nested list
+        // + blockquote continuations, `&amp;amp;`, and two-scalar entities all
+        // synchronize in one linear pass without entity guessing.
         let list_src = "See this\n  @tab:Orders";
         let list_dec = "See this\n@tab:Orders";
-        assert_eq!(
-            map_markdown_source_range(list_src, list_dec, 11..22),
-            Some(9..20)
-        );
+        assert_eq!(map_one(list_src, list_dec, 11..22), Some(9..20));
         let bq_src = "See this\n> @tab:Orders";
         let bq_dec = "See this\n@tab:Orders";
+        assert_eq!(map_one(bq_src, bq_dec, 11..22), Some(9..20));
+        let nested_bq_src = "See this\n      > @tab:Orders";
+        let nested_bq_dec = "See this\n@tab:Orders";
+        assert_eq!(map_one(nested_bq_src, nested_bq_dec, 17..28), Some(9..20));
+        let trailing_ws_src = "See this \n  @tab:Orders";
+        let trailing_ws_dec = "See this @tab:Orders";
         assert_eq!(
-            map_markdown_source_range(bq_src, bq_dec, 11..22),
+            map_one_opts(trailing_ws_src, trailing_ws_dec, false, false, 12..23),
             Some(9..20)
         );
         let nested_entity_src = "See &amp;amp; @tab:Orders";
         let nested_entity_dec = "See &amp; @tab:Orders";
         assert_eq!(
-            map_markdown_source_range(nested_entity_src, nested_entity_dec, 14..25),
+            map_one(nested_entity_src, nested_entity_dec, 14..25),
             Some(10..21)
         );
-        let two_scalar_src = "&NotEqualTilde;&NotEqualTilde; @tab:Orders";
-        let two_scalar_dec = "\u{2242}\u{0338}\u{2242}\u{0338} @tab:Orders";
-        let expected_start = "\u{2242}\u{0338}\u{2242}\u{0338} ".len();
+        // Long two-scalar entity runs (`&NotEqualTilde;` x 181) map deterministically.
+        let two_scalar_src = format!("{} @tab:Orders", "&NotEqualTilde;".repeat(181));
+        let two_scalar_dec = format!("{} @tab:Orders", "\u{2242}\u{0338}".repeat(181));
+        let two_scalar_start = two_scalar_src.len() - 11;
         assert_eq!(
-            map_markdown_source_range(two_scalar_src, two_scalar_dec, 31..42),
-            Some(expected_start..expected_start + 11)
+            map_one(
+                &two_scalar_src,
+                &two_scalar_dec,
+                two_scalar_start..two_scalar_src.len()
+            ),
+            Some(906..917)
+        );
+        // Entity-encoded lookalike never steals a chip from the literal mention.
+        let lookalike_src = format!(
+            "{}&#32;&#64;&#116;&#97;&#98;&#58;&#79;&#114;&#100;&#101;&#114;&#115; @tab:Orders",
+            "&fjlig;".repeat(12)
+        );
+        let lookalike_dec = format!("{} @tab:Orders @tab:Orders", "fj".repeat(12));
+        let lookalike_start = lookalike_src.len() - 11;
+        assert_eq!(
+            map_one(
+                &lookalike_src,
+                &lookalike_dec,
+                lookalike_start..lookalike_src.len()
+            ),
+            Some(37..48)
+        );
+        // Large bare `&` run + 1,000 mentions maps in one linear O(N + M) pass.
+        let mut torture_src = format!("&amp; {}{}", "a".repeat(4_100), "&".repeat(45_000));
+        let mut torture_dec = format!("& {}{}", "a".repeat(4_100), "&".repeat(45_000));
+        let mut torture_targets = Vec::with_capacity(1_000);
+        let mut expected_ranges = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            torture_src.push(' ');
+            let s_start = torture_src.len();
+            torture_src.push_str("@tab:Orders");
+            torture_targets.push(s_start..torture_src.len());
+            torture_dec.push(' ');
+            let d_start = torture_dec.len();
+            torture_dec.push_str("@tab:Orders");
+            expected_ranges.push(Some(d_start..torture_dec.len()));
+        }
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                &torture_src,
+                &torture_dec,
+                true,
+                false,
+                &torture_targets,
+            ),
+            expected_ranges
         );
         // Large entity runs (3,000 `&amp;`) and long ordinary prose (5,000+ chars
-        // after an entity) both map iteratively without stack overflow or dropping chips.
+        // after an entity) map linearly without stack overflow or dropping chips.
         let many_src = format!("{} @tab:Orders", "&amp;".repeat(3_000));
         let many_dec = format!("{} @tab:Orders", "&".repeat(3_000));
         let many_start = many_src.len() - 11;
         assert_eq!(
-            map_markdown_source_range(&many_src, &many_dec, many_start..many_src.len()),
+            map_one(&many_src, &many_dec, many_start..many_src.len()),
             Some(3_001..3_012)
         );
         let long_prose_src = format!("&amp;{} @tab:Orders", "a".repeat(5_000));
         let long_prose_dec = format!("&{} @tab:Orders", "a".repeat(5_000));
         let long_start = long_prose_src.len() - 11;
         assert_eq!(
-            map_markdown_source_range(
+            map_one(
                 &long_prose_src,
                 &long_prose_dec,
                 long_start..long_prose_src.len()
@@ -1638,9 +1553,31 @@ mod tests {
         );
         let bq_gt_src = "See this\n> &gt; @tab:Orders";
         let bq_gt_dec = "See this\n> @tab:Orders";
+        assert_eq!(map_one(bq_gt_src, bq_gt_dec, 16..27), Some(11..22));
+        // Leading already-escaped punctuation (`\&amp; &lt; @tab:Orders` and
+        // `\\&amp; @tab:Orders`) where `markdown-rs` starts `Node::Text` after `\`.
         assert_eq!(
-            map_markdown_source_range(bq_gt_src, bq_gt_dec, 16..27),
-            Some(11..22)
+            map_one_opts(
+                "&amp; &lt; @tab:Orders",
+                "&amp; < @tab:Orders",
+                true,
+                true,
+                11..22
+            ),
+            Some(8..19)
+        );
+        assert_eq!(
+            map_one_opts(r"\&amp; @tab:Orders", r"\& @tab:Orders", true, true, 7..18),
+            Some(3..14)
+        );
+        // Entity CR/LF combinations (`&#13;&#10;` and `&#13;\n`).
+        assert_eq!(
+            map_one("a&#13;&#10;@tab:Orders", "a\n@tab:Orders", 11..22),
+            Some(2..13)
+        );
+        assert_eq!(
+            map_one("a&#13;\n  @tab:Orders", "a\n@tab:Orders", 9..20),
+            Some(2..13)
         );
         // Escaped opening tilde (`\~@tab:Orders~`) keeps the literal trailing `~`.
         assert_eq!(
