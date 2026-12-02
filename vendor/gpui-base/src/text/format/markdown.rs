@@ -230,6 +230,7 @@ fn parse_paragraph(
                 text = normalized;
                 paragraph.push_str(&text);
             } else {
+                let exact_source = parse_cx.node_source(node) == Some(normalized.as_str());
                 let mut cursor = 0;
                 for (range, mut custom) in splits {
                     if range.start > cursor {
@@ -238,10 +239,12 @@ fn parse_paragraph(
                         text.push_str(plain);
                     }
                     let slice = &normalized[range.clone()];
-                    let custom_span = span.map(|s| Span {
-                        start: s.start + range.start,
-                        end: (s.start + range.end).min(s.end),
-                    });
+                    let custom_span = exact_source.then(|| {
+                        span.map(|s| Span {
+                            start: s.start + range.start,
+                            end: s.start + range.end,
+                        })
+                    }).flatten();
                     custom.set_span(custom_span);
                     let custom = custom.with_inline_source(slice);
                     text.push_str(custom.as_text());
@@ -1162,5 +1165,19 @@ mod tests {
                 .any(|node| node.custom.is_none() && node.text == "@raw"),
             "inline code must not be split by inline text plugins"
         );
+
+        // Decoded entities change byte lengths relative to raw Markdown source;
+        // `source_range` must be omitted rather than pointing mid-UTF-8.
+        let decoded = parse("&amp; 😀 @orders", &mut cx).unwrap();
+        let BlockNode::Paragraph(decoded_p) = &decoded.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let decoded_node = decoded_p
+            .children
+            .iter()
+            .find_map(|node| node.custom.as_ref())
+            .expect("expected decoded custom node");
+        assert_eq!(decoded_node.as_text(), "@orders");
+        assert_eq!(decoded_node.source_range(), None);
     }
 }

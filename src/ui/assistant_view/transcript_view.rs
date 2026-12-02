@@ -11,6 +11,7 @@ const MENTION_NODE_NAME: &str = "qrow-mention";
 
 struct MentionMarkdownPlugin {
     mentions: HashMap<String, RenderedMention>,
+    decoded_aliases: Vec<(String, RenderedMention)>,
     max_chip_width: Pixels,
 }
 
@@ -32,18 +33,46 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         text: &str,
         _cx: &MarkdownParseContext<'_>,
     ) -> Vec<(Range<usize>, MarkdownNode)> {
-        parse_inline_mentions(text)
-            .into_iter()
-            .filter_map(|span| {
-                let rendered = self.mentions.get(&span.raw_token)?.clone();
-                let accessible = rendered.accessible_label.clone();
-                let node = MarkdownNode::new(MENTION_NODE_NAME, rendered)
-                    .text(span.raw_token.clone())
-                    .markdown(span.raw_token)
-                    .accessibility_label(accessible);
-                Some((span.range, node))
-            })
-            .collect()
+        let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::new();
+        for (alias, rendered) in &self.decoded_aliases {
+            if alias.is_empty() {
+                continue;
+            }
+            let mut search_from = 0;
+            while let Some(rel) = text[search_from..].find(alias.as_str()) {
+                let start = search_from + rel;
+                let end = start + alias.len();
+                let valid_before = text[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(is_allowed_before_mention);
+                let valid_after = text[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(is_allowed_after_mention_alias);
+                if valid_before && valid_after {
+                    let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
+                        .text(rendered.raw_token.clone())
+                        .markdown(rendered.raw_token.clone())
+                        .accessibility_label(rendered.accessible_label.clone());
+                    out.push((start..end, node));
+                    search_from = end;
+                } else {
+                    search_from = start + 1;
+                }
+            }
+        }
+        for span in parse_inline_mentions(text) {
+            let Some(rendered) = self.mentions.get(&span.raw_token).cloned() else {
+                continue;
+            };
+            let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
+                .text(rendered.raw_token.clone())
+                .markdown(rendered.raw_token)
+                .accessibility_label(rendered.accessible_label);
+            out.push((span.range, node));
+        }
+        out
     }
 
     fn render_inline(
@@ -56,6 +85,12 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         let rendered = node.data::<RenderedMention>()?;
         let tokens = cx.theme().semantic_tokens();
         let is_dark = cx.theme().is_dark();
+
+        let label = rendered.label.replace(['\r', '\n'], " ");
+        let detail = rendered
+            .detail
+            .as_deref()
+            .map(|detail| detail.replace(['\r', '\n'], " "));
 
         let chip_font_size = (context.font_size() * 0.93).max(px(11.));
         let icon_size = (chip_font_size * 0.95).round();
@@ -74,14 +109,14 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         let label_width = window
             .text_system()
             .shape_line(
-                rendered.label.clone().into(),
+                label.clone().into(),
                 chip_font_size,
-                &[label_style.to_run(rendered.label.len())],
+                &[label_style.to_run(label.len())],
                 None,
             )
             .width;
         let detail_max_width = (self.max_chip_width * 0.42).min(px(140.));
-        let (detail_width, detail_truncated) = match &rendered.detail {
+        let (detail_width, detail_truncated) = match &detail {
             Some(detail) => {
                 let mut detail_style = context.text_style().clone();
                 detail_style.font_weight = FontWeight::NORMAL;
@@ -101,7 +136,7 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         let chrome = px(14.)
             + icon_size
             + px(4.)
-            + if rendered.detail.is_some() {
+            + if detail.is_some() {
                 px(16.)
             } else {
                 Pixels::ZERO
@@ -118,7 +153,17 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             .border
             .opacity(if is_dark { 0.7 } else { 0.85 });
 
-        let chip_id = node.source_range().map_or(0, |range| range.start);
+        let chip_id = node.source_range().map_or_else(
+            || {
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for &byte in node.as_text().as_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                hash as usize
+            },
+            |range| range.start,
+        );
         let tooltip_text: SharedString = rendered.accessible_label.clone().into();
         let chip = h_flex()
             .id(SharedString::from(format!(
@@ -152,9 +197,9 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.colors.foreground)
-                    .child(rendered.label.clone()),
+                    .child(label),
             )
-            .when_some(rendered.detail.clone(), |chip, detail| {
+            .when_some(detail, |chip, detail| {
                 chip.child(
                     div()
                         .flex_shrink_0()
@@ -405,12 +450,22 @@ fn message_entry(
                 .upgrade()
                 .and_then(|pane| pane.read(cx).layout_width)
                 .unwrap_or_else(|| qrow.assistant_width(window.viewport_size().width));
-            let max_chip_width = ((pane_width - qrow.ui_px(120.)) * 0.72)
-                .max(qrow.ui_px(160.))
-                .min(qrow.ui_px(480.));
+            let narrow = pane_width < qrow.ui_px(600.);
+            let thread_list_width = pane
+                .upgrade()
+                .filter(|pane| {
+                    !narrow && show_thread_list(narrow, pane.read(cx).thread_list_override)
+                })
+                .map_or(Pixels::ZERO, |_| qrow.ui_px(230.));
+            let transcript_width = (pane_width - thread_list_width).max(qrow.ui_px(220.));
+            let bubble_inner_width = ((transcript_width - qrow.ui_px(102.)) * 0.8
+                - qrow.ui_px(24.))
+            .max(qrow.ui_px(120.));
+            let max_chip_width = bubble_inner_width.min(qrow.ui_px(480.));
             extensions = extensions
                 .plugin(MentionMarkdownPlugin {
                     mentions: rendered_mentions.items,
+                    decoded_aliases: rendered_mentions.decoded_aliases,
                     max_chip_width,
                 })
                 .parser_revision(rendered_mentions.revision);

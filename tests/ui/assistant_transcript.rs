@@ -1200,19 +1200,24 @@ fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
     let mut spire_tab = SavedTab::new(1, Some(spire_dev.id));
     spire_tab.title = "Query 1".into();
     spire_tab.sql = "SELECT 42".into();
+    let mut quoted_tab = SavedTab::new(2, Some(warehouse.id));
+    quoted_tab.title = "Sales \"East\"".into();
+    quoted_tab.sql = "SELECT 99".into();
 
     let workspace = codex.workspace(Workspace {
         profiles: vec![warehouse, spire_dev],
-        tabs: vec![wh_tab, spire_tab],
+        tabs: vec![wh_tab, spire_tab, quoted_tab],
         ..Workspace::default()
     });
     let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
     app.open_assistant(cx);
 
-    // Pick cross-connection tab `Query 1` on `spire (dev)` and table `public.orders`,
-    // plus keep plain `@alex` and inline code `` `@public.orders` `` in the same message.
+    // Pick cross-connection tab `Query 1` on `spire (dev)` and escaped-quote tab
+    // `Sales "East"`, plus manually reference `@public.orders`, bold `**@tab:"Query 1"**`,
+    // unresolved `@tab:Missing`/`@alex`, and inline code `` `@public.orders` ``.
     app.type_message(cx, "Compare @tab:");
     app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "down");
     app.press(cx, "down");
     app.press(cx, "enter");
     app.wait_until(
@@ -1225,9 +1230,23 @@ fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
         },
     );
     app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, " and @tab:Sales", cx);
+    });
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "escaped-quote tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::assistant::composer_text(window).as_deref()
+                == Some("Compare @tab:\"Query 1 (spire (dev))\" and @tab:\"Sales \\\"East\\\"\"")
+        },
+    );
+    app.update(cx, |window, cx| {
         gpui_kit::test::TestWindowExt::input(
             window,
-            " with @public.orders, ping @alex, keep `@public.orders` literal",
+            " with @public.orders, ping @alex, ignore @tab:Missing and `@public.orders`",
             cx,
         );
     });
@@ -1260,6 +1279,7 @@ fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
             labels
                 == vec![
                     "Query 1 · spire (dev)".to_owned(),
+                    "Sales \"East\"".to_owned(),
                     "public.orders".to_owned(),
                 ]
         },
@@ -1288,7 +1308,7 @@ fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
             .and_then(|item| item.text())
             .as_deref(),
         Some(
-            "Compare @tab:\"Query 1 (spire (dev))\" with @public.orders, ping @alex, keep `@public.orders` literal"
+            "Compare @tab:\"Query 1 (spire (dev))\" and @tab:\"Sales \\\"East\\\"\" with @public.orders, ping @alex, ignore @tab:Missing and `@public.orders`"
         )
     );
 }

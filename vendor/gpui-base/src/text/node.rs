@@ -1084,25 +1084,52 @@ impl Paragraph {
 
     pub(super) fn selected_text(&self) -> String {
         let mut text = String::new();
+        let mut pending_breaks = String::new();
 
         for c in self.children.iter() {
             let Ok(state) = c.state.lock() else {
                 continue;
             };
             if let Some(selection) = &state.selection {
-                text.push_str(&state.text[selection.start..selection.end]);
-            }
-            if let Some(custom) = &c.custom
-                && c.custom_selection.lock().is_ok_and(|selected| *selected)
+                let slice = &state.text[selection.start..selection.end];
+                if !slice.is_empty() {
+                    if !text.is_empty() && !pending_breaks.is_empty() {
+                        text.push_str(&pending_breaks);
+                    }
+                    pending_breaks.clear();
+                    text.push_str(slice);
+                }
+            } else if !text.is_empty()
+                && !state.text.is_empty()
+                && state.text.chars().all(|ch| ch == '\n')
             {
-                text.push_str(custom.as_text());
+                pending_breaks.push_str(&state.text);
+            } else if !state.text.is_empty() {
+                pending_breaks.clear();
+            }
+            if let Some(custom) = &c.custom {
+                if c.custom_selection.lock().is_ok_and(|selected| *selected) {
+                    if !text.is_empty() && !pending_breaks.is_empty() {
+                        text.push_str(&pending_breaks);
+                    }
+                    pending_breaks.clear();
+                    text.push_str(custom.as_text());
+                } else {
+                    pending_breaks.clear();
+                }
             }
         }
 
         if let Ok(state) = self.state.lock()
             && let Some(selection) = &state.selection
         {
-            text.push_str(&state.text[selection.start..selection.end]);
+            let slice = &state.text[selection.start..selection.end];
+            if !slice.is_empty() {
+                if !text.is_empty() && !pending_breaks.is_empty() {
+                    text.push_str(&pending_breaks);
+                }
+                text.push_str(slice);
+            }
         }
 
         text
@@ -1130,22 +1157,42 @@ impl Paragraph {
     pub(super) fn selected_source(&self) -> String {
         let mut source = MarkdownSource::default();
         let mut pending_images: Vec<String> = Vec::new();
+        let mut pending_breaks = String::new();
         let mut run: Vec<(usize, &InlineNode)> = Vec::new();
         let mut offset = 0;
         let mut enters_image = true;
 
         for child in self.children.iter() {
             if child.custom.is_some() {
+                let run_breaks_only = !run.is_empty()
+                    && run
+                        .iter()
+                        .all(|(_, node)| node.text.chars().all(|ch| ch == '\n'));
                 let selected = emit_run(&child.state, &run, &mut pending_images, &mut source);
+                if selected.emitted {
+                    pending_breaks.clear();
+                } else if run_breaks_only && !source.is_empty() {
+                    for (_, node) in &run {
+                        pending_breaks.push_str(&node.text);
+                    }
+                } else if !run.is_empty() {
+                    pending_breaks.clear();
+                }
                 let object_selected = child
                     .custom_selection
                     .lock()
                     .is_ok_and(|selected| *selected);
                 if object_selected {
+                    if !source.is_empty() && !pending_breaks.is_empty() {
+                        source.push_str(&pending_breaks);
+                    }
+                    pending_breaks.clear();
                     if run.is_empty() || (selected.emitted && selected.at_end) {
                         source.push_str(&pending_images.join(""));
                     }
                     source.push_object(child);
+                } else {
+                    pending_breaks.clear();
                 }
                 pending_images.clear();
                 enters_image = object_selected;
@@ -1162,6 +1209,7 @@ impl Paragraph {
             // The run before an image is stored in that image's own state.
             let run_before = !run.is_empty();
             let selected = emit_run(&child.state, &run, &mut pending_images, &mut source);
+            pending_breaks.clear();
             if run_before {
                 enters_image = selected.emitted && selected.at_end;
             }
