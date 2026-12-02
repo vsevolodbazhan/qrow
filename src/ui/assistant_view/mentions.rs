@@ -148,7 +148,7 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
             at_index = Some(idx);
             break;
         }
-        if ch.is_whitespace() || ch == '"' {
+        if is_mention_terminator(ch) {
             return None;
         }
     }
@@ -500,18 +500,18 @@ pub(super) fn mention_candidates(
         }
     }
 
-    // Reserve slots for matching open tabs so large catalogs never push
-    // matching query tab references out of the capped list.
+    // Reserve up to half the slots for matching open tabs so large catalogs
+    // never push matching query tabs out of the list, then let any remaining
+    // tabs and tables compete fairly by match score for the rest of the cap.
     tab_ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    table_ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
     let reserved_tabs = tab_ranked.len().min(MAX_MENTION_CANDIDATES / 2);
-    let table_cap = MAX_MENTION_CANDIDATES.saturating_sub(reserved_tabs);
-    table_ranked.truncate(table_cap);
-    let tab_cap = MAX_MENTION_CANDIDATES.saturating_sub(table_ranked.len());
-    tab_ranked.truncate(tab_cap);
+    let mut overflow = tab_ranked.split_off(reserved_tabs);
+    overflow.extend(table_ranked);
+    overflow.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    overflow.truncate(MAX_MENTION_CANDIDATES.saturating_sub(tab_ranked.len()));
 
     let mut ranked = tab_ranked;
-    ranked.extend(table_ranked);
+    ranked.extend(overflow);
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     ranked.into_iter().map(|(_, _, _, item)| item).collect()
 }
@@ -961,8 +961,9 @@ mod tests {
                 query: String::new(),
             })
         );
-        // Trailing space closes the active mention.
+        // Trailing space or terminator punctuation closes the active mention.
         assert_eq!(active_mention_query("@public.orders ", 15), None);
+        assert_eq!(active_mention_query("@public.orders?", 15), None);
         // Email address does not trigger a mention popup.
         assert_eq!(active_mention_query("user@example.com", 16), None);
         // Mid-token caret filters by prefix up to caret but replaces the whole token.
