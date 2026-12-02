@@ -34,6 +34,16 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
         _cx: &MarkdownParseContext<'_>,
     ) -> Vec<(Range<usize>, MarkdownNode)> {
         let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::new();
+        for span in parse_inline_mentions(text) {
+            let Some(rendered) = self.mentions.get(&span.raw_token).cloned() else {
+                continue;
+            };
+            let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
+                .text(rendered.raw_token.clone())
+                .markdown(rendered.raw_token)
+                .accessibility_label(rendered.accessible_label);
+            out.push((span.range, node));
+        }
         for (alias, rendered) in &self.decoded_aliases {
             if alias.is_empty() {
                 continue;
@@ -50,7 +60,10 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
                     .chars()
                     .next()
                     .is_none_or(is_allowed_after_mention_alias);
-                if valid_before && valid_after {
+                let overlaps = out
+                    .iter()
+                    .any(|(existing, _)| start < existing.end && existing.start < end);
+                if valid_before && valid_after && !overlaps {
                     let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
                         .text(rendered.raw_token.clone())
                         .markdown(rendered.raw_token.clone())
@@ -61,16 +74,6 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
                     search_from = start + 1;
                 }
             }
-        }
-        for span in parse_inline_mentions(text) {
-            let Some(rendered) = self.mentions.get(&span.raw_token).cloned() else {
-                continue;
-            };
-            let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
-                .text(rendered.raw_token.clone())
-                .markdown(rendered.raw_token)
-                .accessibility_label(rendered.accessible_label);
-            out.push((span.range, node));
         }
         out
     }

@@ -239,12 +239,14 @@ fn parse_paragraph(
                         text.push_str(plain);
                     }
                     let slice = &normalized[range.clone()];
-                    let custom_span = exact_source.then(|| {
-                        span.map(|s| Span {
-                            start: s.start + range.start,
-                            end: s.start + range.end,
+                    let custom_span = exact_source
+                        .then(|| {
+                            span.map(|s| Span {
+                                start: s.start + range.start,
+                                end: s.start + range.end,
+                            })
                         })
-                    }).flatten();
+                        .flatten();
                     custom.set_span(custom_span);
                     let custom = custom.with_inline_source(slice);
                     text.push_str(custom.as_text());

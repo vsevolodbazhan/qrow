@@ -97,7 +97,11 @@ impl ComposerMention {
 /// Characters that terminate an unquoted `@` mention token (or must follow a
 /// closing quote of a quoted mention token).
 fn is_mention_terminator(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '"' | ')' | ']' | '}' | ',' | ';' | '?' | '!')
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | ')' | ']' | '}' | ',' | ';' | '?' | '!' | '*' | '~'
+        )
 }
 
 /// Whether `value` must be double-quoted inside an `@` mention token so
@@ -112,16 +116,17 @@ fn needs_quoting(value: &str) -> bool {
 
 /// Consumes a double-quoted segment starting at `quoted_slice[0] == '"'`,
 /// returning `(unescaped_value, total_consumed_bytes, valid_boundary)`.
-/// When a closing `"` exists but is followed by a non-terminator suffix,
-/// `valid_boundary` is `false` so callers can skip past the closing quote
-/// without re-scanning text inside the rejected title.
+/// When a closing `"` exists but is followed by a non-terminator suffix, or
+/// when a line break interrupts the quoted span before a closing `"`,
+/// `valid_boundary` is `false` so callers skip past the rejected span without
+/// re-scanning `@...` text inside it.
 fn scan_quoted_segment(slice: &str) -> Option<(String, usize, bool)> {
     let inner = slice.strip_prefix('"')?;
     let mut value = String::new();
     let mut escaped = false;
     for (idx, ch) in inner.char_indices() {
         if matches!(ch, '\n' | '\r') {
-            return None;
+            return Some((String::new(), 1 + idx, false));
         }
         if escaped {
             value.push(ch);
@@ -159,8 +164,7 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
     let at = at_index?;
     if at > 0 {
         let prev = prefix[..at].chars().next_back()?;
-        let allowed_before = prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | ',' | ';');
-        if !allowed_before {
+        if !is_allowed_before_mention(prev) {
             return None;
         }
     }
@@ -580,7 +584,7 @@ fn unescape_commonmark_punctuation(raw: &str) -> String {
 
 /// Whether `ch` may immediately precede `@` to start a mention token.
 pub(super) fn is_allowed_before_mention(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ',' | ';')
+    ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ',' | ';' | '*' | '~')
 }
 
 /// Whether `ch` may immediately follow a matched decoded mention alias.
@@ -599,8 +603,7 @@ pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
         }
         if i > 0 {
             let prev = text[..i].chars().next_back();
-            let allowed = prev
-                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ',' | ';'));
+            let allowed = prev.is_none_or(is_allowed_before_mention);
             if !allowed {
                 i += 1;
                 continue;
@@ -788,29 +791,30 @@ pub(super) fn resolve_rendered_mentions(
     });
     let mut tab_entries: Option<Vec<TabMentionEntry>> = None;
 
-    let mut items: HashMap<String, RenderedMention> = HashMap::new();
-    // 1. Include recorded popup picks present in the message text (including
-    //    inside Markdown emphasis like `**@tab:Orders**` where `*` precedes `@`).
-    for mention in entry.mentions().iter().rev() {
-        if items.contains_key(&mention.token) || !text.contains(&mention.token) {
-            continue;
-        }
-        let parsed_tab_raw = parse_inline_mentions(&mention.token)
-            .into_iter()
-            .next()
-            .and_then(|span| match span.token {
-                ParsedToken::Tab(raw) => Some(raw),
-                _ => None,
-            });
-        let rendered =
-            rendered_from_recorded(qrow, current_profile_id, mention, parsed_tab_raw.as_deref());
-        items.insert(mention.token.clone(), rendered);
+    let parsed_spans = parse_inline_mentions(text);
+    if parsed_spans.is_empty() {
+        return RenderedMentions::default();
     }
 
-    // 2. Resolve manually typed `@...` spans against live workspace state.
-    //    Unresolved tokens (for example `@alex` or `@tab:Missing`) stay plain text.
-    for span in parse_inline_mentions(text) {
+    let mut items: HashMap<String, RenderedMention> = HashMap::new();
+    // Drive rendering from the exact same `parse_inline_mentions` spans as the
+    // send path so chips never misrepresent what context the assistant received.
+    for span in parsed_spans {
         if items.contains_key(&span.raw_token) {
+            continue;
+        }
+        if let Some(mention) = entry
+            .mentions()
+            .iter()
+            .rfind(|mention| mention.token == span.raw_token)
+        {
+            let parsed_tab_raw = match &span.token {
+                ParsedToken::Tab(raw) => Some(raw.as_str()),
+                _ => None,
+            };
+            let rendered =
+                rendered_from_recorded(qrow, current_profile_id, mention, parsed_tab_raw);
+            items.insert(span.raw_token, rendered);
             continue;
         }
         let resolved = match span.token {
@@ -864,11 +868,21 @@ pub(super) fn resolve_rendered_mentions(
         return RenderedMentions::default();
     }
 
+    // Only emit a decoded alias when its CommonMark-unescaped spelling is unique
+    // and does not collide with another literal token in the same message.
+    let mut decoded_counts: HashMap<String, usize> = HashMap::new();
+    for rendered in items.values() {
+        let decoded = unescape_commonmark_punctuation(&rendered.raw_token);
+        *decoded_counts.entry(decoded).or_default() += 1;
+    }
     let mut decoded_aliases: Vec<(String, RenderedMention)> = items
         .values()
         .filter_map(|rendered| {
             let decoded = unescape_commonmark_punctuation(&rendered.raw_token);
-            (decoded != rendered.raw_token).then(|| (decoded, rendered.clone()))
+            let unique = decoded != rendered.raw_token
+                && !items.contains_key(&decoded)
+                && decoded_counts.get(&decoded).copied().unwrap_or(0) == 1;
+            unique.then(|| (decoded, rendered.clone()))
         })
         .collect();
     decoded_aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
@@ -1314,8 +1328,26 @@ mod tests {
                 token: ParsedToken::Tab("Sales?".into()),
             }]
         );
-        // Quoted tokens must not span newlines.
+        // Quoted tokens must not span newlines, and inner `@...` text inside a
+        // rejected multiline quote must not be re-scanned as a separate mention.
         assert!(parse_inline_mentions("Check @tab:\"Line1\nLine2\" please").is_empty());
+        assert!(parse_inline_mentions("Check @tab:\"Draft @public.orders\ncontinued\"").is_empty());
+        // Markdown emphasis boundaries (`**...**`) work in both send and render paths.
+        assert_eq!(
+            parse_inline_mentions("Check **@tab:Orders** and ~~@public.orders~~."),
+            vec![
+                ParsedSpan {
+                    range: 8..19,
+                    raw_token: "@tab:Orders".into(),
+                    token: ParsedToken::Tab("Orders".into()),
+                },
+                ParsedSpan {
+                    range: 28..42,
+                    raw_token: "@public.orders".into(),
+                    token: ParsedToken::Table("public.orders".into()),
+                },
+            ]
+        );
         assert_eq!(
             unescape_commonmark_punctuation(r#"@tab:"Sales \"East\"""#),
             r#"@tab:"Sales "East"""#
