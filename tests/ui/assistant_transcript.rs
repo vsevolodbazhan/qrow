@@ -1044,31 +1044,52 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
         app.wait_idle(cx);
     }
 
-    // 1. Typing `@tab:` on Warehouse suggests only Warehouse's "Query 1" and inserts
-    // clean `@tab:"Query 1"` with NO `#hex` suffix.
-    app.type_message(cx, "Report mentioned items @tab:");
+    // 1. Typing `@` surfaces open query tabs FIRST (current connection first,
+    // then other connections with connection name) ahead of catalog tables.
+    app.type_message(cx, "Report mentioned items @");
     app.wait_for(cx, "assistant-mention-popup");
     app.update(cx, |window, _| {
         assert_eq!(
             label(window, "assistant-mention-item-0").as_deref(),
             Some("Query 1")
         );
-        assert!(window.try_find("assistant-mention-item-1").is_none());
+        assert_eq!(
+            label(window, "assistant-mention-item-1").as_deref(),
+            Some("Query 1 (Analytics)")
+        );
     });
+    // Accepting item 0 inserts clean `@tab:"Query 1"` for Warehouse.
     app.press(cx, "enter");
     app.wait_until(
         cx,
-        "clean @tab token inserted",
+        "clean current-connection @tab token inserted",
         REPLY_TIMEOUT,
         |window, _| {
             let text = crate::support::assistant::composer_text(window);
             text.as_deref() == Some("Report mentioned items @tab:\"Query 1\" ")
         },
     );
+    // Also mention the cross-connection Analytics tab via `@tab:` -> Down -> Enter.
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, "and @tab:", cx);
+    });
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "down");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "clean cross-connection @tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let text = crate::support::assistant::composer_text(window);
+            text.as_deref()
+                == Some("Report mentioned items @tab:\"Query 1\" and @tab:\"Query 1 (Analytics)\" ")
+        },
+    );
     app.press(cx, "enter");
     app.wait_reply(
         cx,
-        "Mentioned tabs=['Query 1'] sql=[\"SELECT 'warehouse'\"]",
+        "Mentioned tabs=['Query 1', 'Query 1'] sql=[\"SELECT 'warehouse'\", \"SELECT 'analytics'\"]",
     );
     app.wait_idle(cx);
 

@@ -31,8 +31,8 @@ the assistant pane.
 
 Select the default query mode in **General → Query Execution**. A new
 conversation starts with this mode. Each conversation keeps its own mode after
-you change it. The two modes are **Ask before running** and **Run
-automatically**.
+you change it. The three modes are **Ask before running**, **Auto-run read-only
+SQL**, and **Run automatically**.
 
 To let the assistant search the web, turn on **General → Web Search**. It is
 off by default. See [Search the web](#search-the-web).
@@ -182,10 +182,10 @@ show their actions inline below the error):
 Type `@` in the message field to mention workspace resources directly:
 
 - Type `@` followed by a table or view name (for example `@public.orders`) to include
-  its cached columns, types, comments, and linked dbt model ID.
-- Type `@dbt:` followed by a dbt model, source, seed, or snapshot name to include its
-  description, tags, tests, direct lineage, and documented columns.
-- Type `@tab:` followed by an open query tab title on the conversation's connection to include its SQL.
+  its cached columns, types, comments, and any matching dbt metadata (description, tags,
+  tests, direct lineage, and documented columns).
+- Type `@` or `@tab:` followed by an open query tab title (on the current connection or
+  another connection) to include its connection and SQL.
 
 Use **Up** and **Down** to select a suggestion, **Enter** or **Tab** to insert it, and
 **Esc** to close the suggestion list without leaving the message field or cancelling a

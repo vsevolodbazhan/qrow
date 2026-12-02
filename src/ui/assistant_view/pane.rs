@@ -1175,6 +1175,7 @@ impl AssistantPane {
                     .border_color(cx.theme().border)
                     .when_some(mention_popup, |composer_box, (active, candidates)| {
                         let range = active.range;
+                        let scrollable = candidates.len() > 6;
                         composer_box.child(
                             div()
                                 .absolute()
@@ -1201,7 +1202,7 @@ impl AssistantPane {
                                         .overflow_y_scroll()
                                         .track_scroll(&self.mention_scroll)
                                         .p_1()
-                                        .pr_3()
+                                        .when(scrollable, |list| list.pr_3())
                                         .gap_0p5()
                                         .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
                                             let is_selected = idx == selected_mention;

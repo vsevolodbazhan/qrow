@@ -196,19 +196,6 @@ fn format_table_token(schema: &str, relation: &str) -> String {
     }
 }
 
-fn format_dbt_token(unique_id: &str, name: &str, name_is_unique: bool) -> String {
-    let raw = if name_is_unique && !name.is_empty() {
-        name
-    } else {
-        unique_id
-    };
-    if !needs_quoting(raw) {
-        format!("@dbt:{raw}")
-    } else {
-        format!("@dbt:\"{}\"", escape_quoted(raw))
-    }
-}
-
 fn format_tab_token(display_name: &str) -> String {
     if !needs_quoting(display_name) {
         format!("@tab:{display_name}")
@@ -217,27 +204,25 @@ fn format_tab_token(display_name: &str) -> String {
     }
 }
 
-/// Returns the open query tabs eligible for `@tab:` mentions in the current
-/// conversation: tabs on the conversation's connection when connected, or all
-/// open tabs when detached without a connection.
-fn scoped_tabs<'a>(qrow: &'a Qrow, profile: Option<&Profile>) -> Vec<&'a Tab> {
-    match profile {
-        Some(profile) => qrow
-            .tabs
-            .iter()
-            .filter(|tab| tab.saved.profile == Some(profile.id))
-            .collect(),
-        None => qrow.tabs.iter().collect(),
-    }
+struct TabMentionEntry {
+    tab_id: Uuid,
+    title: String,
+    /// Primary label shown in the popup (never repeats the connection name
+    /// already shown on the right).
+    label: String,
+    /// Unambiguous human-readable name inserted into `@tab:...`.
+    token_name: String,
+    /// Connection name shown on the right for tabs on other connections (empty
+    /// for tabs on the conversation's own connection).
+    detail: String,
+    same_connection: bool,
 }
 
-/// Computes human-readable, unambiguous `@tab:` display names and popup details
-/// for `tabs` without ever appending raw UUID hex suffixes.
-fn tab_mention_entries(
-    qrow: &Qrow,
-    tabs: &[&Tab],
-    scoped_to_profile: bool,
-) -> Vec<(Uuid, String, String, String)> {
+/// Computes human-readable, unambiguous `@tab:` entries across all open query
+/// tabs (both within the conversation's connection and across other
+/// connections) without appending raw UUID hex suffixes.
+fn tab_mention_entries(qrow: &Qrow, current_profile: Option<&Profile>) -> Vec<TabMentionEntry> {
+    let current_id = current_profile.map(|profile| profile.id);
     let connection_of = |tab: &Tab| -> &str {
         tab.saved
             .profile
@@ -245,73 +230,93 @@ fn tab_mention_entries(
             .map_or("No connection", |profile| profile.name.as_str())
     };
     let mut title_counts: HashMap<String, usize> = HashMap::new();
-    let mut title_conn_counts: HashMap<(String, String), usize> = HashMap::new();
-    for tab in tabs {
+    let mut title_conn_counts: HashMap<(String, Option<Uuid>), usize> = HashMap::new();
+    for tab in &qrow.tabs {
         let title_lower = tab.saved.title.to_ascii_lowercase();
-        let conn_lower = connection_of(tab).to_ascii_lowercase();
         *title_counts.entry(title_lower.clone()).or_default() += 1;
         *title_conn_counts
-            .entry((title_lower, conn_lower))
+            .entry((title_lower, tab.saved.profile))
             .or_default() += 1;
     }
-    let mut used_names: std::collections::HashSet<String> = tabs
+    // Reserve bare titles that will be claimed directly (unique globally, or
+    // unique on the current connection).
+    let mut used_names: std::collections::HashSet<String> = qrow
+        .tabs
         .iter()
         .filter(|tab| {
-            title_counts
-                .get(&tab.saved.title.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0)
-                == 1
+            let title_lower = tab.saved.title.to_ascii_lowercase();
+            let unique_globally = title_counts.get(&title_lower).copied().unwrap_or(0) == 1;
+            let same_conn = current_id.is_some() && tab.saved.profile == current_id;
+            let unique_on_current = same_conn
+                && title_conn_counts
+                    .get(&(title_lower, tab.saved.profile))
+                    .copied()
+                    .unwrap_or(0)
+                    == 1;
+            unique_globally || unique_on_current
         })
         .map(|tab| tab.saved.title.to_ascii_lowercase())
         .collect();
-    let mut seen_ordinals: HashMap<(String, String), usize> = HashMap::new();
-    let mut entries = Vec::with_capacity(tabs.len());
-    for tab in tabs {
+    let mut seen_ordinals: HashMap<(String, Option<Uuid>), usize> = HashMap::new();
+    let mut entries = Vec::with_capacity(qrow.tabs.len());
+    for tab in &qrow.tabs {
         let connection = connection_of(tab);
         let title_lower = tab.saved.title.to_ascii_lowercase();
-        let conn_lower = connection.to_ascii_lowercase();
-        let unique_title = title_counts.get(&title_lower).copied().unwrap_or(0) == 1;
-        let display_name = if unique_title {
-            tab.saved.title.clone()
-        } else {
-            let key = (title_lower.clone(), conn_lower);
-            let unique_within_conn = title_conn_counts.get(&key).copied().unwrap_or(0) == 1;
-            if !scoped_to_profile && unique_within_conn {
-                let candidate = format!("{} ({connection})", tab.saved.title);
-                if used_names.insert(candidate.to_ascii_lowercase()) {
-                    candidate
-                } else {
-                    let mut n = 2usize;
-                    loop {
-                        let next = format!("{} ({connection} {n})", tab.saved.title);
-                        if used_names.insert(next.to_ascii_lowercase()) {
-                            break next;
-                        }
-                        n += 1;
-                    }
-                }
+        let same_connection = current_id.is_some() && tab.saved.profile == current_id;
+        let unique_globally = title_counts.get(&title_lower).copied().unwrap_or(0) == 1;
+        let conn_key = (title_lower, tab.saved.profile);
+        let unique_within_conn = title_conn_counts.get(&conn_key).copied().unwrap_or(0) == 1;
+
+        let (label, token_name) = if unique_globally || (same_connection && unique_within_conn) {
+            (tab.saved.title.clone(), tab.saved.title.clone())
+        } else if unique_within_conn {
+            let base = format!("{} ({connection})", tab.saved.title);
+            let token_name = if used_names.insert(base.to_ascii_lowercase()) {
+                base
             } else {
-                let count = seen_ordinals.entry(key).or_default();
+                let mut n = 2usize;
                 loop {
-                    *count += 1;
-                    let candidate = if scoped_to_profile {
-                        format!("{} ({})", tab.saved.title, *count)
-                    } else {
-                        format!("{} ({connection} {})", tab.saved.title, *count)
-                    };
-                    if used_names.insert(candidate.to_ascii_lowercase()) {
-                        break candidate;
+                    let next = format!("{} ({connection} {n})", tab.saved.title);
+                    if used_names.insert(next.to_ascii_lowercase()) {
+                        break next;
                     }
+                    n += 1;
+                }
+            };
+            // Connection name is already shown in `detail`, so keep the popup
+            // label clean without repeating `(connection)`.
+            (tab.saved.title.clone(), token_name)
+        } else {
+            let count = seen_ordinals.entry(conn_key).or_default();
+            loop {
+                *count += 1;
+                let (label_candidate, token_candidate) = if same_connection {
+                    let numbered = format!("{} ({})", tab.saved.title, *count);
+                    (numbered.clone(), numbered)
+                } else {
+                    (
+                        format!("{} ({})", tab.saved.title, *count),
+                        format!("{} ({connection} {})", tab.saved.title, *count),
+                    )
+                };
+                if used_names.insert(token_candidate.to_ascii_lowercase()) {
+                    break (label_candidate, token_candidate);
                 }
             }
         };
-        let detail = if scoped_to_profile {
+        let detail = if same_connection {
             String::new()
         } else {
             connection.to_owned()
         };
-        entries.push((tab.saved.id, tab.saved.title.clone(), display_name, detail));
+        entries.push(TabMentionEntry {
+            tab_id: tab.saved.id,
+            title: tab.saved.title.clone(),
+            label,
+            token_name,
+            detail,
+            same_connection,
+        });
     }
     entries
 }
@@ -398,8 +403,42 @@ pub(super) fn mention_candidates(
 
     let mut ranked: Vec<(u8, u8, String, ComposerMention)> = Vec::new();
     let profile = active_conversation_profile(qrow, thread_id);
+    let dbt_project = profile.and_then(|profile| {
+        let state = profile.dbt.as_ref().and(qrow.dbt.state(profile.id))?;
+        qrow.dbt_project(profile, Some(state))
+    });
 
-    // 1. Cached catalog tables and views on the conversation's connection.
+    // 1. Open query tabs (current connection first, then other connections) so
+    // query references stay immediately reachable without being buried under
+    // large catalogs.
+    if matches!(scope, ScopeFilter::All | ScopeFilter::Tab) {
+        for entry in tab_mention_entries(qrow, profile) {
+            let Some(score) = match_score(&needle, &entry.label, &entry.detail)
+                .or_else(|| match_score(&needle, &entry.token_name, &entry.detail))
+            else {
+                continue;
+            };
+            let group = if entry.same_connection { 0 } else { 1 };
+            ranked.push((
+                score,
+                group,
+                entry.token_name.to_ascii_lowercase(),
+                ComposerMention {
+                    token: format_tab_token(&entry.token_name),
+                    label: entry.label,
+                    detail: entry.detail,
+                    kind: MentionKind::Tab {
+                        tab_id: entry.tab_id,
+                        title: entry.title,
+                    },
+                },
+            ));
+        }
+    }
+
+    // 2. Cached catalog tables and views on the conversation's connection.
+    // dbt metadata is attached automatically on resolve (and searchable by dbt
+    // model name) instead of duplicating every table as a separate dbt item.
     if matches!(scope, ScopeFilter::All | ScopeFilter::Table)
         && let Some(profile) = profile
         && profile.catalog.browses()
@@ -415,12 +454,19 @@ pub(super) fn mention_candidates(
             };
             for relation_name in relations.keys() {
                 let qualified = format!("{schema_name}.{relation_name}");
-                let Some(score) = match_score(&needle, relation_name, &qualified) else {
+                let dbt_name = dbt_project.as_ref().and_then(|project| {
+                    project
+                        .entry_for(schema_name, relation_name)
+                        .map(|pos| project.index.entry(pos).name.as_ref())
+                });
+                let Some(score) = match_score(&needle, relation_name, &qualified)
+                    .or_else(|| dbt_name.and_then(|name| match_score(&needle, name, &qualified)))
+                else {
                     continue;
                 };
                 ranked.push((
                     score,
-                    0,
+                    2,
                     qualified.to_ascii_lowercase(),
                     ComposerMention {
                         token: format_table_token(schema_name, relation_name),
@@ -433,72 +479,6 @@ pub(super) fn mention_candidates(
                     },
                 ));
             }
-        }
-    }
-
-    // 2. Loaded dbt models, sources, seeds, and snapshots on the conversation's connection.
-    if matches!(scope, ScopeFilter::All | ScopeFilter::Dbt)
-        && let Some(profile) = profile
-        && let Some(state) = profile.dbt.as_ref().and(qrow.dbt.state(profile.id))
-        && let Some(project) = qrow.dbt_project(profile, Some(state))
-    {
-        let mut name_counts: HashMap<String, usize> = HashMap::new();
-        for entry in project.index.entries() {
-            *name_counts
-                .entry(entry.name.to_ascii_lowercase())
-                .or_default() += 1;
-        }
-        for entry in project.index.entries() {
-            let relation = project.relation(entry).unwrap_or_default();
-            let Some(score) = match_score(&needle, &entry.name, &relation)
-                .or_else(|| match_score(&needle, &entry.unique_id, &relation))
-            else {
-                continue;
-            };
-            let unique_name = name_counts
-                .get(&entry.name.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0)
-                == 1;
-            let detail = relation;
-            ranked.push((
-                score,
-                1,
-                entry.name.to_ascii_lowercase(),
-                ComposerMention {
-                    token: format_dbt_token(&entry.unique_id, &entry.name, unique_name),
-                    label: entry.name.to_string(),
-                    detail,
-                    kind: MentionKind::DbtModel {
-                        unique_id: entry.unique_id.to_string(),
-                        name: entry.name.to_string(),
-                    },
-                },
-            ));
-        }
-    }
-
-    // 3. Open query tabs on the conversation's connection (or all tabs if detached
-    // without a connection), with human-readable disambiguation if titles collide.
-    if matches!(scope, ScopeFilter::All | ScopeFilter::Tab) {
-        let tabs = scoped_tabs(qrow, profile);
-        for (tab_id, title, display_name, detail) in
-            tab_mention_entries(qrow, &tabs, profile.is_some())
-        {
-            let Some(score) = match_score(&needle, &display_name, &detail) else {
-                continue;
-            };
-            ranked.push((
-                score,
-                2,
-                display_name.to_ascii_lowercase(),
-                ComposerMention {
-                    token: format_tab_token(&display_name),
-                    label: display_name,
-                    detail,
-                    kind: MentionKind::Tab { tab_id, title },
-                },
-            ));
         }
     }
 
@@ -692,15 +672,17 @@ pub(super) fn resolve_mentions(
                 })
             }),
             ParsedToken::Tab(raw) => {
-                // Match against the conversation's scoped tabs using the same
-                // human-readable display names as the popup. Reject ambiguous matches.
-                let tabs = scoped_tabs(qrow, profile);
-                let entries = tab_mention_entries(qrow, &tabs, profile.is_some());
+                // Match against all open query tabs (within and across connections)
+                // using the same human-readable token names as the popup.
+                let entries = tab_mention_entries(qrow, profile);
                 let mut matches = entries
                     .into_iter()
-                    .filter(|(_, _, display_name, _)| display_name.eq_ignore_ascii_case(&raw));
+                    .filter(|entry| entry.token_name.eq_ignore_ascii_case(&raw));
                 match (matches.next(), matches.next()) {
-                    (Some((tab_id, title, _, _)), None) => Some(MentionKind::Tab { tab_id, title }),
+                    (Some(entry), None) => Some(MentionKind::Tab {
+                        tab_id: entry.tab_id,
+                        title: entry.title,
+                    }),
                     _ => None,
                 }
             }
@@ -717,6 +699,78 @@ pub(super) fn resolve_mentions(
     }
 
     let mut context = MentionedContext::default();
+    let mut seen_dbt_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let build_dbt_model =
+        |project: &crate::assistant::dbt::Project<'_>, pos: u32| -> MentionedDbtModel {
+            let entry = project.index.entry(pos);
+            let tests: Vec<String> = project
+                .index
+                .tests(pos)
+                .iter()
+                .take(MAX_MENTION_LINEAGE_ITEMS)
+                .map(|test| {
+                    let name = project.index.symbol(test.name);
+                    match test.column.as_deref() {
+                        Some(col) => format!("{name}({col})"),
+                        None => name.to_owned(),
+                    }
+                })
+                .collect();
+            let parents: Vec<String> = entry
+                .parents
+                .iter()
+                .take(MAX_MENTION_LINEAGE_ITEMS)
+                .map(|p| {
+                    let parent = project.index.entry(*p);
+                    project
+                        .relation(parent)
+                        .unwrap_or_else(|| parent.unique_id.to_string())
+                })
+                .collect();
+            let children: Vec<String> = project
+                .index
+                .children(pos)
+                .iter()
+                .take(MAX_MENTION_LINEAGE_ITEMS)
+                .map(|c| {
+                    let child = project.index.entry(*c);
+                    project
+                        .relation(child)
+                        .unwrap_or_else(|| child.unique_id.to_string())
+                })
+                .collect();
+            let columns: Vec<MentionedDbtColumn> = entry
+                .columns
+                .iter()
+                .map(|col| MentionedDbtColumn {
+                    name: col.name.to_string(),
+                    data_type: col.data_type.map(|dt| project.index.symbol(dt).to_owned()),
+                    description: (!col.description.trim().is_empty())
+                        .then(|| cut_text(&col.description, MAX_MENTION_TEXT_BYTES).0),
+                })
+                .collect();
+            MentionedDbtModel {
+                unique_id: entry.unique_id.to_string(),
+                resource_type: entry.kind.name().to_owned(),
+                name: entry.name.to_string(),
+                relation: project.relation(entry),
+                materialized: entry
+                    .materialized
+                    .map(|m| project.index.symbol(m).to_owned()),
+                description: (!entry.description.trim().is_empty())
+                    .then(|| cut_text(&entry.description, MAX_MENTION_TEXT_BYTES).0),
+                tags: entry
+                    .tags
+                    .iter()
+                    .map(|t| project.index.symbol(*t).to_owned())
+                    .collect(),
+                tests,
+                parents,
+                children,
+                columns,
+                columns_truncated: false,
+            }
+        };
     for kind in kinds {
         match kind {
             MentionKind::Table { schema, relation } => {
@@ -729,10 +783,16 @@ pub(super) fn resolve_mentions(
                 else {
                     continue;
                 };
-                let dbt_model = dbt_project.as_ref().and_then(|project| {
-                    project
-                        .entry_for(schema_name, relation_name)
-                        .map(|pos| project.index.entry(pos).unique_id.to_string())
+                let dbt_pos = dbt_project
+                    .as_ref()
+                    .and_then(|project| project.entry_for(schema_name, relation_name));
+                let dbt_model = dbt_pos.and_then(|pos| {
+                    let project = dbt_project.as_ref()?;
+                    let unique_id = project.index.entry(pos).unique_id.to_string();
+                    if seen_dbt_ids.insert(unique_id.clone()) {
+                        context.dbt_models.push(build_dbt_model(project, pos));
+                    }
+                    Some(unique_id)
                 });
                 let columns = rel
                     .columns
@@ -775,80 +835,12 @@ pub(super) fn resolve_mentions(
                 let Some(pos) = project.index.find(&unique_id) else {
                     continue;
                 };
-                let entry = project.index.entry(pos);
-                let tests: Vec<String> = project
-                    .index
-                    .tests(pos)
-                    .iter()
-                    .take(MAX_MENTION_LINEAGE_ITEMS)
-                    .map(|test| {
-                        let name = project.index.symbol(test.name);
-                        match test.column.as_deref() {
-                            Some(col) => format!("{name}({col})"),
-                            None => name.to_owned(),
-                        }
-                    })
-                    .collect();
-                let parents: Vec<String> = entry
-                    .parents
-                    .iter()
-                    .take(MAX_MENTION_LINEAGE_ITEMS)
-                    .map(|p| {
-                        let parent = project.index.entry(*p);
-                        project
-                            .relation(parent)
-                            .unwrap_or_else(|| parent.unique_id.to_string())
-                    })
-                    .collect();
-                let children: Vec<String> = project
-                    .index
-                    .children(pos)
-                    .iter()
-                    .take(MAX_MENTION_LINEAGE_ITEMS)
-                    .map(|c| {
-                        let child = project.index.entry(*c);
-                        project
-                            .relation(child)
-                            .unwrap_or_else(|| child.unique_id.to_string())
-                    })
-                    .collect();
-                let columns: Vec<MentionedDbtColumn> = entry
-                    .columns
-                    .iter()
-                    .map(|col| MentionedDbtColumn {
-                        name: col.name.to_string(),
-                        data_type: col.data_type.map(|dt| project.index.symbol(dt).to_owned()),
-                        description: (!col.description.trim().is_empty())
-                            .then(|| cut_text(&col.description, MAX_MENTION_TEXT_BYTES).0),
-                    })
-                    .collect();
-                context.dbt_models.push(MentionedDbtModel {
-                    unique_id: entry.unique_id.to_string(),
-                    resource_type: entry.kind.name().to_owned(),
-                    name: entry.name.to_string(),
-                    relation: project.relation(entry),
-                    materialized: entry
-                        .materialized
-                        .map(|m| project.index.symbol(m).to_owned()),
-                    description: (!entry.description.trim().is_empty())
-                        .then(|| cut_text(&entry.description, MAX_MENTION_TEXT_BYTES).0),
-                    tags: entry
-                        .tags
-                        .iter()
-                        .map(|t| project.index.symbol(*t).to_owned())
-                        .collect(),
-                    tests,
-                    parents,
-                    children,
-                    columns,
-                    columns_truncated: false,
-                });
+                if seen_dbt_ids.insert(unique_id) {
+                    context.dbt_models.push(build_dbt_model(project, pos));
+                }
             }
             MentionKind::Tab { tab_id, .. } => {
-                let Some(tab) = qrow.tabs.iter().find(|tab| {
-                    tab.saved.id == tab_id
-                        && profile.is_none_or(|profile| tab.saved.profile == Some(profile.id))
-                }) else {
+                let Some(tab) = qrow.tabs.iter().find(|tab| tab.saved.id == tab_id) else {
                     continue;
                 };
                 let connection_name = tab
@@ -1055,17 +1047,12 @@ mod tests {
     #[::core::prelude::v1::test]
     fn format_tokens_quote_titles_with_spaces_or_punctuation() {
         assert_eq!(format_tab_token("Query 1"), "@tab:\"Query 1\"");
-        assert_eq!(format_tab_token("Query 1 (2)"), "@tab:\"Query 1 (2)\"");
+        assert_eq!(
+            format_tab_token("Query 1 (trino)"),
+            "@tab:\"Query 1 (trino)\""
+        );
         assert_eq!(format_tab_token("orders"), "@tab:orders");
         assert_eq!(format_tab_token("Sales?"), "@tab:\"Sales?\"");
         assert_eq!(format_table_token("public", "orders"), "@public.orders");
-        assert_eq!(
-            format_dbt_token("model.shop.orders", "orders", true),
-            "@dbt:orders"
-        );
-        assert_eq!(
-            format_dbt_token("model.shop.orders", "orders", false),
-            "@dbt:model.shop.orders"
-        );
     }
 }
