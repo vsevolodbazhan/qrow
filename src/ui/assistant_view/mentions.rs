@@ -636,42 +636,39 @@ pub(super) fn map_markdown_source_range(
         return Some(target);
     }
 
-    const MAX_VISITED_STATES: usize = 4096;
+    const MAX_BRANCH_STATES: usize = 16_384;
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        node_source: &str,
-        decoded: &str,
-        target: &Range<usize>,
-        mut src_idx: usize,
-        mut dec_idx: usize,
-        mut mapped_start: Option<usize>,
-        at_line_start: bool,
-        visited: &mut std::collections::HashSet<(usize, usize, bool)>,
-    ) -> Option<Range<usize>> {
-        let mut line_start = at_line_start;
+    let mut stack: Vec<(usize, usize, Option<usize>, bool)> = vec![(0, 0, None, false)];
+    let mut visited: std::collections::HashSet<(usize, usize, bool)> =
+        std::collections::HashSet::new();
+
+    while let Some((mut src_idx, mut dec_idx, mut mapped_start, mut line_start)) = stack.pop() {
         while src_idx <= target.end {
             if src_idx == target.start && mapped_start.is_none() {
                 mapped_start = Some(dec_idx);
             }
             if src_idx == target.end {
-                let start = mapped_start?;
-                return (start <= dec_idx
+                if let Some(start) = mapped_start
+                    && start <= dec_idx
                     && dec_idx <= decoded.len()
                     && decoded.is_char_boundary(start)
-                    && decoded.is_char_boundary(dec_idx))
-                .then_some(start..dec_idx);
-            }
-            if visited.len() >= MAX_VISITED_STATES
-                || !visited.insert((src_idx, dec_idx, line_start))
-            {
-                return None;
+                    && decoded.is_char_boundary(dec_idx)
+                {
+                    return Some(start..dec_idx);
+                }
+                break;
             }
 
-            let src_rest = &node_source[src_idx..];
-            let dec_rest = decoded.get(dec_idx..)?;
-            let src_ch = src_rest.chars().next()?;
-            let dec_ch = dec_rest.chars().next()?;
+            let Some(src_rest) = node_source.get(src_idx..) else {
+                break;
+            };
+            let Some(dec_rest) = decoded.get(dec_idx..) else {
+                break;
+            };
+            let (Some(src_ch), Some(dec_ch)) = (src_rest.chars().next(), dec_rest.chars().next())
+            else {
+                break;
+            };
 
             // 0. Optional CommonMark continuation indentation or blockquote `>`
             //    markers stripped after a newline in the decoded text node.
@@ -680,17 +677,12 @@ pub(super) fn map_markdown_source_range(
                     src_idx += 1;
                     continue;
                 }
-                if let Some(found) = walk(
-                    node_source,
-                    decoded,
-                    target,
-                    src_idx + 1,
-                    dec_idx,
-                    mapped_start,
-                    true,
-                    visited,
-                ) {
-                    return Some(found);
+                if visited.len() < MAX_BRANCH_STATES && visited.insert((src_idx, dec_idx, true)) {
+                    // Fallback branch: keep `src_ch` literally (`line_start = false`).
+                    stack.push((src_idx, dec_idx, mapped_start, false));
+                    // Primary branch: skip the continuation prefix character.
+                    src_idx += 1;
+                    continue;
                 }
             }
             line_start = false;
@@ -717,9 +709,10 @@ pub(super) fn map_markdown_source_range(
             }
 
             // 3. HTML character reference (`&amp;`, `&#123;`, `&NotEqualTilde;`).
-            //    Memoized DP over `(src_idx, dec_idx, line_start)` tries decoded
-            //    1-char, decoded 2-char, and literal `&` branches in linear time
-            //    for normal inputs without dropping runs with many entities.
+            //    Iterative DFS with branch-point memoization: tries decoded
+            //    1-char, decoded 2-char, and literal `&` branches using heap
+            //    storage only so long entity runs never overflow worker stacks,
+            //    and plain 1:1 text never consumes branch states.
             if src_ch == '&'
                 && let Some(semi) = src_rest[1..].find(';')
                 && semi > 0
@@ -729,64 +722,45 @@ pub(super) fn map_markdown_source_range(
                 let valid_entity = entity[1..entity.len() - 1]
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'#');
-                if valid_entity {
-                    let after_entity = src_idx + entity.len();
-                    if after_entity <= target.end {
-                        let c1_len = dec_ch.len_utf8();
-                        if let Some(found) = walk(
-                            node_source,
-                            decoded,
-                            target,
+                let after_entity = src_idx + entity.len();
+                if valid_entity
+                    && after_entity <= target.end
+                    && visited.len() < MAX_BRANCH_STATES
+                    && visited.insert((src_idx, dec_idx, false))
+                {
+                    let c1_len = dec_ch.len_utf8();
+                    // Push lower-priority branches first (LIFO):
+                    if dec_ch == '&' {
+                        stack.push((src_idx + 1, dec_idx + 1, mapped_start, false));
+                    }
+                    if let Some(c2) = decoded
+                        .get(dec_idx + c1_len..)
+                        .and_then(|s| s.chars().next())
+                    {
+                        stack.push((
                             after_entity,
-                            dec_idx + c1_len,
+                            dec_idx + c1_len + c2.len_utf8(),
                             mapped_start,
                             false,
-                            visited,
-                        ) {
-                            return Some(found);
-                        }
-                        if let Some(c2) = decoded
-                            .get(dec_idx + c1_len..)
-                            .and_then(|s| s.chars().next())
-                            && let Some(found) = walk(
-                                node_source,
-                                decoded,
-                                target,
-                                after_entity,
-                                dec_idx + c1_len + c2.len_utf8(),
-                                mapped_start,
-                                false,
-                                visited,
-                            )
-                        {
-                            return Some(found);
-                        }
+                        ));
                     }
+                    // Primary branch: 1-scalar decoded entity — continue in place.
+                    src_idx = after_entity;
+                    dec_idx += c1_len;
+                    continue;
                 }
             }
 
-            // 4. Ordinary 1:1 character match.
+            // 4. Ordinary 1:1 character match (consumes no branch states).
             if src_ch == dec_ch {
                 src_idx += src_ch.len_utf8();
                 dec_idx += dec_ch.len_utf8();
                 continue;
             }
-            return None;
+            break;
         }
-        None
     }
-
-    let mut visited = std::collections::HashSet::new();
-    walk(
-        node_source,
-        decoded,
-        &target,
-        0,
-        0,
-        None,
-        false,
-        &mut visited,
-    )
+    None
 }
 
 /// Whether `ch` may immediately precede `@` to start a mention token.
@@ -1642,13 +1616,25 @@ mod tests {
             map_markdown_source_range(two_scalar_src, two_scalar_dec, 31..42),
             Some(expected_start..expected_start + 11)
         );
-        // Many entities in one paragraph and blockquote markers followed by `&gt;`.
-        let many_src = format!("{} @tab:Orders", "&amp;".repeat(20));
-        let many_dec = format!("{} @tab:Orders", "&".repeat(20));
+        // Large entity runs (3,000 `&amp;`) and long ordinary prose (5,000+ chars
+        // after an entity) both map iteratively without stack overflow or dropping chips.
+        let many_src = format!("{} @tab:Orders", "&amp;".repeat(3_000));
+        let many_dec = format!("{} @tab:Orders", "&".repeat(3_000));
         let many_start = many_src.len() - 11;
         assert_eq!(
             map_markdown_source_range(&many_src, &many_dec, many_start..many_src.len()),
-            Some(21..32)
+            Some(3_001..3_012)
+        );
+        let long_prose_src = format!("&amp;{} @tab:Orders", "a".repeat(5_000));
+        let long_prose_dec = format!("&{} @tab:Orders", "a".repeat(5_000));
+        let long_start = long_prose_src.len() - 11;
+        assert_eq!(
+            map_markdown_source_range(
+                &long_prose_src,
+                &long_prose_dec,
+                long_start..long_prose_src.len()
+            ),
+            Some(5_002..5_013)
         );
         let bq_gt_src = "See this\n> &gt; @tab:Orders";
         let bq_gt_dec = "See this\n> @tab:Orders";
