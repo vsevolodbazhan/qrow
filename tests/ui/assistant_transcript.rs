@@ -1168,3 +1168,127 @@ fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_h
         },
     );
 }
+
+#[gpui_kit::test]
+fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let warehouse = offline_profile("Warehouse");
+    let spire_dev = offline_profile("spire (dev)");
+
+    let mut catalog = qrow::catalog::Catalog::new(&warehouse);
+    catalog.apply_schemas(
+        vec!["public".into()],
+        &qrow::model::CatalogSettings::default(),
+        1,
+    );
+    catalog.apply_relations(
+        "public",
+        None,
+        vec![qrow::catalog::RelationEntry {
+            name: "orders".into(),
+            kind: qrow::catalog::RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    let cache = qrow::storage::catalog_cache_path(directory.path(), warehouse.id);
+    qrow::storage::save_catalog(&cache, &catalog).unwrap();
+
+    let mut wh_tab = SavedTab::new(1, Some(warehouse.id));
+    wh_tab.title = "Query 1".into();
+    wh_tab.sql = "SELECT 1".into();
+    let mut spire_tab = SavedTab::new(1, Some(spire_dev.id));
+    spire_tab.title = "Query 1".into();
+    spire_tab.sql = "SELECT 42".into();
+
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![warehouse, spire_dev],
+        tabs: vec![wh_tab, spire_tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Pick cross-connection tab `Query 1` on `spire (dev)` and table `public.orders`,
+    // plus keep plain `@alex` and inline code `` `@public.orders` `` in the same message.
+    app.type_message(cx, "Compare @tab:");
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "down");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "cross-connection tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::assistant::composer_text(window).as_deref()
+                == Some("Compare @tab:\"Query 1 (spire (dev))\"")
+        },
+    );
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(
+            window,
+            " with @public.orders, ping @alex, keep `@public.orders` literal",
+            cx,
+        );
+    });
+    app.click(cx, "assistant-send");
+    app.wait_reply(cx, "I can help with this query");
+    app.wait_idle(cx);
+
+    app.wait_until(
+        cx,
+        "inline reference chips rendered in sent user message",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let mut chips: Vec<(f32, f32, String)> = crate::support::elements(window)
+                .into_iter()
+                .filter_map(|node| {
+                    let id = node.path().last().map(|id| format!("{id:?}"))?;
+                    let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                    name.starts_with("assistant-mention-chip-").then(|| {
+                        let bounds = node.bounds();
+                        (
+                            f32::from(bounds.top()),
+                            f32::from(bounds.left()),
+                            node.label().unwrap_or_default().to_owned(),
+                        )
+                    })
+                })
+                .collect();
+            chips.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let labels: Vec<String> = chips.into_iter().map(|(_, _, label)| label).collect();
+            labels
+                == vec![
+                    "Query 1 · spire (dev)".to_owned(),
+                    "public.orders".to_owned(),
+                ]
+        },
+    );
+
+    // Hover the user message to reveal actions, then Copy message copies the exact raw text.
+    let (user_label, copy_id) = app.update(cx, |window, _| {
+        crate::support::elements(window)
+            .into_iter()
+            .filter_map(|node| {
+                let id = node.path().last().map(|id| format!("{id:?}"))?;
+                let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                let uuid = name.strip_prefix("assistant-entry-")?;
+                node.label()
+                    .filter(|label| label.starts_with("You: Compare @tab:"))
+                    .map(|label| (label.to_owned(), format!("assistant-msg-copy-{uuid}")))
+            })
+            .next()
+            .expect("user message copy button")
+    });
+    app.hover_labelled(cx, &user_label);
+    app.click(cx, ElementId::Name(copy_id.into()));
+    app.settle(cx);
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(
+            "Compare @tab:\"Query 1 (spire (dev))\" with @public.orders, ping @alex, keep `@public.orders` literal"
+        )
+    );
+}

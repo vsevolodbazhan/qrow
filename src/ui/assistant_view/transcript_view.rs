@@ -1,7 +1,179 @@
 //! The rows of the conversation transcript.
 use super::*;
 use gpui_kit::base::{Easing, text::TextViewMotion};
-use gpui_kit::component::text::TextViewState;
+use gpui_kit::component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin, TextViewState, markdown_ast,
+};
+use gpui_kit::component::tooltip::Tooltip;
+
+const MENTION_NODE_NAME: &str = "qrow-mention";
+
+struct MentionMarkdownPlugin {
+    mentions: HashMap<String, RenderedMention>,
+    max_chip_width: Pixels,
+}
+
+impl MarkdownPlugin for MentionMarkdownPlugin {
+    fn name(&self) -> &str {
+        MENTION_NODE_NAME
+    }
+
+    fn parse(
+        &self,
+        _node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        None
+    }
+
+    fn parse_inline_text(
+        &self,
+        text: &str,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Vec<(Range<usize>, MarkdownNode)> {
+        parse_inline_mentions(text)
+            .into_iter()
+            .filter_map(|span| {
+                let rendered = self.mentions.get(&span.raw_token)?.clone();
+                let accessible = rendered.accessible_label.clone();
+                let node = MarkdownNode::new(MENTION_NODE_NAME, rendered)
+                    .text(span.raw_token.clone())
+                    .markdown(span.raw_token)
+                    .accessibility_label(accessible);
+                Some((span.range, node))
+            })
+            .collect()
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let rendered = node.data::<RenderedMention>()?;
+        let tokens = cx.theme().semantic_tokens();
+        let is_dark = cx.theme().is_dark();
+
+        let chip_font_size = (context.font_size() * 0.93).max(px(11.));
+        let icon_size = (chip_font_size * 0.95).round();
+        let mut label_style = context.text_style().clone();
+        label_style.font_weight = FontWeight::MEDIUM;
+        let sample = window.text_system().shape_line(
+            "Ag".into(),
+            chip_font_size,
+            &[label_style.to_run(2)],
+            None,
+        );
+        let text_height = sample.ascent + sample.descent;
+        let chip_height = (context.line_height() - px(3.)).max((text_height + px(3.)).ceil());
+        let baseline = (chip_height + sample.ascent - sample.descent) / 2.;
+
+        let label_width = window
+            .text_system()
+            .shape_line(
+                rendered.label.clone().into(),
+                chip_font_size,
+                &[label_style.to_run(rendered.label.len())],
+                None,
+            )
+            .width;
+        let detail_max_width = (self.max_chip_width * 0.42).min(px(140.));
+        let (detail_width, detail_truncated) = match &rendered.detail {
+            Some(detail) => {
+                let mut detail_style = context.text_style().clone();
+                detail_style.font_weight = FontWeight::NORMAL;
+                let width = window
+                    .text_system()
+                    .shape_line(
+                        detail.clone().into(),
+                        chip_font_size,
+                        &[detail_style.to_run(detail.len())],
+                        None,
+                    )
+                    .width;
+                (width, width > detail_max_width)
+            }
+            None => (Pixels::ZERO, false),
+        };
+        let chrome = px(14.)
+            + icon_size
+            + px(4.)
+            + if rendered.detail.is_some() {
+                px(16.)
+            } else {
+                Pixels::ZERO
+            };
+        let truncated = detail_truncated
+            || (chrome + label_width + detail_width.min(detail_max_width)) > self.max_chip_width;
+
+        let bg = tokens
+            .colors
+            .background
+            .opacity(if is_dark { 0.55 } else { 0.85 });
+        let border = tokens
+            .colors
+            .border
+            .opacity(if is_dark { 0.7 } else { 0.85 });
+
+        let chip_id = node.source_range().map_or(0, |range| range.start);
+        let tooltip_text: SharedString = rendered.accessible_label.clone().into();
+        let chip = h_flex()
+            .id(SharedString::from(format!(
+                "assistant-mention-chip-{chip_id}"
+            )))
+            .test_support()
+            .aria_label(rendered.accessible_label.clone())
+            .h(chip_height)
+            .max_w(self.max_chip_width)
+            .px_1p5()
+            .gap_1()
+            .items_center()
+            .rounded(tokens.radius.sm)
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_size(chip_font_size)
+            .line_height(chip_height)
+            .when(truncated, |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            })
+            .child(
+                Icon::new(rendered.icon)
+                    .size(icon_size)
+                    .flex_shrink_0()
+                    .text_color(tokens.colors.muted_foreground),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.colors.foreground)
+                    .child(rendered.label.clone()),
+            )
+            .when_some(rendered.detail.clone(), |chip, detail| {
+                chip.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(tokens.colors.muted_foreground.opacity(0.6))
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(detail_max_width)
+                        .truncate()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(detail),
+                )
+            });
+        Some(InlineElement::new(chip).with_baseline(baseline))
+    }
+}
 
 /// The selection order of the row at `index`, with room for up to 1,023 child
 /// tool details inside an exploration group. `shift` counts the rows that
@@ -221,6 +393,30 @@ fn message_entry(
     let mut table_style = StyleRefinement::default();
     table_style.overflow.x = Some(Overflow::Scroll);
     let entry_id = entry.id;
+    let rendered_mentions = if entry.speaker == Speaker::User {
+        resolve_rendered_mentions(qrow, shown.thread.as_deref(), entry)
+    } else {
+        RenderedMentions::default()
+    };
+    let user_extensions = (entry.speaker == Speaker::User).then(|| {
+        let mut extensions = MarkdownExtensions::default().line_breaks();
+        if !rendered_mentions.items.is_empty() {
+            let pane_width = pane
+                .upgrade()
+                .and_then(|pane| pane.read(cx).layout_width)
+                .unwrap_or_else(|| qrow.assistant_width(window.viewport_size().width));
+            let max_chip_width = ((pane_width - qrow.ui_px(120.)) * 0.72)
+                .max(qrow.ui_px(160.))
+                .min(qrow.ui_px(480.));
+            extensions = extensions
+                .plugin(MentionMarkdownPlugin {
+                    mentions: rendered_mentions.items,
+                    max_chip_width,
+                })
+                .parser_revision(rendered_mentions.revision);
+        }
+        extensions
+    });
     let content = TextView::markdown(
         format!("assistant-markdown-{}", entry.id),
         entry.shown_text().clone(),
@@ -237,10 +433,10 @@ fn message_entry(
                 .with_stream_fade_easing(Easing::EaseInOut),
         )
     })
-    // A line break that you type in a message stays a line break. Replies
-    // keep the Markdown rule that joins the lines of a paragraph.
-    .when(entry.speaker == Speaker::User, |view| {
-        view.markdown_line_breaks()
+    // A line break that you type in a message stays a line break, and `@`
+    // references render as inline chips. Replies keep standard Markdown rules.
+    .when_some(user_extensions, |view, extensions| {
+        view.markdown_extensions(extensions)
     })
     .when(entry.speaker == Speaker::Assistant, |view| {
         view.code_block_actions(move |block, _, _| {

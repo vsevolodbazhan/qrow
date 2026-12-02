@@ -68,6 +68,7 @@ impl ComposerMention {
                     title: title.clone(),
                 },
             },
+            detail: (!self.detail.is_empty()).then(|| self.detail.clone()),
         }
     }
 
@@ -87,7 +88,7 @@ impl ComposerMention {
         Self {
             token: stored.token,
             label,
-            detail: String::new(),
+            detail: stored.detail.unwrap_or_default(),
             kind,
         }
     }
@@ -518,8 +519,9 @@ pub(super) fn mention_candidates(
 
 /// One parsed `@...` token span in message text.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ParsedSpan {
-    raw_token: String,
+pub(super) struct ParsedSpan {
+    pub range: Range<usize>,
+    pub raw_token: String,
     token: ParsedToken,
 }
 
@@ -530,7 +532,25 @@ enum ParsedToken {
     Table(String),
 }
 
-fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
+/// Display metadata for one inline `@` reference rendered inside a sent user
+/// message bubble.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RenderedMention {
+    pub icon: AssetIconName,
+    pub label: String,
+    pub detail: Option<String>,
+    pub accessible_label: String,
+}
+
+/// Resolved inline `@` references for a single transcript entry, plus a stable
+/// parser revision so `TextViewState` reparses only when resolved metadata changes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct RenderedMentions {
+    pub items: HashMap<String, RenderedMention>,
+    pub revision: u64,
+}
+
+pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -587,7 +607,11 @@ fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
                 ScopeFilter::Tab => ParsedToken::Tab(raw_value),
                 ScopeFilter::All | ScopeFilter::Table => ParsedToken::Table(raw_value),
             };
-            out.push(ParsedSpan { raw_token, token });
+            out.push(ParsedSpan {
+                range: i..raw_end,
+                raw_token,
+                token,
+            });
         }
         i = start + prefix_len + consumed_after_prefix;
     }
@@ -621,6 +645,176 @@ fn resolve_table_name<'a>(
         }
     }
     find_visible_relation(catalog, settings, default_schema, raw)
+}
+
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn fnv1a_str(hash: u64, value: &str) -> u64 {
+    fnv1a_bytes(fnv1a_bytes(hash, value.as_bytes()), &[0xff])
+}
+
+/// Resolves display metadata for `@` references inside a sent user message so
+/// the transcript can render them as inline chips while leaving plain prose
+/// (such as `@username` or text inside code spans) untouched.
+pub(super) fn resolve_rendered_mentions(
+    qrow: &Qrow,
+    thread_id: Option<&str>,
+    entry: &TranscriptEntry,
+) -> RenderedMentions {
+    let text = entry.shown_text();
+    if !text.contains('@') {
+        return RenderedMentions::default();
+    }
+    let parsed_spans = parse_inline_mentions(text);
+    if parsed_spans.is_empty() {
+        return RenderedMentions::default();
+    }
+
+    let profile = active_conversation_profile(qrow, thread_id);
+    let current_profile_id = profile.map(|profile| profile.id);
+    let catalog = profile
+        .filter(|profile| profile.catalog.browses())
+        .and_then(|profile| qrow.catalog.catalog(profile.id));
+    let catalog_settings =
+        profile.map(|profile| crate::model::effective_catalog(profile, &qrow.shared_catalogs));
+    let mut tab_entries: Option<Vec<TabMentionEntry>> = None;
+
+    let mut items: HashMap<String, RenderedMention> = HashMap::new();
+    for span in parsed_spans {
+        if items.contains_key(&span.raw_token) {
+            continue;
+        }
+        let resolved = if let Some(mention) = entry
+            .mentions()
+            .iter()
+            .rfind(|mention| mention.token == span.raw_token)
+        {
+            match &mention.kind {
+                MentionKind::Table { schema, relation } => {
+                    Some((AssetIconName::Table2, format!("{schema}.{relation}"), None))
+                }
+                MentionKind::DbtModel { name, .. } => {
+                    Some((AssetIconName::Layers, name.clone(), None))
+                }
+                MentionKind::Tab { tab_id, title } => {
+                    let mut label = if !mention.label.is_empty() {
+                        mention.label.clone()
+                    } else {
+                        title.clone()
+                    };
+                    let detail = if !mention.detail.is_empty() {
+                        Some(mention.detail.clone())
+                    } else if let Some(tab) = qrow.tabs.iter().find(|tab| tab.saved.id == *tab_id) {
+                        let same_conn =
+                            current_profile_id.is_some() && tab.saved.profile == current_profile_id;
+                        if same_conn {
+                            None
+                        } else {
+                            let connection = tab
+                                .saved
+                                .profile
+                                .and_then(|id| {
+                                    qrow.profiles.iter().find(|profile| profile.id == id)
+                                })
+                                .map_or("No connection", |profile| profile.name.as_str());
+                            Some(connection.to_owned())
+                        }
+                    } else if let ParsedToken::Tab(raw) = &span.token
+                        && let Some(suffix) = raw.strip_prefix(title.as_str())
+                        && let Some(inner) = suffix
+                            .strip_prefix(" (")
+                            .and_then(|rest| rest.strip_suffix(')'))
+                        && !inner.is_empty()
+                    {
+                        if inner.chars().all(|ch| ch.is_ascii_digit()) {
+                            label = raw.clone();
+                            None
+                        } else {
+                            Some(inner.to_owned())
+                        }
+                    } else {
+                        None
+                    };
+                    Some((AssetIconName::FileCode, label, detail))
+                }
+            }
+        } else {
+            match span.token {
+                ParsedToken::Tab(raw) => {
+                    let entries =
+                        tab_entries.get_or_insert_with(|| tab_mention_entries(qrow, profile));
+                    let mut matches = entries
+                        .iter()
+                        .filter(|entry| entry.token_name.eq_ignore_ascii_case(&raw));
+                    let (label, detail) = match (matches.next(), matches.next()) {
+                        (Some(found), None) => (
+                            found.label.clone(),
+                            (!found.detail.is_empty()).then(|| found.detail.clone()),
+                        ),
+                        _ => (raw, None),
+                    };
+                    Some((AssetIconName::FileCode, label, detail))
+                }
+                ParsedToken::Dbt(raw) => Some((AssetIconName::Layers, raw, None)),
+                ParsedToken::Table(raw) => catalog.and_then(|catalog| {
+                    let settings = catalog_settings.as_ref()?;
+                    let default_schema = profile.map_or("", Profile::default_schema);
+                    resolve_table_name(catalog, settings, default_schema, &raw)
+                        .map(|(s, r, _)| (AssetIconName::Table2, format!("{s}.{r}"), None))
+                }),
+            }
+        };
+
+        if let Some((icon, label, detail)) = resolved {
+            let accessible_label = match &detail {
+                Some(detail) => format!("{label} · {detail}"),
+                None => label.clone(),
+            };
+            items.insert(
+                span.raw_token,
+                RenderedMention {
+                    icon,
+                    label,
+                    detail,
+                    accessible_label,
+                },
+            );
+        }
+    }
+
+    if items.is_empty() {
+        return RenderedMentions::default();
+    }
+
+    let mut keys: Vec<&str> = items.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for key in keys {
+        let item = &items[key];
+        let icon_tag = match item.icon {
+            AssetIconName::Table2 => b't',
+            AssetIconName::Layers => b'd',
+            AssetIconName::FileCode => b'q',
+            _ => b'o',
+        };
+        hash = fnv1a_str(hash, key);
+        hash = fnv1a_bytes(hash, &[icon_tag]);
+        hash = fnv1a_str(hash, &item.label);
+        if let Some(detail) = &item.detail {
+            hash = fnv1a_str(hash, detail);
+        }
+    }
+
+    RenderedMentions {
+        items,
+        revision: hash | 1,
+    }
 }
 
 /// Resolves mentions present in `message_text` (from recorded popup picks and
@@ -986,26 +1180,31 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn parse_inline_mentions_handles_case_insensitive_prefixes_and_boundaries() {
-        let parsed = parse_inline_mentions(
-            "Compare @table:public.orders with @DBT:mart_orders and @TAB:\"Monthly Sales\" (not a@b.com).",
-        );
+        let sample = "Compare @table:public.orders with @DBT:mart_orders and @TAB:\"Monthly Sales\" (not a@b.com).";
+        let parsed = parse_inline_mentions(sample);
         assert_eq!(
             parsed,
             vec![
                 ParsedSpan {
+                    range: 8..28,
                     raw_token: "@table:public.orders".into(),
                     token: ParsedToken::Table("public.orders".into()),
                 },
                 ParsedSpan {
+                    range: 34..50,
                     raw_token: "@DBT:mart_orders".into(),
                     token: ParsedToken::Dbt("mart_orders".into()),
                 },
                 ParsedSpan {
+                    range: 55..75,
                     raw_token: "@TAB:\"Monthly Sales\"".into(),
                     token: ParsedToken::Tab("Monthly Sales".into()),
                 },
             ]
         );
+        for span in &parsed {
+            assert_eq!(&sample[span.range.clone()], span.raw_token);
+        }
         // Edited token `@tab:Salesforce` does not produce raw_token `@tab:Sales`.
         let edited = parse_inline_mentions("Check @tab:Salesforce and contact@public.analytics.io");
         assert_eq!(edited.len(), 1);
@@ -1017,6 +1216,7 @@ mod tests {
         assert_eq!(
             parse_inline_mentions("Check @tab:\"Monthly Sales\"."),
             vec![ParsedSpan {
+                range: 6..26,
                 raw_token: "@tab:\"Monthly Sales\"".into(),
                 token: ParsedToken::Tab("Monthly Sales".into()),
             }]
@@ -1027,10 +1227,32 @@ mod tests {
         assert_eq!(
             parse_inline_mentions(&format!("Check {token} please")),
             vec![ParsedSpan {
+                range: 6..19,
                 raw_token: "@tab:\"Sales?\"".into(),
                 token: ParsedToken::Tab("Sales?".into()),
             }]
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn stored_mention_preserves_tab_connection_detail() {
+        let tab_id = Uuid::new_v4();
+        let mention = ComposerMention {
+            token: "@tab:\"Query 1 (spire (dev))\"".into(),
+            label: "Query 1".into(),
+            detail: "spire (dev)".into(),
+            kind: MentionKind::Tab {
+                tab_id,
+                title: "Query 1".into(),
+            },
+        };
+        let stored = mention.stored();
+        assert_eq!(stored.detail.as_deref(), Some("spire (dev)"));
+        let json = serde_json::to_string(&stored).expect("serialize stored mention");
+        let restored_stored: StoredMention =
+            serde_json::from_str(&json).expect("deserialize stored mention");
+        let restored = ComposerMention::from_stored(restored_stored);
+        assert_eq!(restored, mention);
     }
 
     #[::core::prelude::v1::test]

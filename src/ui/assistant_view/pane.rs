@@ -155,7 +155,7 @@ pub(in crate::ui) struct AssistantPane {
     /// The most rows that the message field grows to at this window height.
     composer_max_rows: usize,
     /// Content width presented by the shell during resize transitions.
-    layout_width: Option<Pixels>,
+    pub(super) layout_width: Option<Pixels>,
     /// Cached shaped widths for composer selector labels keyed by
     /// `(label, font_family, rem_bits)`.
     label_widths: RefCell<HashMap<(String, SharedString, u32), Pixels>>,

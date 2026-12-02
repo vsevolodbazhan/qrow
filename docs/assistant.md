@@ -189,8 +189,8 @@ Type `@` in the message field to mention workspace resources directly:
 
 Use **Up** and **Down** to select a suggestion, **Enter** or **Tab** to insert it, and
 **Esc** to close the suggestion list without leaving the message field or cancelling a
-pending query approval. Qrow bounds the injected `@` mention context to 32 KB per
-message.
+pending query approval. Sent messages show resolved `@` references as inline chips. Qrow
+bounds the injected `@` mention context to 32 KB per message.
 
 If you edit the SQL or move the selection in the query tab while the assistant works,
 Qrow does not overwrite your edit or run a different selection silently. Instead, Qrow

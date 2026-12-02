@@ -35,6 +35,12 @@ pub type MarkdownBlockRenderFn =
 /// Parser for a single inline AST node; follows the block parser contract.
 type MarkdownInlineParserFn = MarkdownBlockParserFn;
 
+/// Splits an inline plain-text run into custom inline nodes.
+type MarkdownInlineTextParserFn =
+    dyn for<'a> Fn(&str, &MarkdownParseContext<'a>) -> Vec<(Range<usize>, MarkdownNode)>
+        + Send
+        + Sync;
+
 /// Produces a native GPUI inline element, or `None` for atomic text fallback.
 /// Read prepared resources here; start asynchronous work outside rendering.
 type MarkdownInlineRenderFn = dyn Fn(&MarkdownNode, &InlineRenderContext, &mut Window, &mut App) -> Option<InlineElement>
@@ -55,6 +61,18 @@ pub trait MarkdownPlugin: Send + Sync + 'static {
 
     /// Convert an mdast node into a custom Markdown node.
     fn parse(&self, node: &mdast::Node, cx: &MarkdownParseContext<'_>) -> Option<MarkdownNode>;
+
+    /// Split an inline plain-text run into custom inline nodes.
+    ///
+    /// Returned ranges are UTF-8 byte offsets into `text`, sorted and
+    /// non-overlapping. Text outside the ranges stays ordinary text.
+    fn parse_inline_text(
+        &self,
+        _text: &str,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Vec<(Range<usize>, MarkdownNode)> {
+        Vec::new()
+    }
 
     /// Render a custom Markdown node produced by this plugin.
     fn render(&self, node: &MarkdownNode, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
@@ -250,6 +268,7 @@ pub struct MarkdownExtensions {
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
+    inline_text_parsers: Vec<Arc<MarkdownInlineTextParserFn>>,
     inline_renderers: HashMap<SharedString, Arc<MarkdownInlineRenderFn>>,
     revision: u64,
     parser_revision: u64,
@@ -340,9 +359,15 @@ impl MarkdownExtensions {
             extensions
         } else {
             let mut extensions = self;
+            let text_parser = parser.clone();
             extensions
                 .inline_parsers
                 .push(Arc::new(move |node, cx| parser.parse(node, cx)));
+            extensions
+                .inline_text_parsers
+                .push(Arc::new(move |text, cx| {
+                    text_parser.parse_inline_text(text, cx)
+                }));
             extensions.inline_renderers.insert(
                 name,
                 Arc::new(move |node, context, window, cx| {
@@ -371,6 +396,7 @@ impl MarkdownExtensions {
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()
+            && self.inline_text_parsers.len() == other.inline_text_parsers.len()
             && self.inline_renderers.len() == other.inline_renderers.len()
             && self
                 .inline_renderers
@@ -445,6 +471,37 @@ impl MarkdownExtensions {
         self.inline_parsers
             .iter()
             .find_map(|parser| parser(node, cx))
+    }
+
+    pub(crate) fn parse_inline_text(
+        &self,
+        text: &str,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Vec<(Range<usize>, MarkdownNode)> {
+        if self.inline_text_parsers.is_empty() || text.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        for parser in &self.inline_text_parsers {
+            matches.extend(parser(text, cx).into_iter().filter(|(range, _)| {
+                range.start < range.end
+                    && range.end <= text.len()
+                    && text.is_char_boundary(range.start)
+                    && text.is_char_boundary(range.end)
+            }));
+        }
+        if matches.len() > 1 {
+            matches.sort_by_key(|(range, _)| range.start);
+        }
+        let mut accepted = Vec::with_capacity(matches.len());
+        let mut cursor = 0;
+        for (range, node) in matches {
+            if range.start >= cursor {
+                cursor = range.end;
+                accepted.push((range, node));
+            }
+        }
+        accepted
     }
 
     pub(crate) fn render_inline(

@@ -122,6 +122,8 @@ pub enum StoredMentionKind {
 pub struct StoredMention {
     pub token: String,
     pub kind: StoredMentionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
