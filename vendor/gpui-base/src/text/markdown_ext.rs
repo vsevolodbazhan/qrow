@@ -317,14 +317,10 @@ fn consume_continuation_prefix(src: &str) -> usize {
 
 /// Count leading `(' ' | '\t' | '>')` bytes emitted into `decoded` by
 /// `src_tail` (immediately after a continuation line's leading
-/// `(' ' | '\t' | '>')*` prefix), using the same escape, entity, and EOL rules
-/// as [`try_decode_line`]. Returns `(emitted_ws_bytes, reached_end)`.
-fn measure_tail_ws_len(
-    src_tail: &str,
-    merge_leading_lf_entity: bool,
-    line_ends_with_lf: bool,
-    expected_eol: u8,
-) -> (usize, bool) {
+/// `(' ' | '\t' | '>')*` prefix when at least one literal `'>'` precedes
+/// `src_tail`), using the same escape, entity, and EOL rules as
+/// [`try_decode_line`]. Returns `(emitted_ws_bytes, reached_end)`.
+fn measure_tail_ws_len(src_tail: &str, line_ends_with_lf: bool, expected_eol: u8) -> (usize, bool) {
     let mut rel = 0usize;
     let mut ws = 0usize;
     while rel < src_tail.len() {
@@ -343,10 +339,6 @@ fn measure_tail_ws_len(
         if s.as_bytes()[0] == b'&'
             && let Some((ent_len, ent_dec)) = decode_markdown_entity(s)
         {
-            if rel == 0 && merge_leading_lf_entity && ent_dec == "\n" {
-                rel += ent_len;
-                continue;
-            }
             if ent_dec == "\r" {
                 let next_rel = rel + ent_len;
                 if let Some((lf_len, lf_dec)) = decode_markdown_entity(&s[ent_len..])
@@ -723,37 +715,35 @@ fn map_markdown_source_ranges_impl(
             if found.is_none() && prefix_end > 0 && decoded.as_bytes().get(dec_idx) == Some(&b'>') {
                 let (tail_ws_len, reached_end) = measure_tail_ws_len(
                     &line_src[prefix_end..content_end],
-                    prev_ended_with_bare_cr,
                     line_ends_with_lf,
                     expected_eol,
                 );
-                if !reached_end || !has_line_ending || expected_eol != b' ' {
-                    let dec_ws_len = decoded[dec_idx..]
-                        .bytes()
-                        .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
-                        .count();
-                    if let Some(literal_len) = dec_ws_len.checked_sub(tail_ws_len)
-                        && let Some(cut4) = prefix_end.checked_sub(literal_len)
-                        && !candidates[..n_candidates].contains(&Some(cut4))
-                    {
-                        found = try_decode_line(
-                            line_src,
-                            src_idx,
-                            content_end,
-                            cut4,
-                            false,
-                            prev_ended_with_bare_cr,
-                            has_line_ending,
-                            line_ends_with_lf,
-                            expected_eol,
-                            decoded,
-                            dec_idx,
-                            &starts,
-                            &ends,
-                            start_cursor,
-                            end_cursor,
-                        );
-                    }
+                let extra_eol = usize::from(reached_end && has_line_ending && expected_eol == b' ');
+                let dec_ws_len = decoded[dec_idx..]
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t' | b'>'))
+                    .count();
+                if let Some(literal_len) = dec_ws_len.checked_sub(tail_ws_len + extra_eol)
+                    && let Some(cut4) = prefix_end.checked_sub(literal_len)
+                    && !candidates[..n_candidates].contains(&Some(cut4))
+                {
+                    found = try_decode_line(
+                        line_src,
+                        src_idx,
+                        content_end,
+                        cut4,
+                        false,
+                        prev_ended_with_bare_cr,
+                        has_line_ending,
+                        line_ends_with_lf,
+                        expected_eol,
+                        decoded,
+                        dec_idx,
+                        &starts,
+                        &ends,
+                        start_cursor,
+                        end_cursor,
+                    );
                 }
             }
             found

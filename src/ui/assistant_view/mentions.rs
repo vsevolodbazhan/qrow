@@ -1623,6 +1623,53 @@ mod tests {
             ),
             vec![Some(6..17), Some(gt65k_dec.len() - 11..gt65k_dec.len())]
         );
+        // Bare CR followed by literal `>` and `&#10;` (does NOT merge CRLF)
+        // and flattened line breaks (`keeps_line_breaks = false`) with a
+        // continuation line containing only literal `>`.
+        let cr_gt_lf_src = "intro @tab:Orders\r>      >     >&#10; @tab:Orders";
+        let cr_gt_lf_dec = "intro @tab:Orders\n>\n @tab:Orders";
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                cr_gt_lf_src,
+                cr_gt_lf_dec,
+                true,
+                false,
+                &[6..17, cr_gt_lf_src.len() - 11..cr_gt_lf_src.len()],
+            ),
+            vec![
+                Some(6..17),
+                Some(cr_gt_lf_dec.len() - 11..cr_gt_lf_dec.len()),
+            ]
+        );
+        let cr_gt_lf_flat_dec = "intro @tab:Orders >  @tab:Orders";
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                cr_gt_lf_src,
+                cr_gt_lf_flat_dec,
+                false,
+                false,
+                &[6..17, cr_gt_lf_src.len() - 11..cr_gt_lf_src.len()],
+            ),
+            vec![
+                Some(6..17),
+                Some(cr_gt_lf_flat_dec.len() - 11..cr_gt_lf_flat_dec.len()),
+            ]
+        );
+        let flat_gt_only_src = "intro @tab:Orders\n>      >     >\n>      > @tab:Orders";
+        let flat_gt_only_dec = "intro @tab:Orders > @tab:Orders";
+        assert_eq!(
+            gpui_kit::component::text::MarkdownParseContext::map_markdown_source_ranges(
+                flat_gt_only_src,
+                flat_gt_only_dec,
+                false,
+                false,
+                &[6..17, flat_gt_only_src.len() - 11..flat_gt_only_src.len()],
+            ),
+            vec![
+                Some(6..17),
+                Some(flat_gt_only_dec.len() - 11..flat_gt_only_dec.len()),
+            ]
+        );
         // Escaped opening tilde (`\~@tab:Orders~`) keeps the literal trailing `~`.
         assert_eq!(
             parse_inline_mentions(r"\~@tab:Orders~"),
