@@ -36,10 +36,9 @@ pub type MarkdownBlockRenderFn =
 type MarkdownInlineParserFn = MarkdownBlockParserFn;
 
 /// Splits an inline plain-text run into custom inline nodes.
-type MarkdownInlineTextParserFn =
-    dyn for<'a> Fn(&str, &MarkdownParseContext<'a>) -> Vec<(Range<usize>, MarkdownNode)>
-        + Send
-        + Sync;
+type MarkdownInlineTextParserFn = dyn for<'a> Fn(&str, &MarkdownParseContext<'a>) -> Vec<(Range<usize>, MarkdownNode)>
+    + Send
+    + Sync;
 
 /// Produces a native GPUI inline element, or `None` for atomic text fallback.
 /// Read prepared resources here; start asynchronous work outside rendering.
@@ -96,11 +95,16 @@ pub trait MarkdownPlugin: Send + Sync + 'static {
 pub struct MarkdownParseContext<'a> {
     source: &'a str,
     offset: usize,
+    pub(crate) text_range: Option<Range<usize>>,
 }
 
 impl<'a> MarkdownParseContext<'a> {
     pub(crate) fn new(source: &'a str, offset: usize) -> Self {
-        Self { source, offset }
+        Self {
+            source,
+            offset,
+            text_range: None,
+        }
     }
 
     /// Source text for the Markdown fragment currently being parsed.
@@ -112,6 +116,21 @@ impl<'a> MarkdownParseContext<'a> {
     /// fragment.
     pub fn offset(&self) -> usize {
         self.offset
+    }
+
+    /// Full-document UTF-8 source byte range of the current `Node::Text` run
+    /// during [`MarkdownPlugin::parse_inline_text`].
+    pub fn text_range(&self) -> Option<Range<usize>> {
+        self.text_range.clone()
+    }
+
+    /// Raw Markdown source slice of the current `Node::Text` run during
+    /// [`MarkdownPlugin::parse_inline_text`].
+    pub fn text_source(&self) -> Option<&'a str> {
+        let range = self.text_range.as_ref()?;
+        let start = range.start.checked_sub(self.offset)?;
+        let end = range.end.checked_sub(self.offset)?;
+        self.source.get(start..end)
     }
 
     /// Source slice for a specific mdast node.

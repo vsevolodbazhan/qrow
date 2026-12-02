@@ -10,8 +10,9 @@ use gpui_kit::component::tooltip::Tooltip;
 const MENTION_NODE_NAME: &str = "qrow-mention";
 
 struct MentionMarkdownPlugin {
-    mentions: HashMap<String, RenderedMention>,
-    decoded_aliases: Vec<(String, RenderedMention)>,
+    /// Resolved mentions keyed by their exact UTF-8 byte range in the full
+    /// message text (sorted, non-overlapping).
+    spans: Vec<(Range<usize>, RenderedMention)>,
     max_chip_width: Pixels,
 }
 
@@ -31,58 +32,64 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
     fn parse_inline_text(
         &self,
         text: &str,
-        _cx: &MarkdownParseContext<'_>,
+        cx: &MarkdownParseContext<'_>,
     ) -> Vec<(Range<usize>, MarkdownNode)> {
+        let Some(node_range) = cx.text_range() else {
+            return Vec::new();
+        };
+        let exact_source = cx.text_source() == Some(text);
         let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::new();
-        // Match unique, non-colliding decoded aliases first (longest-first) so
-        // an escaped-quote title containing another `@...` token claims its full
-        // span before the inner text is scanned separately.
-        for (alias, rendered) in &self.decoded_aliases {
-            if alias.is_empty() {
+        let mut cursor = 0;
+
+        for (span, rendered) in &self.spans {
+            if span.end <= node_range.start {
                 continue;
             }
-            let mut search_from = 0;
-            while let Some(rel) = text[search_from..].find(alias.as_str()) {
-                let start = search_from + rel;
-                let end = start + alias.len();
-                let valid_before = text[..start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(is_allowed_before_mention);
-                let valid_after = text[end..]
-                    .chars()
-                    .next()
-                    .is_none_or(is_allowed_after_mention_alias);
-                let overlaps = out
-                    .iter()
-                    .any(|(existing, _)| start < existing.end && existing.start < end);
-                if valid_before && valid_after && !overlaps {
-                    let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
-                        .text(rendered.raw_token.clone())
-                        .markdown(rendered.raw_token.clone())
-                        .accessibility_label(rendered.accessible_label.clone());
-                    out.push((start..end, node));
-                    search_from = end;
-                } else {
+            if span.start >= node_range.end {
+                break;
+            }
+            if span.start < node_range.start || span.end > node_range.end {
+                continue;
+            }
+            let mapped_range = if exact_source {
+                let start = span.start - node_range.start;
+                let end = span.end - node_range.start;
+                (start >= cursor
+                    && end <= text.len()
+                    && text.is_char_boundary(start)
+                    && text.is_char_boundary(end))
+                .then_some(start..end)
+            } else {
+                let decoded = unescape_commonmark_punctuation(&rendered.raw_token);
+                let mut found = None;
+                let mut search_from = cursor;
+                while let Some(rel) = text[search_from..].find(decoded.as_str()) {
+                    let start = search_from + rel;
+                    let end = start + decoded.len();
+                    let valid_before = text[..start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(is_allowed_before_mention);
+                    let valid_after = text[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(is_allowed_after_mention_alias);
+                    if valid_before && valid_after {
+                        found = Some(start..end);
+                        break;
+                    }
                     search_from = start + 1;
                 }
-            }
-        }
-        for span in parse_inline_mentions(text) {
-            let overlaps = out.iter().any(|(existing, _)| {
-                span.range.start < existing.end && existing.start < span.range.end
-            });
-            if overlaps {
-                continue;
-            }
-            let Some(rendered) = self.mentions.get(&span.raw_token).cloned() else {
-                continue;
+                found
             };
-            let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
-                .text(rendered.raw_token.clone())
-                .markdown(rendered.raw_token)
-                .accessibility_label(rendered.accessible_label);
-            out.push((span.range, node));
+            if let Some(mapped) = mapped_range {
+                cursor = mapped.end;
+                let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
+                    .text(rendered.raw_token.clone())
+                    .markdown(rendered.raw_token.clone())
+                    .accessibility_label(rendered.accessible_label.clone());
+                out.push((mapped, node));
+            }
         }
         out
     }
@@ -457,7 +464,7 @@ fn message_entry(
     };
     let user_extensions = (entry.speaker == Speaker::User).then(|| {
         let mut extensions = MarkdownExtensions::default().line_breaks();
-        if !rendered_mentions.items.is_empty() {
+        if !rendered_mentions.spans.is_empty() {
             let pane_width = pane
                 .upgrade()
                 .and_then(|pane| pane.read(cx).layout_width)
@@ -476,8 +483,7 @@ fn message_entry(
             let max_chip_width = bubble_inner_width.min(qrow.ui_px(480.));
             extensions = extensions
                 .plugin(MentionMarkdownPlugin {
-                    mentions: rendered_mentions.items,
-                    decoded_aliases: rendered_mentions.decoded_aliases,
+                    spans: rendered_mentions.spans,
                     max_chip_width,
                 })
                 .parser_revision(rendered_mentions.revision);

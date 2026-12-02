@@ -104,7 +104,10 @@ fn is_mention_terminator(ch: char) -> bool {
 /// formatting and parsing always agree on exact token boundaries.
 fn needs_quoting(value: &str) -> bool {
     value.is_empty()
-        || value.ends_with('.')
+        || value
+            .chars()
+            .next_back()
+            .is_some_and(|ch| matches!(ch, '.' | ':' | '*' | '~'))
         || value
             .chars()
             .any(|ch| is_mention_terminator(ch) || matches!(ch, '\\' | '(' | '[' | '{'))
@@ -174,21 +177,26 @@ pub(super) fn active_mention_query(text: &str, cursor: usize) -> Option<ActiveMe
         }
     }
     // Compute full token end from `@` so completing inside a scope prefix like
-    // `@t|ab:"Monthly Sales"` replaces the entire old token including the quote.
+    // `@t|ab:"Monthly Sales"` replaces the entire old token including the quote,
+    // without eating closing Markdown delimiters or subsequent lines of an
+    // invalid/multiline quote.
     let after_at = &text[at + 1..];
     let (_, after_scope) = parse_scope_prefix(after_at);
     let scope_len = after_at.len() - after_scope.len();
     let token_end = if after_scope.starts_with('"') {
-        scan_quoted_segment(after_scope).map_or(caret, |(_, consumed, _)| {
-            (at + 1 + scope_len + consumed).max(caret)
-        })
+        scan_quoted_segment(after_scope)
+            .filter(|(_, _, valid)| *valid)
+            .map_or(caret, |(_, consumed, _)| {
+                (at + 1 + scope_len + consumed).max(caret)
+            })
     } else {
         let tail = &text[caret..];
-        let tail_len = tail
+        let raw_tail_len = tail
             .char_indices()
             .find(|&(_, ch)| is_mention_terminator(ch))
             .map_or(tail.len(), |(idx, _)| idx);
-        caret + tail_len
+        let trimmed_tail = tail[..raw_tail_len].trim_end_matches(['.', ':', '*', '~']);
+        caret + trimmed_tail.len()
     };
     Some(ActiveMention {
         range: at..token_end,
@@ -556,22 +564,18 @@ pub(super) struct RenderedMention {
     pub accessible_label: String,
 }
 
-/// Resolved inline `@` references for a single transcript entry, plus a stable
-/// parser revision so `TextViewState` reparses only when resolved metadata changes.
+/// Resolved inline `@` references for a single transcript entry, keyed by their
+/// exact UTF-8 byte range in `entry.shown_text()`, plus a stable parser
+/// revision so `TextViewState` reparses only when resolved metadata changes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct RenderedMentions {
-    pub items: HashMap<String, RenderedMention>,
-    /// Tokens whose CommonMark-decoded form differs from `raw_token` (for
-    /// example `@tab:"Sales \"East\""` decoded to `@tab:"Sales "East""`),
-    /// sorted longest-first so `parse_inline_text` can still match them cleanly.
-    pub decoded_aliases: Vec<(String, RenderedMention)>,
+    pub spans: Vec<(Range<usize>, RenderedMention)>,
     pub revision: u64,
 }
 
 /// Unescapes CommonMark ASCII punctuation escapes (`\"`, `\\`, etc.) so a raw
-/// mention token can still match inside `mdast::Node::Text` after Markdown
-/// decoding.
-fn unescape_commonmark_punctuation(raw: &str) -> String {
+/// mention token can still be located inside decoded `mdast::Node::Text`.
+pub(super) fn unescape_commonmark_punctuation(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -642,13 +646,10 @@ pub(super) fn parse_inline_mentions(text: &str) -> Vec<ParsedSpan> {
                     .char_indices()
                     .find(|&(_, ch)| is_mention_terminator(ch))
                     .map_or(after_prefix.len(), |(idx, _)| idx);
-                let mut value = after_prefix[..end_idx].trim_end_matches('.');
-                // Only trim closing Markdown emphasis delimiters (`*`, `~`) when
-                // the matching delimiter opened the mention before `@`, so
-                // literal names like `@tab:Orders~Archive` stay intact.
-                if let Some(delim) = prev.filter(|ch| matches!(ch, '*' | '~')) {
-                    value = value.trim_end_matches(delim).trim_end_matches('.');
-                }
+                // Strip trailing sentence punctuation and closing Markdown
+                // emphasis delimiters (`**`, `~~`, `:`, `.`) without splitting
+                // mid-token punctuation such as `@tab:Orders~Archive`.
+                let value = after_prefix[..end_idx].trim_end_matches(['.', ':', '*', '~']);
                 (value.to_owned(), end_idx, value.len())
             };
         let prefix_len = rest.len() - after_prefix.len();
@@ -808,14 +809,13 @@ pub(super) fn resolve_rendered_mentions(
         return RenderedMentions::default();
     }
 
-    let mut items: HashMap<String, RenderedMention> = HashMap::new();
+    let mut spans: Vec<(Range<usize>, RenderedMention)> = Vec::new();
     // Drive rendering from the exact same `parse_inline_mentions` spans as the
-    // send path so chips never misrepresent what context the assistant received.
+    // send path so chips never misrepresent what context the assistant received,
+    // and carry exact source byte ranges so duplicate or decoded spellings
+    // never collide across occurrences.
     for span in parsed_spans {
-        if items.contains_key(&span.raw_token) {
-            continue;
-        }
-        if let Some(mention) = entry
+        let resolved = if let Some(mention) = entry
             .mentions()
             .iter()
             .rfind(|mention| mention.token == span.raw_token)
@@ -824,93 +824,76 @@ pub(super) fn resolve_rendered_mentions(
                 ParsedToken::Tab(raw) => Some(raw.as_str()),
                 _ => None,
             };
-            let rendered =
-                rendered_from_recorded(qrow, current_profile_id, mention, parsed_tab_raw);
-            items.insert(span.raw_token, rendered);
-            continue;
-        }
-        let resolved = match span.token {
-            ParsedToken::Tab(raw) => {
-                let entries = tab_entries.get_or_insert_with(|| tab_mention_entries(qrow, profile));
-                let mut matches = entries
-                    .iter()
-                    .filter(|entry| entry.token_name.eq_ignore_ascii_case(&raw));
-                match (matches.next(), matches.next()) {
-                    (Some(found), None) => Some((
-                        AssetIconName::FileCode,
-                        found.label.clone(),
-                        (!found.detail.is_empty()).then(|| found.detail.clone()),
-                    )),
-                    _ => None,
+            Some(rendered_from_recorded(
+                qrow,
+                current_profile_id,
+                mention,
+                parsed_tab_raw,
+            ))
+        } else {
+            let resolved = match span.token {
+                ParsedToken::Tab(raw) => {
+                    let entries =
+                        tab_entries.get_or_insert_with(|| tab_mention_entries(qrow, profile));
+                    let mut matches = entries
+                        .iter()
+                        .filter(|entry| entry.token_name.eq_ignore_ascii_case(&raw));
+                    match (matches.next(), matches.next()) {
+                        (Some(found), None) => Some((
+                            AssetIconName::FileCode,
+                            found.label.clone(),
+                            (!found.detail.is_empty()).then(|| found.detail.clone()),
+                        )),
+                        _ => None,
+                    }
                 }
-            }
-            ParsedToken::Dbt(raw) => dbt_project.as_ref().and_then(|project| {
-                let pos = project.resolve(&raw).ok()?;
-                let entry = project.index.entry(pos);
-                Some((AssetIconName::Layers, entry.name.to_string(), None))
-            }),
-            ParsedToken::Table(raw) => catalog.and_then(|catalog| {
-                let settings = catalog_settings.as_ref()?;
-                let default_schema = profile.map_or("", Profile::default_schema);
-                resolve_table_name(catalog, settings, default_schema, &raw)
-                    .map(|(s, r, _)| (AssetIconName::Table2, format!("{s}.{r}"), None))
-            }),
-        };
-
-        if let Some((icon, label, detail)) = resolved {
-            let accessible_label = match &detail {
-                Some(detail) => format!("{label} · {detail}"),
-                None => label.clone(),
+                ParsedToken::Dbt(raw) => dbt_project.as_ref().and_then(|project| {
+                    let pos = project.resolve(&raw).ok()?;
+                    let entry = project.index.entry(pos);
+                    Some((AssetIconName::Layers, entry.name.to_string(), None))
+                }),
+                ParsedToken::Table(raw) => catalog.and_then(|catalog| {
+                    let settings = catalog_settings.as_ref()?;
+                    let default_schema = profile.map_or("", Profile::default_schema);
+                    resolve_table_name(catalog, settings, default_schema, &raw)
+                        .map(|(s, r, _)| (AssetIconName::Table2, format!("{s}.{r}"), None))
+                }),
             };
-            let raw_token = span.raw_token;
-            items.insert(
-                raw_token.clone(),
+            resolved.map(|(icon, label, detail)| {
+                let accessible_label = match &detail {
+                    Some(detail) => format!("{label} · {detail}"),
+                    None => label.clone(),
+                };
                 RenderedMention {
-                    raw_token,
+                    raw_token: span.raw_token,
                     icon,
                     label,
                     detail,
                     accessible_label,
-                },
-            );
+                }
+            })
+        };
+
+        if let Some(rendered) = resolved {
+            spans.push((span.range, rendered));
         }
     }
 
-    if items.is_empty() {
+    if spans.is_empty() {
         return RenderedMentions::default();
     }
 
-    // Only emit a decoded alias when its CommonMark-unescaped spelling is unique
-    // and does not collide with another literal token in the same message.
-    let mut decoded_counts: HashMap<String, usize> = HashMap::new();
-    for rendered in items.values() {
-        let decoded = unescape_commonmark_punctuation(&rendered.raw_token);
-        *decoded_counts.entry(decoded).or_default() += 1;
-    }
-    let mut decoded_aliases: Vec<(String, RenderedMention)> = items
-        .values()
-        .filter_map(|rendered| {
-            let decoded = unescape_commonmark_punctuation(&rendered.raw_token);
-            let unique = decoded != rendered.raw_token
-                && !items.contains_key(&decoded)
-                && decoded_counts.get(&decoded).copied().unwrap_or(0) == 1;
-            unique.then(|| (decoded, rendered.clone()))
-        })
-        .collect();
-    decoded_aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-
-    let mut keys: Vec<&str> = items.keys().map(String::as_str).collect();
-    keys.sort_unstable();
     let mut hash: u64 = 0xcbf29ce484222325;
-    for key in keys {
-        let item = &items[key];
+    for (range, item) in &spans {
         let icon_tag = match item.icon {
             AssetIconName::Table2 => b't',
             AssetIconName::Layers => b'd',
             AssetIconName::FileCode => b'q',
             _ => b'o',
         };
-        hash = fnv1a_str(hash, key);
+        hash = fnv1a_bytes(hash, &(range.start as u64).to_le_bytes());
+        hash = fnv1a_bytes(hash, &(range.end as u64).to_le_bytes());
+        hash = fnv1a_str(hash, &item.raw_token);
         hash = fnv1a_bytes(hash, &[icon_tag]);
         hash = fnv1a_str(hash, &item.label);
         if let Some(detail) = &item.detail {
@@ -919,8 +902,7 @@ pub(super) fn resolve_rendered_mentions(
     }
 
     RenderedMentions {
-        items,
-        decoded_aliases,
+        spans,
         revision: hash | 1,
     }
 }
@@ -1346,10 +1328,12 @@ mod tests {
         assert!(parse_inline_mentions("Check @tab:\"Line1\nLine2\" please").is_empty());
         assert!(parse_inline_mentions("Check @tab:\"Draft @public.orders\ncontinued\"").is_empty());
         assert!(parse_inline_mentions("Check @tab:\"Draft\nsee @public.orders\"").is_empty());
-        // Literal punctuation like `~` stays intact when not wrapped in emphasis.
+        // Literal punctuation like `~` stays intact, while trailing Markdown
+        // emphasis and colons (`**See @public.orders**`, `**@tab:Orders**:`)
+        // resolve cleanly in both send and render paths.
         assert_eq!(
             parse_inline_mentions(
-                "Check @tab:Orders~Archive and **@tab:Orders** and ~~@public.orders~~."
+                "Check @tab:Orders~Archive, **See @public.orders**, and **@tab:Orders**: ok."
             ),
             vec![
                 ParsedSpan {
@@ -1358,16 +1342,34 @@ mod tests {
                     token: ParsedToken::Tab("Orders~Archive".into()),
                 },
                 ParsedSpan {
-                    range: 32..43,
-                    raw_token: "@tab:Orders".into(),
-                    token: ParsedToken::Tab("Orders".into()),
-                },
-                ParsedSpan {
-                    range: 52..66,
+                    range: 33..47,
                     raw_token: "@public.orders".into(),
                     token: ParsedToken::Table("public.orders".into()),
                 },
+                ParsedSpan {
+                    range: 57..68,
+                    raw_token: "@tab:Orders".into(),
+                    token: ParsedToken::Tab("Orders".into()),
+                },
             ]
+        );
+        // Active mention autocomplete preserves closing `**` and never eats
+        // subsequent lines of an invalid/multiline quote.
+        let bold_draft = "**@tab:Ord**";
+        assert_eq!(
+            active_mention_query(bold_draft, 10),
+            Some(ActiveMention {
+                range: 2..10,
+                query: "tab:Ord".into(),
+            })
+        );
+        let multiline_draft = "@tab:\"Draft\nKeep this line\"";
+        assert_eq!(
+            active_mention_query(multiline_draft, 5),
+            Some(ActiveMention {
+                range: 0..5,
+                query: "tab:".into(),
+            })
         );
         assert_eq!(
             unescape_commonmark_punctuation(r#"@tab:"Sales \"East\"""#),

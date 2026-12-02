@@ -223,9 +223,11 @@ fn parse_paragraph(
             } else {
                 val.value.replace("\r\n", " ").replace(['\n', '\r'], " ")
             };
+            let mut text_parse_cx = MarkdownParseContext::new(source, cx.offset);
+            text_parse_cx.text_range = span.map(|s| s.start..s.end);
             let splits = cx
                 .markdown_extensions
-                .parse_inline_text(&normalized, &parse_cx);
+                .parse_inline_text(&normalized, &text_parse_cx);
             if splits.is_empty() {
                 text = normalized;
                 paragraph.push_str(&text);
