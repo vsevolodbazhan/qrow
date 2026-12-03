@@ -133,7 +133,7 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             + icon_size
             + px(4.)
             + if detail.is_some() {
-                px(16.)
+                px(6.)
             } else {
                 Pixels::ZERO
             };
@@ -198,14 +198,9 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             .when_some(detail, |chip, detail| {
                 chip.child(
                     div()
-                        .flex_shrink_0()
-                        .text_color(tokens.colors.muted_foreground.opacity(0.6))
-                        .child("·"),
-                )
-                .child(
-                    div()
                         .min_w_0()
                         .max_w(detail_max_width)
+                        .ml(px(2.))
                         .truncate()
                         .font_weight(FontWeight::NORMAL)
                         .text_color(tokens.colors.muted_foreground)
