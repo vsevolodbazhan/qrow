@@ -99,8 +99,14 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             None,
         );
         let text_height = sample.ascent + sample.descent;
+        let inner_line_height = text_height.ceil();
         let chip_height = (context.line_height() - px(3.)).max((text_height + px(3.)).ceil());
-        let baseline = (chip_height + sample.ascent - sample.descent) / 2.;
+        // IBM Plex Sans includes top internal leading in `ascent`, which pushes
+        // glyphs slightly below the optical center of a bordered chip. Lift the
+        // text runs by 1 pt inside the chip and shift the reported baseline by
+        // the same amount so chip text stays locked to surrounding prose.
+        let text_lift = px(1.);
+        let baseline = (chip_height + sample.ascent - sample.descent) / 2. - text_lift + px(0.5);
 
         let label_width = window
             .text_system()
@@ -129,11 +135,16 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             }
             None => (Pixels::ZERO, false),
         };
-        let chrome = px(14.)
+        let rem = window.rem_size();
+        let pad_x = rem * 0.375;
+        let gap = rem * 0.25;
+        let detail_ml = px(2.);
+        let chrome = px(2.)
+            + pad_x * 2.
             + icon_size
-            + px(4.)
+            + gap
             + if detail.is_some() {
-                px(6.)
+                gap + detail_ml
             } else {
                 Pixels::ZERO
             };
@@ -169,15 +180,15 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             .aria_label(rendered.accessible_label.clone())
             .h(chip_height)
             .max_w(self.max_chip_width)
-            .px_1p5()
-            .gap_1()
+            .px(pad_x)
+            .gap(gap)
             .items_center()
             .rounded(tokens.radius.sm)
             .border_1()
             .border_color(border)
             .bg(bg)
             .text_size(chip_font_size)
-            .line_height(chip_height)
+            .line_height(inner_line_height)
             .when(truncated, |chip| {
                 chip.tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
             })
@@ -190,6 +201,7 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
             .child(
                 div()
                     .min_w_0()
+                    .pb(text_lift * 2.)
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.colors.foreground)
@@ -200,7 +212,8 @@ impl MarkdownPlugin for MentionMarkdownPlugin {
                     div()
                         .min_w_0()
                         .max_w(detail_max_width)
-                        .ml(px(2.))
+                        .ml(detail_ml)
+                        .pb(text_lift * 2.)
                         .truncate()
                         .font_weight(FontWeight::NORMAL)
                         .text_color(tokens.colors.muted_foreground)
