@@ -255,6 +255,8 @@ impl Qrow {
             .insert(thread_id.to_owned(), state);
         let titling = self.assistant_state.title_history_reads.contains(thread_id);
         if matches!(state, LocalTranscript::Loaded { .. }) {
+            self.assistant_pane
+                .update(cx, |pane, cx| pane.refresh_transcript_search(cx));
             if titling {
                 self.assistant_state.title_history_reads.remove(thread_id);
                 if !self.send_assistant_title_request(thread_id, cx) {
@@ -304,6 +306,8 @@ impl Qrow {
 
     /// Saves the changed transcripts after a short delay.
     pub(in crate::ui) fn schedule_transcript_save(&mut self, cx: &mut Context<Self>) {
+        self.assistant_pane
+            .update(cx, |pane, cx| pane.refresh_transcript_search(cx));
         if self.assistant_state.store.is_none() || self.assistant_state.save_transcripts.is_some() {
             return;
         }

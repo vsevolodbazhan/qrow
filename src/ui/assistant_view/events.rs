@@ -178,6 +178,8 @@ impl Qrow {
         self.assistant_state.pending_titles.remove(&id);
         self.assistant_state.title_history_reads.remove(&id);
         self.delete_local_transcript(&id);
+        self.assistant_pane
+            .update(cx, |pane, cx| pane.refresh_transcript_search(cx));
         self.changed(cx);
     }
 

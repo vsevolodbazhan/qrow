@@ -1794,6 +1794,9 @@ pub struct AssistantConversation {
     /// from another thread; cleared once the first turn is taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_context: Option<String>,
+    /// Pinned conversations stay at the top of the conversation list.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// The connection notes that Qrow last sent in a conversation.
@@ -1819,6 +1822,7 @@ impl AssistantConversation {
             detached_profile: None,
             sent_notes: None,
             fork_context: None,
+            pinned: false,
         }
     }
 

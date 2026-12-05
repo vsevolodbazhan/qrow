@@ -168,7 +168,26 @@ pub(in crate::ui) struct AssistantPane {
     mention_dismissed: Option<(Range<usize>, String)>,
     /// Scroll handle keeping the keyboard-selected mention row visible.
     mention_scroll: ScrollHandle,
-    _subscriptions: [Subscription; 3],
+    /// When true, the thread list shows only conversations for the active tab's connection.
+    pub(super) thread_list_connection_only: bool,
+    /// Whether the thread list is currently rendered on screen.
+    thread_list_visible: std::cell::Cell<bool>,
+    /// Thread ID to scroll into view the next time the thread list renders.
+    pub(super) pending_reveal_thread: RefCell<Option<String>>,
+    /// Current normalized search query for background transcript search.
+    pub(super) transcript_search_query: String,
+    /// Cached background full-text transcript match snippets (`thread_id -> snippet`).
+    pub(super) transcript_search_hits: HashMap<String, String>,
+    /// True while the initial background scan for the current query is still running.
+    pub(super) transcript_search_pending: bool,
+    /// True when transcript data changed while a scan was already running or the
+    /// thread list was hidden, scheduling one follow-up scan without starving.
+    transcript_search_dirty: bool,
+    /// Active profile used for the last connection-scoped search.
+    transcript_search_profile: Option<Uuid>,
+    transcript_search_generation: Arc<std::sync::atomic::AtomicU64>,
+    transcript_search_task: Option<Task<()>>,
+    _subscriptions: [Subscription; 4],
 }
 
 impl AssistantPane {
@@ -204,13 +223,22 @@ impl AssistantPane {
             cx.observe(qrow, |pane, qrow, cx| {
                 let qrow = qrow.read(cx);
                 if !qrow.assistant_state.open || !qrow.settings.assistant.enabled {
+                    pane.thread_list_visible.set(false);
                     return;
                 }
                 let (rows, typography) = (qrow.assistant_rows(), Typography::of(qrow));
+                let active_profile = qrow.active_profile();
                 pane.sync_rows(rows, cx);
                 if pane.typography.as_ref() != Some(&typography) {
                     pane.typography = Some(typography);
                     pane.transcript.update(cx, |list, cx| list.remeasure(cx));
+                }
+                if pane.thread_list_connection_only
+                    && !pane.transcript_search_query.is_empty()
+                    && pane.transcript_search_profile != active_profile
+                {
+                    pane.transcript_search_profile = active_profile;
+                    pane.restart_transcript_search_for_scope(cx);
                 }
                 cx.notify();
             }),
@@ -234,6 +262,18 @@ impl AssistantPane {
                 }
                 cx.notify();
             }),
+            // Run debounced background full-text transcript search when search text changes.
+            cx.observe(&thread_search, |pane, input, cx| {
+                let raw = input.read(cx).value().to_string();
+                let normalized = crate::assistant::transcripts::normalize_search_query(&raw);
+                if normalized != pane.transcript_search_query {
+                    pane.start_transcript_search_for_query(
+                        normalized,
+                        Duration::from_millis(100),
+                        cx,
+                    );
+                }
+            }),
         ];
         Self {
             qrow: qrow.downgrade(),
@@ -255,6 +295,16 @@ impl AssistantPane {
             mention_last_query: None,
             mention_dismissed: None,
             mention_scroll: ScrollHandle::new(),
+            thread_list_connection_only: false,
+            thread_list_visible: std::cell::Cell::new(false),
+            pending_reveal_thread: RefCell::new(None),
+            transcript_search_query: String::new(),
+            transcript_search_hits: HashMap::new(),
+            transcript_search_pending: false,
+            transcript_search_dirty: false,
+            transcript_search_profile: None,
+            transcript_search_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            transcript_search_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -312,8 +362,220 @@ impl AssistantPane {
         self.mention_last_query = None;
         self.mention_dismissed = None;
         self.mention_scroll.scroll_to_item(0);
+        self.thread_list_connection_only = false;
+        self.pending_reveal_thread.borrow_mut().take();
+        self.transcript_search_query.clear();
+        self.transcript_search_hits.clear();
+        self.transcript_search_pending = false;
+        self.transcript_search_dirty = false;
+        self.transcript_search_profile = None;
+        self.transcript_search_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.transcript_search_task = None;
         self.transcript.update(cx, |list, cx| list.reset(0, cx));
         cx.notify();
+    }
+
+    /// Requests that the thread list scroll `thread_id` into view on its next render.
+    pub(in crate::ui) fn reveal_thread_in_list(&self, thread_id: String) {
+        *self.pending_reveal_thread.borrow_mut() = Some(thread_id);
+    }
+
+    /// Coalesces transcript updates into active background search without
+    /// cancelling an in-flight scan (avoiding starvation during live streaming).
+    pub(in crate::ui) fn refresh_transcript_search(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_search_query.is_empty() {
+            return;
+        }
+        if !self.thread_list_visible.get() || self.transcript_search_task.is_some() {
+            self.transcript_search_dirty = true;
+            return;
+        }
+        self.transcript_search_dirty = false;
+        let generation = self
+            .transcript_search_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.spawn_transcript_search(generation, Duration::from_millis(50), cx);
+    }
+
+    /// Restarts an active search immediately when the connection scope changes.
+    pub(super) fn restart_transcript_search_for_scope(&mut self, cx: &mut Context<Self>) {
+        if self.transcript_search_query.is_empty() {
+            return;
+        }
+        let generation = self
+            .transcript_search_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.transcript_search_hits.clear();
+        self.transcript_search_pending = true;
+        if !self.thread_list_visible.get() {
+            self.transcript_search_task = None;
+            self.transcript_search_dirty = true;
+            cx.notify();
+            return;
+        }
+        self.transcript_search_dirty = false;
+        self.spawn_transcript_search(generation, Duration::ZERO, cx);
+        cx.notify();
+    }
+
+    fn start_transcript_search_for_query(
+        &mut self,
+        query: String,
+        debounce: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self
+            .transcript_search_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.transcript_search_dirty = false;
+        self.transcript_search_hits.clear();
+        if query.is_empty() {
+            self.transcript_search_query.clear();
+            self.transcript_search_pending = false;
+            self.transcript_search_profile = None;
+            self.transcript_search_task = None;
+            cx.notify();
+            return;
+        }
+        self.transcript_search_query = query;
+        self.transcript_search_pending = true;
+        self.spawn_transcript_search(generation, debounce, cx);
+        cx.notify();
+    }
+
+    fn spawn_transcript_search(
+        &mut self,
+        generation: u64,
+        debounce: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.transcript_search_query.clone();
+        let qrow_weak = self.qrow.clone();
+        let connection_only = self.thread_list_connection_only;
+        let gen_counter = Arc::clone(&self.transcript_search_generation);
+        self.transcript_search_task = Some(cx.spawn(async move |pane, cx| {
+            if !debounce.is_zero() {
+                cx.background_executor().timer(debounce).await;
+            }
+            if gen_counter.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return;
+            }
+            let snapshot = cx.update(|cx| {
+                let qrow_entity = qrow_weak.upgrade()?;
+                let qrow = qrow_entity.read(cx);
+                let active_profile = qrow.active_profile();
+                let filter_profile = connection_only.then_some(active_profile).flatten();
+                let store_dir = qrow
+                    .assistant_state
+                    .store
+                    .as_ref()
+                    .map(|store| store.directory().to_path_buf());
+                let candidates: Vec<(String, Vec<String>, bool)> = qrow
+                    .assistant
+                    .conversations
+                    .iter()
+                    .filter(|conversation| {
+                        filter_profile.is_none_or(|profile_id| {
+                            qrow.conversation_profile(conversation) == Some(profile_id)
+                        })
+                    })
+                    .map(|conversation| {
+                        let fully_loaded = matches!(
+                            qrow.assistant_state.local.get(&conversation.thread_id),
+                            Some(LocalTranscript::Loaded { .. })
+                        );
+                        let mem = qrow
+                            .assistant_state
+                            .transcripts
+                            .get(&conversation.thread_id)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .filter(|entry| {
+                                        matches!(entry.speaker, Speaker::User | Speaker::Assistant)
+                                    })
+                                    .map(|entry| entry.text().to_owned())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        (conversation.thread_id.clone(), mem, !fully_loaded)
+                    })
+                    .collect();
+                Some((active_profile, store_dir, candidates))
+            });
+            let Some((active_profile, store_dir, candidates)) = snapshot else {
+                return;
+            };
+            let needle = query.clone();
+            let worker_gen = Arc::clone(&gen_counter);
+            let hits = cx
+                .background_executor()
+                .spawn(async move {
+                    let is_cancelled =
+                        || worker_gen.load(std::sync::atomic::Ordering::Relaxed) != generation;
+                    let mut hits = HashMap::new();
+                    for (thread_id, mem_texts, also_search_file) in candidates {
+                        if is_cancelled() {
+                            return HashMap::new();
+                        }
+                        let mut snippet = None;
+                        for text in &mem_texts {
+                            if is_cancelled() {
+                                return HashMap::new();
+                            }
+                            if let Some(found) =
+                                crate::assistant::transcripts::match_snippet(text, &needle)
+                            {
+                                snippet = Some(found);
+                                break;
+                            }
+                        }
+                        if snippet.is_none()
+                            && also_search_file
+                            && let Some(dir) = store_dir.as_deref()
+                        {
+                            snippet =
+                                crate::assistant::transcripts::search_transcript_file_cancellable(
+                                    dir,
+                                    &thread_id,
+                                    &needle,
+                                    is_cancelled,
+                                );
+                        }
+                        if let Some(snippet) = snippet {
+                            hits.insert(thread_id, snippet);
+                        }
+                    }
+                    hits
+                })
+                .await;
+            let _ = pane.update(cx, |pane, cx| {
+                if pane
+                    .transcript_search_generation
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    == generation
+                    && pane.transcript_search_query == query
+                {
+                    pane.transcript_search_hits = hits;
+                    pane.transcript_search_pending = false;
+                    pane.transcript_search_profile = active_profile;
+                    pane.transcript_search_task = None;
+                    if pane.transcript_search_dirty && pane.thread_list_visible.get() {
+                        pane.transcript_search_dirty = false;
+                        let next_gen = pane
+                            .transcript_search_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        pane.spawn_transcript_search(next_gen, Duration::from_millis(150), cx);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn active_mention(
@@ -442,18 +704,28 @@ impl Render for AssistantPane {
         };
         // A layout change can reveal a transcript without a selection action.
         // Defer acknowledgement until this render releases the pane borrow.
-        let unread_visible = {
+        let (show_threads, unread_visible) = {
             let qrow = qrow.read(cx);
             let width = self
                 .layout_width
                 .unwrap_or_else(|| qrow.assistant_width(window.viewport_size().width));
             let narrow = width < qrow.ui_px(600.);
-            (!narrow || !show_thread_list(narrow, self.thread_list_override))
+            let show_threads = show_thread_list(narrow, self.thread_list_override);
+            let unread_visible = (!narrow || !show_threads)
                 && qrow
                     .shown_conversation()
                     .run
-                    .is_some_and(|run| run.unread.is_some())
+                    .is_some_and(|run| run.unread.is_some());
+            (show_threads, unread_visible)
         };
+        self.thread_list_visible.set(show_threads);
+        if show_threads
+            && !self.transcript_search_query.is_empty()
+            && self.transcript_search_dirty
+            && self.transcript_search_task.is_none()
+        {
+            self.refresh_transcript_search(cx);
+        }
         if unread_visible {
             self.read_visible_reply(window, cx);
         }
@@ -610,9 +882,6 @@ impl AssistantPane {
         let active_turn = run.is_some_and(|run| run.active_turn.is_some());
         let first_message = shown.first_message;
         let pending_approval = shown.pending_approval;
-        let busy = displayed
-            .as_deref()
-            .is_some_and(|thread| qrow.thread_status(thread).busy());
         // A conversation of another harness shows its saved copy. Its next
         // message needs that harness.
         let other_harness = displayed
@@ -871,7 +1140,7 @@ impl AssistantPane {
                             .icon(IconName::Ellipsis)
                             .accessibility_label("Conversation actions")
                             .tooltip("Conversation actions")
-                            .disabled(displayed.is_none() || busy)
+                            .disabled(displayed.is_none())
                             .dropdown_menu({
                                 let menu = qrow.conversation_menu(selected, &self.qrow);
                                 move |popup, _, _| menu.build(popup)
