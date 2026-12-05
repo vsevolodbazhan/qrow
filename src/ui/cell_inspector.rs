@@ -152,7 +152,6 @@ impl HighlightedContent {
 }
 
 pub(super) struct CellInspectorView {
-    qrow: WeakEntity<Qrow>,
     snapshot: Option<CellSnapshot>,
     mode: DisplayMode,
     wrap: bool,
@@ -166,12 +165,7 @@ pub(super) struct CellInspectorView {
 }
 
 impl CellInspectorView {
-    fn new(
-        qrow: WeakEntity<Qrow>,
-        snapshot: CellSnapshot,
-        code_font: SharedString,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(snapshot: CellSnapshot, code_font: SharedString, cx: &mut Context<Self>) -> Self {
         let mode = if snapshot.formatted.has_formatted() {
             DisplayMode::Formatted
         } else {
@@ -180,7 +174,6 @@ impl CellInspectorView {
         let wrap = !snapshot.formatted.has_formatted();
         let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_all();
         let mut view = Self {
-            qrow,
             snapshot: Some(snapshot),
             mode,
             wrap,
@@ -310,29 +303,17 @@ impl CellInspectorView {
         }
     }
 
-    fn step_row(&self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let Some(next_row) = snapshot.target.row.checked_add_signed(delta) else {
-            return;
-        };
-        if next_row >= snapshot.row_count {
-            return;
-        }
-        let target = CellTarget {
-            row: next_row,
-            ..snapshot.target
-        };
-        let _ = self.qrow.update(cx, |qrow, cx| {
-            qrow.select_and_inspect_cell(target, window, cx);
-        });
+    fn target_and_count(&self) -> Option<(CellTarget, usize)> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| (snapshot.target, snapshot.row_count))
     }
 
     fn render_chunk(&mut self, position: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(content) = self.content.as_mut() else {
             return div().into_any_element();
         };
+        let total_chunks = content.chunks.len();
         let Some(chunk) = content.chunks.get(position) else {
             return div().into_any_element();
         };
@@ -356,7 +337,7 @@ impl CellInspectorView {
             .min_w_0()
             .px_3()
             .when(position == 0, |el| el.pt_2())
-            .when(position + 1 == self.list.item_count(), |el| el.pb_2())
+            .when(position + 1 == total_chunks, |el| el.pb_2())
             .font_family(self.code_font.clone())
             .text_xs()
             .text_color(cx.theme().foreground)
@@ -651,8 +632,7 @@ impl Qrow {
             cx.notify();
             return;
         }
-        let weak = cx.weak_entity();
-        let view = cx.new(|cx| CellInspectorView::new(weak.clone(), snapshot, code_font, cx));
+        let view = cx.new(|cx| CellInspectorView::new(snapshot, code_font, cx));
         self.cell_inspector = Some(view.clone());
         // Opening the cell inspector replaces any open dbt details sheet so
         // sheet state stays unambiguous.
@@ -673,8 +653,8 @@ impl Qrow {
             let (column_name, data_type, row_info) = view.read(cx).header_info();
             let prev_disabled = row_info.is_none_or(|(row, _)| row == 0);
             let next_disabled = row_info.is_none_or(|(row, count)| row + 1 >= count);
-            let prev_view = view.clone();
-            let next_view = view.clone();
+            let prev_qrow = weak.clone();
+            let next_qrow = weak.clone();
             let title_bar = h_flex()
                 .flex_1()
                 .min_w_0()
@@ -728,8 +708,9 @@ impl Qrow {
                                     .tooltip("Previous row")
                                     .accessibility_label("Previous row")
                                     .on_click(move |_, window, cx| {
-                                        prev_view
-                                            .update(cx, |view, cx| view.step_row(-1, window, cx));
+                                        let _ = prev_qrow.update(cx, |qrow, cx| {
+                                            qrow.step_inspected_row(-1, window, cx)
+                                        });
                                     }),
                             )
                             .child(
@@ -741,8 +722,9 @@ impl Qrow {
                                     .tooltip("Next row")
                                     .accessibility_label("Next row")
                                     .on_click(move |_, window, cx| {
-                                        next_view
-                                            .update(cx, |view, cx| view.step_row(1, window, cx));
+                                        let _ = next_qrow.update(cx, |qrow, cx| {
+                                            qrow.step_inspected_row(1, window, cx)
+                                        });
                                     }),
                             ),
                     )
@@ -763,6 +745,31 @@ impl Qrow {
                     let _ = close.update(cx, |this, cx| this.cell_inspector_closed(window, cx));
                 })
         });
+    }
+
+    /// Step the inspected cell by `delta` rows inside its result table.
+    fn step_inspected_row(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, row_count)) = self
+            .cell_inspector
+            .as_ref()
+            .and_then(|view| view.read(cx).target_and_count())
+        else {
+            return;
+        };
+        let Some(next_row) = target.row.checked_add_signed(delta) else {
+            return;
+        };
+        if next_row >= row_count {
+            return;
+        }
+        self.select_and_inspect_cell(
+            CellTarget {
+                row: next_row,
+                ..target
+            },
+            window,
+            cx,
+        );
     }
 
     /// Select `target` in its result table (advancing pagination if needed) and
@@ -843,7 +850,7 @@ impl Qrow {
         });
     }
 
-    fn cell_inspector_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn cell_inspector_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cell_inspector = None;
         let tab = &self.tabs[self.active];
         if tab.panel.selected == Panel::Results && !tab.shown_result().chart_open {

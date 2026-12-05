@@ -1355,6 +1355,21 @@ impl Qrow {
             .on_action(cx.listener(|this, _: &InspectCell, window, cx| {
                 this.inspect_selected_cell(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
+                    if window.has_active_sheet(cx) && !this.dialog_open() && this.menu.is_none() {
+                        window.close_sheet(cx);
+                        if this.cell_inspector.is_some() {
+                            this.cell_inspector_closed(window, cx);
+                        }
+                        if this.dbt_details.is_some() {
+                            this.dbt_details_closed(window, cx);
+                        }
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| {
                 this.toggle_assistant(window, cx)
             }))

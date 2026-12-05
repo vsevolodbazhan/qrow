@@ -1585,8 +1585,9 @@ fn keyboard(table: &Entity<TableState<Results>>) -> Div {
             }
         })
         .capture_action(move |_: &Cancel, window, cx| {
-            // Escape clears a selection; without one, it goes on to the window.
-            if !table_keys(window) {
+            // Escape closes an open side sheet first; otherwise it clears a
+            // cell selection or goes on to the window.
+            if !table_keys(window) || window.has_active_sheet(cx) {
                 return;
             }
             cancel.update(cx, |state, cx| {

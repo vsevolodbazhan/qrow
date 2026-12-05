@@ -225,10 +225,10 @@ Ctrl replaces ⌘. To change a shortcut, open **Settings → Shortcuts**. The pa
 commands in groups: Query, Tabs, Results, Result Grid, Editor, Connections,
 Assistant, Dialogs, and Application. Each command has one shortcut or none.
 Some commands do not have a default shortcut, for example **Cancel Query**,
-**Export Results**, **Next Tab**, **Pin Result**, **Refresh Metadata**,
-**Focus Editor**, **New Workspace**, **Manage Workspaces**, **Import
-Workspace**, **Export Workspace**, and **Back Up Workspace**. Give them a
-shortcut on this page.
+**Export Results**, **Inspect Cell**, **Toggle Chart**, **Next Tab**, **Pin
+Result**, **Refresh Metadata**, **Focus Editor**, **New Workspace**, **Manage
+Workspaces**, **Import Workspace**, **Export Workspace**, and **Back Up
+Workspace**. Give them a shortcut on this page.
 
 To set a shortcut:
 

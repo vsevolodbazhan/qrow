@@ -79,7 +79,12 @@ Qrow changes these files:
   Before, the page scrolled only until the group was visible, so its heading
   stopped in the middle of the page.
 - `src/sheet.rs`: `Sheet::margin_bottom` keeps a band at the bottom of the
-  window free. The dbt details sheet ends above the status bar.
+  window free. The dbt details sheet and Cell Value Inspector end above the
+  status bar. When `Sheet::overlay(false)` is set, `Sheet` omits its full-window
+  `.occlude()` backdrop so pointer clicks reach the workspace behind a non-modal
+  side sheet (for example selecting another cell while the Cell Value Inspector
+  is open). Qrow's `cell_inspector` UI tests verify live cell selection behind
+  the open sheet.
 - `src/table/state.rs`: when the rows overflow the body, each row and the
   header end with room for the vertical scrollbar after their cells, so it
   covers no text, while row backgrounds, stripes, the selection tint, and
