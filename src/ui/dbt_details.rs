@@ -68,6 +68,7 @@ impl Qrow {
             )
         });
         self.dbt_details = Some(view.clone());
+        self.cell_inspector = None;
         self.open_dbt_details_sheet(view, window, cx);
     }
 
@@ -149,7 +150,7 @@ impl Qrow {
     /// The user closed the details sheet. The way back through the lineage
     /// closes with it: only the back button goes back.
     /// A sheet that a tree row opened gives the focus back to that row.
-    fn dbt_details_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dbt_details_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dbt_details = None;
         if let Some(origin) = self.dbt_details_origin.take() {
             let tree = self.catalog.state.clone();

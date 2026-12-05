@@ -1,0 +1,1434 @@
+//! Pure data classification, auto-detection, aggregation, binning, and
+//! downsampling for lightweight query result charts.
+
+use crate::export::Rows;
+use crate::model::Column;
+use std::collections::{HashMap, HashSet};
+
+/// Maximum plotted points in a line chart before uniform downsampling applies.
+pub const MAX_LINE_POINTS: usize = 500;
+
+/// Maximum categories shown in a bar chart.
+pub const MAX_BAR_CATEGORIES: usize = 30;
+
+/// Maximum plotted points in a scatter plot before deterministic stride
+/// sampling applies.
+pub const MAX_SCATTER_POINTS: usize = 4_000;
+
+/// Maximum characters kept in a category or X-axis label before ellipsis.
+const MAX_LABEL_CHARS: usize = 24;
+
+/// Supported chart types for result visualization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChartKind {
+    Line,
+    Bar,
+    Scatter,
+    Histogram,
+}
+
+impl ChartKind {
+    pub const ALL: [Self; 4] = [Self::Line, Self::Bar, Self::Scatter, Self::Histogram];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Line => "Line",
+            Self::Bar => "Bar",
+            Self::Scatter => "Scatter",
+            Self::Histogram => "Histogram",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Bar => "bar",
+            Self::Scatter => "scatter",
+            Self::Histogram => "histogram",
+        }
+    }
+}
+
+/// How multiple rows sharing an X key are combined in Bar and Line charts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Aggregation {
+    Sum,
+    Average,
+    Count,
+    Min,
+    Max,
+}
+
+impl Aggregation {
+    pub const ALL: [Self; 5] = [Self::Sum, Self::Average, Self::Count, Self::Min, Self::Max];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sum => "Sum",
+            Self::Average => "Average",
+            Self::Count => "Count",
+            Self::Min => "Min",
+            Self::Max => "Max",
+        }
+    }
+}
+
+/// Histogram bin count mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinCount {
+    Auto,
+    Fixed(usize),
+}
+
+impl BinCount {
+    pub const CHOICES: [Self; 4] = [
+        Self::Auto,
+        Self::Fixed(10),
+        Self::Fixed(20),
+        Self::Fixed(30),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Fixed(10) => "10 bins",
+            Self::Fixed(20) => "20 bins",
+            Self::Fixed(30) => "30 bins",
+            Self::Fixed(_) => "Custom",
+        }
+    }
+}
+
+/// Coarse column role derived from SQL metadata and sample values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnRole {
+    Numeric,
+    Temporal,
+    Categorical,
+}
+
+/// Active chart configuration for one result tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChartConfig {
+    pub kind: ChartKind,
+    /// Primary axis column (X for Line/Bar/Scatter, Value for Histogram).
+    pub x_column: Option<usize>,
+    /// Value axis column (Y for Line/Bar/Scatter; `None` in Bar means Row count).
+    pub y_column: Option<usize>,
+    pub aggregation: Aggregation,
+    pub bins: BinCount,
+}
+
+impl ChartConfig {
+    /// Pick a sensible default chart and axes directly from the result schema
+    /// and loaded rows so one click shows a useful chart immediately.
+    pub fn auto_detect(columns: &[Column], rows: &Rows) -> Self {
+        let roles = classify_columns(columns, rows);
+        let first_temporal = roles.iter().position(|&r| r == ColumnRole::Temporal);
+        let first_categorical = roles.iter().position(|&r| r == ColumnRole::Categorical);
+        let numerics: Vec<usize> = roles
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, &r)| (r == ColumnRole::Numeric).then_some(ix))
+            .collect();
+
+        if let (Some(x), Some(&y)) = (first_temporal, numerics.first()) {
+            return Self {
+                kind: ChartKind::Line,
+                x_column: Some(x),
+                y_column: Some(y),
+                aggregation: Aggregation::Sum,
+                bins: BinCount::Auto,
+            };
+        }
+        if let (Some(x), Some(&y)) = (first_categorical, numerics.first()) {
+            return Self {
+                kind: ChartKind::Bar,
+                x_column: Some(x),
+                y_column: Some(y),
+                aggregation: Aggregation::Sum,
+                bins: BinCount::Auto,
+            };
+        }
+        if numerics.len() >= 2 {
+            return Self {
+                kind: ChartKind::Scatter,
+                x_column: Some(numerics[0]),
+                y_column: Some(numerics[1]),
+                aggregation: Aggregation::Sum,
+                bins: BinCount::Auto,
+            };
+        }
+        if let Some(&only_num) = numerics.first() {
+            return Self {
+                kind: ChartKind::Histogram,
+                x_column: Some(only_num),
+                y_column: None,
+                aggregation: Aggregation::Count,
+                bins: BinCount::Auto,
+            };
+        }
+        if let Some(x) = first_categorical.or(first_temporal) {
+            return Self {
+                kind: ChartKind::Bar,
+                x_column: Some(x),
+                y_column: None,
+                aggregation: Aggregation::Count,
+                bins: BinCount::Auto,
+            };
+        }
+        Self {
+            kind: ChartKind::Bar,
+            x_column: None,
+            y_column: None,
+            aggregation: Aggregation::Count,
+            bins: BinCount::Auto,
+        }
+    }
+
+    /// Adjust `x_column` and `y_column` when the user switches chart type so
+    /// valid columns for the new chart kind are picked automatically.
+    pub fn switch_kind(&mut self, kind: ChartKind, columns: &[Column], rows: &Rows) {
+        self.kind = kind;
+        let roles = classify_columns(columns, rows);
+        let numerics: Vec<usize> = roles
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, &r)| (r == ColumnRole::Numeric).then_some(ix))
+            .collect();
+        let is_numeric =
+            |col: Option<usize>| col.is_some_and(|c| roles.get(c) == Some(&ColumnRole::Numeric));
+
+        match kind {
+            ChartKind::Line => {
+                if self.x_column.is_none_or(|c| c >= columns.len()) {
+                    self.x_column = roles
+                        .iter()
+                        .position(|&r| r == ColumnRole::Temporal)
+                        .or_else(|| (!columns.is_empty()).then_some(0));
+                }
+                if !is_numeric(self.y_column) {
+                    self.y_column = numerics
+                        .iter()
+                        .copied()
+                        .find(|&c| Some(c) != self.x_column)
+                        .or_else(|| numerics.first().copied());
+                }
+            }
+            ChartKind::Bar => {
+                if self.x_column.is_none_or(|c| c >= columns.len()) {
+                    self.x_column = roles
+                        .iter()
+                        .position(|&r| r == ColumnRole::Categorical)
+                        .or_else(|| (!columns.is_empty()).then_some(0));
+                }
+                if self.y_column.is_some() && !is_numeric(self.y_column) {
+                    self.y_column = numerics
+                        .iter()
+                        .copied()
+                        .find(|&c| Some(c) != self.x_column)
+                        .or_else(|| numerics.first().copied());
+                }
+                if self.y_column.is_none() {
+                    self.aggregation = Aggregation::Count;
+                }
+            }
+            ChartKind::Scatter => {
+                if !is_numeric(self.x_column) {
+                    self.x_column = numerics.first().copied();
+                }
+                if !is_numeric(self.y_column) || self.y_column == self.x_column {
+                    self.y_column = numerics
+                        .iter()
+                        .copied()
+                        .find(|&c| Some(c) != self.x_column)
+                        .or_else(|| numerics.first().copied());
+                }
+            }
+            ChartKind::Histogram => {
+                if !is_numeric(self.x_column) {
+                    self.x_column = self
+                        .y_column
+                        .filter(|&c| roles.get(c) == Some(&ColumnRole::Numeric))
+                        .or_else(|| numerics.first().copied());
+                }
+            }
+        }
+    }
+}
+
+/// Prepared chart payload ready for rendering.
+#[derive(Clone, Debug)]
+pub enum ChartDataset {
+    Line(LineSeries),
+    Bar(BarSeries),
+    Scatter(ScatterSeries),
+    Histogram(HistogramSeries),
+    Empty(EmptyReason),
+}
+
+impl ChartDataset {
+    /// Short scope note shown on the right of the chart controls bar.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Line(s) => {
+                let mut parts = vec![format!(
+                    "{} {}",
+                    crate::logs::group_digits(s.total_rows),
+                    if s.total_rows == 1 { "row" } else { "rows" }
+                )];
+                if let Some(original) = s.downsampled_from {
+                    parts.push(format!(
+                        "sampled {} of {}",
+                        crate::logs::group_digits(s.points.len()),
+                        crate::logs::group_digits(original)
+                    ));
+                }
+                if s.null_rows > 0 {
+                    parts.push(format!(
+                        "{} skipped",
+                        crate::logs::group_digits(s.null_rows)
+                    ));
+                }
+                parts.join(" · ")
+            }
+            Self::Bar(s) => {
+                let mut parts = Vec::new();
+                if s.truncated_categories {
+                    parts.push(format!(
+                        "Top {} of {} categories",
+                        s.bars.len(),
+                        crate::logs::group_digits(s.total_categories)
+                    ));
+                } else {
+                    parts.push(format!(
+                        "{} {}",
+                        crate::logs::group_digits(s.total_rows),
+                        if s.total_rows == 1 { "row" } else { "rows" }
+                    ));
+                }
+                if s.null_rows > 0 {
+                    parts.push(format!(
+                        "{} skipped",
+                        crate::logs::group_digits(s.null_rows)
+                    ));
+                }
+                parts.join(" · ")
+            }
+            Self::Scatter(s) => {
+                let mut parts = Vec::new();
+                if s.sampled {
+                    parts.push(format!(
+                        "Sampled {} of {} points",
+                        crate::logs::group_digits(s.points.len()),
+                        crate::logs::group_digits(s.valid_points)
+                    ));
+                } else {
+                    parts.push(format!(
+                        "{} {}",
+                        crate::logs::group_digits(s.points.len()),
+                        if s.points.len() == 1 {
+                            "point"
+                        } else {
+                            "points"
+                        }
+                    ));
+                }
+                if s.null_rows > 0 {
+                    parts.push(format!(
+                        "{} skipped",
+                        crate::logs::group_digits(s.null_rows)
+                    ));
+                }
+                parts.join(" · ")
+            }
+            Self::Histogram(s) => {
+                let mut parts = vec![format!(
+                    "{} {} · {} {}",
+                    crate::logs::group_digits(s.valid_rows),
+                    if s.valid_rows == 1 { "value" } else { "values" },
+                    s.bin_count,
+                    if s.bin_count == 1 { "bin" } else { "bins" }
+                )];
+                if s.null_rows > 0 {
+                    parts.push(format!(
+                        "{} skipped",
+                        crate::logs::group_digits(s.null_rows)
+                    ));
+                }
+                parts.join(" · ")
+            }
+            Self::Empty(_) => String::new(),
+        }
+    }
+}
+
+/// Reason a chart cannot be rendered for the current result/configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmptyReason {
+    NoRows,
+    NoNumericColumns(ChartKind),
+    NeedTwoNumericColumns,
+    NoPlottableValues,
+}
+
+impl EmptyReason {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::NoRows => "No rows to chart",
+            Self::NoNumericColumns(ChartKind::Line) => "Line chart needs a numeric Y column",
+            Self::NoNumericColumns(ChartKind::Histogram) => "Histogram needs a numeric column",
+            Self::NoNumericColumns(_) => "No numeric columns",
+            Self::NeedTwoNumericColumns => "Scatter plot needs two numeric columns",
+            Self::NoPlottableValues => "No plottable values",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::NoRows => "Run a query that returns rows to view a chart.",
+            Self::NoNumericColumns(ChartKind::Line) => {
+                "Switch to a Bar chart to count categories, or select a numeric column."
+            }
+            Self::NoNumericColumns(ChartKind::Histogram) => {
+                "Switch to a Bar chart or run a query with a numeric column."
+            }
+            Self::NoNumericColumns(_) => "Run a query with numeric columns to plot values.",
+            Self::NeedTwoNumericColumns => {
+                "Choose another chart type or run a query with two numeric columns."
+            }
+            Self::NoPlottableValues => "All rows in the selected column are NULL or non-numeric.",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LinePoint {
+    pub label: String,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LineSeries {
+    pub points: Vec<LinePoint>,
+    pub y_label: String,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub total_rows: usize,
+    pub null_rows: usize,
+    pub downsampled_from: Option<usize>,
+    pub aggregated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarDatum {
+    pub label: String,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct BarSeries {
+    pub bars: Vec<BarDatum>,
+    pub value_label: String,
+    pub total_rows: usize,
+    pub total_categories: usize,
+    pub null_rows: usize,
+    pub truncated_categories: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScatterPoint {
+    pub x: f64,
+    pub y: f64,
+    pub row_index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScatterSeries {
+    pub points: Vec<ScatterPoint>,
+    pub x_label: String,
+    pub y_label: String,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub total_rows: usize,
+    pub valid_points: usize,
+    pub null_rows: usize,
+    pub sampled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistogramBin {
+    pub label: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistogramSeries {
+    pub bins: Vec<HistogramBin>,
+    pub column_label: String,
+    pub total_rows: usize,
+    pub valid_rows: usize,
+    pub null_rows: usize,
+    pub bin_count: usize,
+}
+
+/// Classify each column in `columns` using SQL type names and a lightweight
+/// sample of up to 10 non-null values for temporal strings.
+pub fn classify_columns(columns: &[Column], rows: &Rows) -> Vec<ColumnRole> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_ix, col)| classify_column(col, col_ix, rows))
+        .collect()
+}
+
+fn classify_column(column: &Column, col_ix: usize, rows: &Rows) -> ColumnRole {
+    let lower = column.data_type.trim().to_ascii_lowercase();
+    let base = lower
+        .split(['(', '<', '['])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if matches!(
+        base,
+        "tinyint"
+            | "smallint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "float"
+            | "real"
+            | "double"
+            | "double precision"
+            | "float4"
+            | "float8"
+            | "decimal"
+            | "numeric"
+            | "number"
+            | "hugeint"
+            | "utinyint"
+            | "usmallint"
+            | "uinteger"
+            | "ubigint"
+    ) {
+        return ColumnRole::Numeric;
+    }
+    if matches!(
+        base,
+        "date"
+            | "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp without time zone"
+            | "timestamp_ntz"
+            | "timestamp_ltz"
+            | "datetime"
+            | "time"
+            | "time with time zone"
+            | "time without time zone"
+    ) {
+        return ColumnRole::Temporal;
+    }
+
+    // Check up to 10 non-null sample values for ISO dates/timestamps in
+    // string columns (common when queries format dates with `DATE_FORMAT`).
+    let mut sampled = 0usize;
+    let mut all_temporal = true;
+    for row_ix in 0..rows.len().min(64) {
+        let Some(cell) = rows
+            .get(row_ix)
+            .and_then(|r| r.get(col_ix))
+            .and_then(|c| c.as_deref())
+        else {
+            continue;
+        };
+        sampled += 1;
+        if !looks_like_iso_temporal(cell.trim()) {
+            all_temporal = false;
+            break;
+        }
+        if sampled >= 10 {
+            break;
+        }
+    }
+    if sampled > 0 && all_temporal {
+        return ColumnRole::Temporal;
+    }
+
+    ColumnRole::Categorical
+}
+
+fn looks_like_iso_temporal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    // YYYY-MM-DD (minimum 10 bytes)
+    if bytes.len() < 10 {
+        return false;
+    }
+    bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 10 || matches!(bytes[10], b'T' | b' '))
+}
+
+/// Parse a cell string into a finite `f64`, rejecting `NaN` and infinities.
+pub fn parse_finite_f64(raw: &str) -> Option<f64> {
+    let value: f64 = raw.trim().parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+/// Build a render-ready [`ChartDataset`] from `columns`, `rows`, and `config`.
+pub fn build_dataset(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartDataset {
+    if rows.is_empty() || columns.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoRows);
+    }
+    let roles = classify_columns(columns, rows);
+    match config.kind {
+        ChartKind::Line => build_line(columns, &roles, rows, config),
+        ChartKind::Bar => build_bar(columns, rows, config),
+        ChartKind::Scatter => build_scatter(columns, &roles, rows, config),
+        ChartKind::Histogram => build_histogram(columns, &roles, rows, config),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Accumulator {
+    sum: f64,
+    count: usize,
+    min: f64,
+    max: f64,
+}
+
+impl Accumulator {
+    fn new(v: f64) -> Self {
+        Self {
+            sum: v,
+            count: 1,
+            min: v,
+            max: v,
+        }
+    }
+
+    fn push(&mut self, v: f64) {
+        self.sum += v;
+        self.count += 1;
+        if v < self.min {
+            self.min = v;
+        }
+        if v > self.max {
+            self.max = v;
+        }
+    }
+
+    fn finish(&self, agg: Aggregation) -> f64 {
+        match agg {
+            Aggregation::Sum => self.sum,
+            Aggregation::Average => self.sum / self.count as f64,
+            Aggregation::Count => self.count as f64,
+            Aggregation::Min => self.min,
+            Aggregation::Max => self.max,
+        }
+    }
+}
+
+fn build_line(
+    columns: &[Column],
+    roles: &[ColumnRole],
+    rows: &Rows,
+    config: &ChartConfig,
+) -> ChartDataset {
+    let Some(x_col) = config.x_column.filter(|&c| c < columns.len()) else {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    };
+    let Some(y_col) = config
+        .y_column
+        .filter(|&c| c < columns.len() && roles[c] == ColumnRole::Numeric)
+    else {
+        return ChartDataset::Empty(EmptyReason::NoNumericColumns(ChartKind::Line));
+    };
+
+    let x_role = roles[x_col];
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, Accumulator> = HashMap::new();
+    let mut null_rows = 0usize;
+    let mut had_duplicates = false;
+
+    for row_ix in 0..rows.len() {
+        let Some(row) = rows.get(row_ix) else {
+            continue;
+        };
+        let x_val = row.get(x_col).and_then(|c| c.as_deref());
+        let y_val = row
+            .get(y_col)
+            .and_then(|c| c.as_deref())
+            .and_then(parse_finite_f64);
+        let (Some(x_raw), Some(y_num)) = (x_val, y_val) else {
+            null_rows += 1;
+            continue;
+        };
+        let key = x_raw.trim().to_owned();
+        match groups.get_mut(&key) {
+            Some(acc) => {
+                had_duplicates = true;
+                acc.push(y_num);
+            }
+            None => {
+                order.push(key.clone());
+                groups.insert(key, Accumulator::new(y_num));
+            }
+        }
+    }
+
+    if order.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    }
+
+    // Sort chronologically for temporal columns or numerically for numeric X.
+    match x_role {
+        ColumnRole::Temporal => order.sort(),
+        ColumnRole::Numeric => order.sort_by(|a, b| {
+            let fa = parse_finite_f64(a);
+            let fb = parse_finite_f64(b);
+            match (fa, fb) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                _ => a.cmp(b),
+            }
+        }),
+        ColumnRole::Categorical => {}
+    }
+
+    let mut points: Vec<LinePoint> = order
+        .into_iter()
+        .filter_map(|key| {
+            let acc = groups.get(&key)?;
+            // When every X value is unique, plot the raw Y value directly so
+            // switching from a Count-aggregated Bar chart does not silently
+            // plot a flat line of `1` while the aggregation picker is hidden.
+            let value = if had_duplicates {
+                acc.finish(config.aggregation)
+            } else {
+                acc.sum
+            };
+            Some(LinePoint {
+                label: shorten_label(&key),
+                value,
+            })
+        })
+        .collect();
+
+    let downsampled_from = if points.len() > MAX_LINE_POINTS {
+        let original = points.len();
+        points = downsample_preserving_endpoints(points, MAX_LINE_POINTS);
+        Some(original)
+    } else {
+        None
+    };
+
+    // ScalePoint::tick matches by label string, so disambiguate shortened
+    // labels (e.g. microsecond timestamps sharing a 24-character prefix).
+    disambiguate_labels(points.iter_mut().map(|p| &mut p.label));
+
+    // GPUI Kit's LineChart chains 0.0 into its Y ScaleLinear domain, so mirror
+    // that exact range for our left Y-axis labels.
+    let (mut y_min, mut y_max) = (0.0_f64, 0.0_f64);
+    for p in &points {
+        y_min = y_min.min(p.value);
+        y_max = y_max.max(p.value);
+    }
+
+    let y_label = if had_duplicates {
+        format!("{} ({})", columns[y_col].name, config.aggregation.label())
+    } else {
+        columns[y_col].name.clone()
+    };
+
+    ChartDataset::Line(LineSeries {
+        points,
+        y_label,
+        y_min,
+        y_max,
+        total_rows: rows.len(),
+        null_rows,
+        downsampled_from,
+        aggregated: had_duplicates,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CategoryKey {
+    Null,
+    Empty,
+    Value(String),
+}
+
+impl CategoryKey {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Null => "NULL".to_owned(),
+            Self::Empty => "(empty)".to_owned(),
+            Self::Value(s) if s.trim().is_empty() => "(whitespace)".to_owned(),
+            Self::Value(s) => shorten_label(s),
+        }
+    }
+}
+
+fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartDataset {
+    let Some(x_col) = config.x_column.filter(|&c| c < columns.len()) else {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    };
+    let y_col = config.y_column.filter(|&c| c < columns.len());
+    let mut order: Vec<CategoryKey> = Vec::new();
+    let mut groups: HashMap<CategoryKey, Accumulator> = HashMap::new();
+    let mut null_rows = 0usize;
+
+    for row_ix in 0..rows.len() {
+        let Some(row) = rows.get(row_ix) else {
+            continue;
+        };
+        let key = match row.get(x_col).and_then(|c| c.as_deref()) {
+            None => CategoryKey::Null,
+            Some("") => CategoryKey::Empty,
+            Some(s) => CategoryKey::Value(s.to_owned()),
+        };
+        let val = match y_col {
+            Some(col) if config.aggregation != Aggregation::Count => {
+                match row
+                    .get(col)
+                    .and_then(|c| c.as_deref())
+                    .and_then(parse_finite_f64)
+                {
+                    Some(v) => v,
+                    None => {
+                        null_rows += 1;
+                        continue;
+                    }
+                }
+            }
+            Some(col) => {
+                // Count non-null values in Y column.
+                if row.get(col).and_then(|c| c.as_deref()).is_none() {
+                    null_rows += 1;
+                    continue;
+                }
+                1.0
+            }
+            None => 1.0,
+        };
+        match groups.get_mut(&key) {
+            Some(acc) => acc.push(val),
+            None => {
+                order.push(key.clone());
+                groups.insert(key, Accumulator::new(val));
+            }
+        }
+    }
+
+    if order.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    }
+
+    let total_categories = order.len();
+    let agg = if y_col.is_none() {
+        Aggregation::Count
+    } else {
+        config.aggregation
+    };
+
+    let mut bars: Vec<BarDatum> = order
+        .into_iter()
+        .filter_map(|key| {
+            let acc = groups.get(&key)?;
+            Some(BarDatum {
+                label: key.display_label(),
+                value: acc.finish(agg),
+            })
+        })
+        .collect();
+
+    let truncated_categories = bars.len() > MAX_BAR_CATEGORIES;
+    if truncated_categories {
+        bars.sort_by(|a, b| b.value.abs().total_cmp(&a.value.abs()));
+        bars.truncate(MAX_BAR_CATEGORIES);
+    }
+
+    // Deduplicate shortened labels so ScaleBand keys remain unique.
+    disambiguate_labels(bars.iter_mut().map(|b| &mut b.label));
+
+    let value_label = match y_col {
+        Some(col) => format!("{} ({})", columns[col].name, agg.label()),
+        None => "Row count".to_owned(),
+    };
+
+    ChartDataset::Bar(BarSeries {
+        bars,
+        value_label,
+        total_rows: rows.len(),
+        total_categories,
+        null_rows,
+        truncated_categories,
+    })
+}
+
+fn build_scatter(
+    columns: &[Column],
+    roles: &[ColumnRole],
+    rows: &Rows,
+    config: &ChartConfig,
+) -> ChartDataset {
+    let numeric_count = roles.iter().filter(|&&r| r == ColumnRole::Numeric).count();
+    if numeric_count < 2 {
+        return ChartDataset::Empty(EmptyReason::NeedTwoNumericColumns);
+    }
+    let Some(x_col) = config
+        .x_column
+        .filter(|&c| c < columns.len() && roles[c] == ColumnRole::Numeric)
+    else {
+        return ChartDataset::Empty(EmptyReason::NeedTwoNumericColumns);
+    };
+    let Some(y_col) = config
+        .y_column
+        .filter(|&c| c < columns.len() && roles[c] == ColumnRole::Numeric)
+    else {
+        return ChartDataset::Empty(EmptyReason::NeedTwoNumericColumns);
+    };
+
+    let mut all_points: Vec<ScatterPoint> = Vec::new();
+    let mut null_rows = 0usize;
+
+    for row_ix in 0..rows.len() {
+        let Some(row) = rows.get(row_ix) else {
+            continue;
+        };
+        let x = row
+            .get(x_col)
+            .and_then(|c| c.as_deref())
+            .and_then(parse_finite_f64);
+        let y = row
+            .get(y_col)
+            .and_then(|c| c.as_deref())
+            .and_then(parse_finite_f64);
+        match (x, y) {
+            (Some(x), Some(y)) => all_points.push(ScatterPoint {
+                x,
+                y,
+                row_index: row_ix,
+            }),
+            _ => null_rows += 1,
+        }
+    }
+
+    if all_points.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    }
+
+    let valid_points = all_points.len();
+    let sampled = valid_points > MAX_SCATTER_POINTS;
+    let points = if sampled {
+        downsample_preserving_endpoints(all_points, MAX_SCATTER_POINTS)
+    } else {
+        all_points
+    };
+
+    let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in &points {
+        x_min = x_min.min(p.x);
+        x_max = x_max.max(p.x);
+        y_min = y_min.min(p.y);
+        y_max = y_max.max(p.y);
+    }
+    let (x_min, x_max) = pad_domain(x_min, x_max);
+    let (y_min, y_max) = pad_domain(y_min, y_max);
+
+    ChartDataset::Scatter(ScatterSeries {
+        points,
+        x_label: columns[x_col].name.clone(),
+        y_label: columns[y_col].name.clone(),
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        total_rows: rows.len(),
+        valid_points,
+        null_rows,
+        sampled,
+    })
+}
+
+fn build_histogram(
+    columns: &[Column],
+    roles: &[ColumnRole],
+    rows: &Rows,
+    config: &ChartConfig,
+) -> ChartDataset {
+    let Some(col) = config
+        .x_column
+        .filter(|&c| c < columns.len() && roles[c] == ColumnRole::Numeric)
+    else {
+        return ChartDataset::Empty(EmptyReason::NoNumericColumns(ChartKind::Histogram));
+    };
+
+    let mut values: Vec<f64> = Vec::new();
+    let mut null_rows = 0usize;
+    let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+
+    for row_ix in 0..rows.len() {
+        let Some(row) = rows.get(row_ix) else {
+            continue;
+        };
+        match row
+            .get(col)
+            .and_then(|c| c.as_deref())
+            .and_then(parse_finite_f64)
+        {
+            Some(v) => {
+                min = min.min(v);
+                max = max.max(v);
+                values.push(v);
+            }
+            None => null_rows += 1,
+        }
+    }
+
+    if values.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    }
+
+    let valid_rows = values.len();
+    let bins = if (max - min).abs() < f64::EPSILON {
+        vec![HistogramBin {
+            label: format_compact_number(min),
+            count: valid_rows,
+        }]
+    } else {
+        let bin_count = match config.bins {
+            BinCount::Auto => ((valid_rows as f64).log2().ceil() as usize + 1).clamp(5, 24),
+            BinCount::Fixed(n) => n.clamp(2, 60),
+        };
+        let width = (max - min) / bin_count as f64;
+        let mut counts = vec![0usize; bin_count];
+        for v in &values {
+            let ix = (((*v - min) / width).floor() as usize).min(bin_count - 1);
+            counts[ix] += 1;
+        }
+        (0..bin_count)
+            .map(|i| {
+                let lo = min + width * i as f64;
+                let hi = if i + 1 == bin_count {
+                    max
+                } else {
+                    min + width * (i + 1) as f64
+                };
+                let label = format!(
+                    "{}–{}",
+                    format_compact_number(lo),
+                    format_compact_number(hi)
+                );
+                HistogramBin {
+                    label,
+                    count: counts[i],
+                }
+            })
+            .collect()
+    };
+
+    let mut bins = bins;
+    // ScaleBand requires unique keys even when compact labels round identically.
+    disambiguate_labels(bins.iter_mut().map(|b| &mut b.label));
+
+    let bin_count = bins.len();
+    ChartDataset::Histogram(HistogramSeries {
+        bins,
+        column_label: columns[col].name.clone(),
+        total_rows: rows.len(),
+        valid_rows,
+        null_rows,
+        bin_count,
+    })
+}
+
+fn pad_domain(min: f64, max: f64) -> (f64, f64) {
+    let span = max - min;
+    if span.abs() < f64::EPSILON {
+        let delta = if min.abs() > 1.0 {
+            min.abs() * 0.1
+        } else {
+            1.0
+        };
+        (min - delta, max + delta)
+    } else {
+        let pad = span * 0.05;
+        (min - pad, max + pad)
+    }
+}
+
+fn downsample_preserving_endpoints<T>(mut items: Vec<T>, max: usize) -> Vec<T> {
+    if items.len() <= max || max < 2 {
+        return items;
+    }
+    let last_ix = items.len() - 1;
+    let mut keep = vec![false; items.len()];
+    for i in 0..max {
+        let ix = (i * last_ix) / (max - 1);
+        keep[ix] = true;
+    }
+    let mut i = 0;
+    items.retain(|_| {
+        let retain = keep[i];
+        i += 1;
+        retain
+    });
+    items
+}
+
+fn shorten_label(label: &str) -> String {
+    let mut chars = label.chars();
+    let prefix: String = chars.by_ref().take(MAX_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn disambiguate_labels<'a>(labels: impl Iterator<Item = &'a mut String>) {
+    let mut used: HashSet<String> = HashSet::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for label in labels {
+        let base = label.clone();
+        if used.insert(base.clone()) {
+            counts.entry(base).or_insert(1);
+            continue;
+        }
+        let mut n = counts.get(&base).copied().unwrap_or(1) + 1;
+        let mut candidate = format!("{base} ({n})");
+        while !used.insert(candidate.clone()) {
+            n += 1;
+            candidate = format!("{base} ({n})");
+        }
+        counts.insert(base, n);
+        *label = candidate;
+    }
+}
+
+/// Compact axis tick label (`1.2M`, `42.5k`, `128`, `0.04`).
+pub fn format_compact_number(v: f64) -> String {
+    let abs = v.abs();
+    if abs == 0.0 {
+        return "0".to_owned();
+    }
+    if abs >= 1_000_000_000.0 {
+        trim_decimal(format!("{:.1}B", v / 1_000_000_000.0), 'B')
+    } else if abs >= 1_000_000.0 {
+        trim_decimal(format!("{:.1}M", v / 1_000_000.0), 'M')
+    } else if abs >= 10_000.0 {
+        trim_decimal(format!("{:.1}k", v / 1_000.0), 'k')
+    } else if abs >= 100.0 || (v.fract().abs() < 1e-9 && abs < 10_000.0) {
+        format!("{:.0}", v)
+    } else if abs >= 1.0 {
+        trim_trailing_zeros(format!("{:.2}", v))
+    } else {
+        trim_trailing_zeros(format!("{:.3}", v))
+    }
+}
+
+/// Readable number for tooltips and bin ranges.
+pub fn format_exact_number(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    if v.fract().abs() < 1e-9 && v.abs() < 1e15 {
+        let rounded = v.round() as i64;
+        if rounded < 0 {
+            format!(
+                "-{}",
+                crate::logs::group_digits(rounded.unsigned_abs() as usize)
+            )
+        } else {
+            crate::logs::group_digits(rounded as usize)
+        }
+    } else {
+        trim_trailing_zeros(format!("{:.4}", v))
+    }
+}
+
+fn trim_decimal(s: String, suffix: char) -> String {
+    if let Some(stem) = s.strip_suffix(&format!(".0{suffix}")) {
+        format!("{stem}{suffix}")
+    } else {
+        s
+    }
+}
+
+fn trim_trailing_zeros(mut s: String) -> String {
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cols(spec: &[(&str, &str)]) -> Vec<Column> {
+        spec.iter()
+            .map(|(name, data_type)| Column {
+                name: (*name).into(),
+                data_type: (*data_type).into(),
+            })
+            .collect()
+    }
+
+    fn make_rows(data: Vec<Vec<Option<&str>>>) -> Rows {
+        Rows::from(
+            data.into_iter()
+                .map(|r| r.into_iter().map(|c| c.map(str::to_owned)).collect())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn auto_detect_picks_line_for_temporal_and_numeric() {
+        let columns = cols(&[("day", "DATE"), ("revenue", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("2026-01-02"), Some("200")],
+            vec![Some("2026-01-01"), Some("100")],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        assert_eq!(cfg.kind, ChartKind::Line);
+        assert_eq!(cfg.x_column, Some(0));
+        assert_eq!(cfg.y_column, Some(1));
+
+        let ChartDataset::Line(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected line series");
+        };
+        assert_eq!(series.points[0].label, "2026-01-01");
+        assert_eq!(series.points[0].value, 100.0);
+        assert_eq!(series.points[1].label, "2026-01-02");
+        assert_eq!(series.points[1].value, 200.0);
+    }
+
+    #[test]
+    fn auto_detect_picks_bar_for_categorical_and_numeric_with_aggregation() {
+        let columns = cols(&[("route", "STRING"), ("fare", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("BKK"), Some("100")],
+            vec![Some("BKK"), Some("150")],
+            vec![Some("LHR"), Some("300")],
+            vec![Some("LHR"), None],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        assert_eq!(cfg.kind, ChartKind::Bar);
+
+        let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected bar series");
+        };
+        assert_eq!(series.bars.len(), 2);
+        assert_eq!(series.bars[0].label, "BKK");
+        assert_eq!(series.bars[0].value, 250.0);
+        assert_eq!(series.bars[1].label, "LHR");
+        assert_eq!(series.bars[1].value, 300.0);
+        assert_eq!(series.null_rows, 1);
+    }
+
+    #[test]
+    fn auto_detect_picks_scatter_for_two_numeric_columns() {
+        let columns = cols(&[("x", "DOUBLE"), ("y", "BIGINT")]);
+        let rows = make_rows(vec![
+            vec![Some("1.5"), Some("10")],
+            vec![Some("3.5"), Some("20")],
+            vec![Some("NaN"), Some("30")],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        assert_eq!(cfg.kind, ChartKind::Scatter);
+
+        let ChartDataset::Scatter(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected scatter series");
+        };
+        assert_eq!(series.points.len(), 2);
+        assert_eq!(series.null_rows, 1);
+        assert!(series.x_min < 1.5 && series.x_max > 3.5);
+        assert!(series.y_min < 10.0 && series.y_max > 20.0);
+    }
+
+    #[test]
+    fn auto_detect_picks_histogram_for_single_numeric_column() {
+        let columns = cols(&[("latency_ms", "DOUBLE")]);
+        let rows = make_rows(
+            (0..20)
+                .map(|i| vec![Some(Box::leak(i.to_string().into_boxed_str()) as &str)])
+                .collect(),
+        );
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        assert_eq!(cfg.kind, ChartKind::Histogram);
+
+        let ChartDataset::Histogram(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        let total: usize = series.bins.iter().map(|b| b.count).sum();
+        assert_eq!(total, 20);
+        assert!(series.bin_count >= 5);
+    }
+
+    #[test]
+    fn constant_histogram_creates_single_bin() {
+        let columns = cols(&[("v", "INT")]);
+        let rows = make_rows(vec![vec![Some("7")], vec![Some("7")], vec![None]]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Histogram(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(series.bins.len(), 1);
+        assert_eq!(series.bins[0].count, 2);
+        assert_eq!(series.null_rows, 1);
+    }
+
+    #[test]
+    fn categorical_only_table_defaults_to_bar_row_count() {
+        let columns = cols(&[("status", "STRING")]);
+        let rows = make_rows(vec![vec![Some("ok")], vec![Some("ok")], vec![Some("err")]]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        assert_eq!(cfg.kind, ChartKind::Bar);
+        assert_eq!(cfg.y_column, None);
+        assert_eq!(cfg.aggregation, Aggregation::Count);
+
+        let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected bar");
+        };
+        assert_eq!(series.value_label, "Row count");
+        assert_eq!(series.bars[0].value, 2.0);
+        assert_eq!(series.bars[1].value, 1.0);
+    }
+
+    #[test]
+    fn bar_chart_caps_to_top_categories() {
+        let columns = cols(&[("k", "STRING"), ("v", "INT")]);
+        let data: Vec<Vec<Option<String>>> = (0..50)
+            .map(|i| vec![Some(format!("cat_{i}")), Some(i.to_string())])
+            .collect();
+        let rows = Rows::from(data);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected bar");
+        };
+        assert!(series.truncated_categories);
+        assert_eq!(series.bars.len(), MAX_BAR_CATEGORIES);
+        assert_eq!(series.total_categories, 50);
+        assert_eq!(series.bars[0].value, 49.0);
+    }
+
+    #[test]
+    fn scatter_and_line_downsample_large_inputs() {
+        let columns = cols(&[("x", "INT"), ("y", "INT")]);
+        let data: Vec<Vec<Option<String>>> = (0..5_000)
+            .map(|i| vec![Some(i.to_string()), Some((i * 2).to_string())])
+            .collect();
+        let rows = Rows::from(data);
+
+        let scatter_cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Scatter(scatter) = build_dataset(&columns, &rows, &scatter_cfg) else {
+            panic!("expected scatter");
+        };
+        assert!(scatter.sampled);
+        assert_eq!(scatter.points.len(), MAX_SCATTER_POINTS);
+
+        let mut line_cfg = scatter_cfg;
+        line_cfg.kind = ChartKind::Line;
+        let ChartDataset::Line(line) = build_dataset(&columns, &rows, &line_cfg) else {
+            panic!("expected line");
+        };
+        assert_eq!(line.downsampled_from, Some(5_000));
+        assert_eq!(line.points.len(), MAX_LINE_POINTS);
+    }
+
+    #[test]
+    fn compact_number_formatting_is_clean() {
+        assert_eq!(format_compact_number(0.0), "0");
+        assert_eq!(format_compact_number(42.0), "42");
+        assert_eq!(format_compact_number(12_500.0), "12.5k");
+        assert_eq!(format_compact_number(2_000_000.0), "2M");
+        assert_eq!(format_compact_number(-1_500_000_000.0), "-1.5B");
+    }
+
+    #[test]
+    fn line_disambiguates_long_timestamps_and_plots_raw_values_without_duplicates() {
+        let columns = cols(&[("ts", "TIMESTAMP"), ("val", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("2026-12-05 10:00:00.123401"), Some("42")],
+            vec![Some("2026-12-05 10:00:00.123499"), Some("99")],
+        ]);
+        let mut cfg = ChartConfig::auto_detect(&columns, &rows);
+        // Simulate switching from a Count-aggregated Bar chart to a unique-X Line chart.
+        cfg.aggregation = Aggregation::Count;
+        let ChartDataset::Line(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected line");
+        };
+        assert!(!series.aggregated);
+        assert_eq!(series.y_label, "val");
+        assert_eq!(series.points.len(), 2);
+        assert_ne!(series.points[0].label, series.points[1].label);
+        assert_eq!(series.points[0].value, 42.0);
+        assert_eq!(series.points[1].value, 99.0);
+    }
+
+    #[test]
+    fn bar_separates_null_empty_whitespace_and_literal_null_categories() {
+        let columns = cols(&[("k", "STRING")]);
+        let rows = make_rows(vec![
+            vec![None],
+            vec![Some("")],
+            vec![Some("   ")],
+            vec![Some("NULL")],
+            vec![Some("A")],
+            vec![Some(" A")],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected bar");
+        };
+        assert_eq!(series.bars.len(), 6);
+        let labels: HashSet<&str> = series.bars.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels.len(), 6);
+        assert!(labels.contains("NULL"));
+        assert!(labels.contains("(empty)"));
+        assert!(labels.contains("(whitespace)"));
+        assert!(labels.contains("NULL (2)"));
+    }
+
+    #[test]
+    fn histogram_bin_labels_include_range() {
+        let columns = cols(&[("v", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("0")],
+            vec![Some("50")],
+            vec![Some("100")],
+            vec![Some("150")],
+            vec![Some("200")],
+        ]);
+        let cfg = ChartConfig {
+            kind: ChartKind::Histogram,
+            x_column: Some(0),
+            y_column: None,
+            aggregation: Aggregation::Count,
+            bins: BinCount::Fixed(10),
+        };
+        let ChartDataset::Histogram(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(series.bins.len(), 10);
+        assert_eq!(series.bins[0].label, "0–20");
+        assert_eq!(series.bins[9].label, "180–200");
+    }
+}

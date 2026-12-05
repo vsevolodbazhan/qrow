@@ -50,7 +50,7 @@ pub struct Sheet {
     footer: Option<AnyElement>,
     style: StyleRefinement,
     children: Vec<AnyElement>,
-    overlay: bool,
+    pub(crate) overlay: bool,
     overlay_closable: bool,
     margin_bottom: Pixels,
 }
@@ -167,12 +167,6 @@ impl RenderOnce for Sheet {
             paddings.bottom = pb.to_pixels(base_size, rem_size);
         }
 
-        let overlay = div()
-            .occlude()
-            .w(size.width)
-            .h(size.height)
-            .bg(overlay_color(self.overlay, cx));
-
         let surface = v_flex()
             .id("sheet-content")
             .test_support()
@@ -263,7 +257,7 @@ impl RenderOnce for Sheet {
             );
         let surface = surface.text_selection_scope(selection_scope);
 
-        BaseSheet::new(cx)
+        let sheet = BaseSheet::new(cx)
             .top(frame_insets.top)
             .left(frame_insets.left)
             .w(size.width)
@@ -273,7 +267,17 @@ impl RenderOnce for Sheet {
             .overlay_closable(self.overlay && self.overlay_closable)
             .request_close(|window, cx| window.close_sheet(cx))
             .on_close(move |event, window, cx| (self.on_close)(event, window, cx))
-            .overlay(overlay)
-            .surface(surface)
+            .surface(surface);
+        if self.overlay {
+            sheet.overlay(
+                div()
+                    .occlude()
+                    .w(size.width)
+                    .h(size.height)
+                    .bg(overlay_color(true, cx)),
+            )
+        } else {
+            sheet
+        }
     }
 }

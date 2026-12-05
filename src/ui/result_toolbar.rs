@@ -171,9 +171,10 @@ impl Qrow {
         let summary = ResultSummary::new(tab, cx);
         ResultToolbar {
             frame: div().w_full().h_10().flex_shrink_0().into_any_element(),
-            full: self.result_toolbar_row(false, true, &summary, cx),
-            compact: self.result_toolbar_row(true, true, &summary, cx),
-            minimal: self.result_toolbar_row(true, false, &summary, cx),
+            full: self.result_toolbar_row(false, true, false, &summary, cx),
+            compact: self.result_toolbar_row(true, true, false, &summary, cx),
+            minimal: self.result_toolbar_row(true, false, false, &summary, cx),
+            overflow: self.result_toolbar_row(true, false, true, &summary, cx),
         }
     }
 
@@ -181,6 +182,7 @@ impl Qrow {
         &self,
         compact: bool,
         show_range: bool,
+        overflow_view_actions: bool,
         summary: &ResultSummary,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -192,6 +194,8 @@ impl Qrow {
         let pages = data.pagination.pages(data.rows.len());
         let export_disabled = data.columns.is_empty();
         let transposed = data.transposed;
+        let chart_open = result.chart_open;
+        let has_selection = data.selection.is_some();
         // Without a result set, counts and pages describe nothing.
         let no_result = data.columns.is_empty();
         // A cursor drain reads only the live result.
@@ -266,29 +270,140 @@ impl Qrow {
                     .child(
                         h_flex()
                             .gap_1()
-                            .child({
-                                let label = if transposed {
+                            .when(overflow_view_actions, |actions| {
+                                let inspect_disabled = no_result || chart_open || !has_selection;
+                                let chart_label = if chart_open {
+                                    "Show table"
+                                } else {
+                                    "Show chart"
+                                };
+                                let transpose_label = if transposed {
                                     "Show standard layout"
                                 } else {
                                     "Transpose result"
                                 };
-                                Button::new("transpose-result")
-                                    .small()
-                                    .ghost()
-                                    .icon(Icon::new(AssetIconName::RotateCwSquare))
-                                    .selected(transposed)
-                                    .accessibility_label(label)
-                                    .disabled(no_result)
-                                    .map(|mut button| {
-                                        button.interactivity().tooltip(
-                                            StatusTooltip::new(label, "")
-                                                .for_action(&TransposeResult, None),
-                                        );
-                                        button
+                                actions.child(
+                                    Button::new("result-more-actions")
+                                        .small()
+                                        .ghost()
+                                        .icon(IconName::Ellipsis)
+                                        .disabled(no_result)
+                                        .tooltip("More result actions")
+                                        .accessibility_label("More result actions")
+                                        .on_click(cx.listener(
+                                            move |this, event: &ClickEvent, window, cx| {
+                                                let inspect = cx.listener(
+                                                    |this, _: &ClickEvent, window, cx| {
+                                                        this.inspect_selected_cell(window, cx)
+                                                    },
+                                                );
+                                                let chart = cx.listener(
+                                                    |this, _: &ClickEvent, window, cx| {
+                                                        this.toggle_chart(window, cx)
+                                                    },
+                                                );
+                                                let transpose = cx.listener(
+                                                    |this, _: &ClickEvent, window, cx| {
+                                                        this.transpose_result(window, cx)
+                                                    },
+                                                );
+                                                this.open_context_menu(
+                                                    event.position(),
+                                                    move |menu, _, _| {
+                                                        menu.item(
+                                                            PopupMenuItem::new("Inspect cell…")
+                                                                .action(Box::new(InspectCell))
+                                                                .disabled(inspect_disabled)
+                                                                .on_click(inspect),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(chart_label)
+                                                                .action(Box::new(ToggleChart))
+                                                                .disabled(no_result)
+                                                                .on_click(chart),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(transpose_label)
+                                                                .action(Box::new(TransposeResult))
+                                                                .disabled(no_result)
+                                                                .on_click(transpose),
+                                                        )
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            })
+                            .when(!overflow_view_actions, |actions| {
+                                actions
+                                    .child({
+                                        Button::new("inspect-cell")
+                                            .small()
+                                            .ghost()
+                                            .icon(Icon::new(AssetIconName::Eye))
+                                            .accessibility_label("Inspect cell")
+                                            .disabled(no_result || chart_open || !has_selection)
+                                            .map(|mut button| {
+                                                button.interactivity().tooltip(
+                                                    StatusTooltip::new("Inspect cell", "")
+                                                        .for_action(&InspectCell, None),
+                                                );
+                                                button
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.inspect_selected_cell(window, cx)
+                                            }))
                                     })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.transpose_result(window, cx)
-                                    }))
+                                    .child({
+                                        let label = if chart_open {
+                                            "Show table"
+                                        } else {
+                                            "Show chart"
+                                        };
+                                        Button::new("toggle-chart")
+                                            .small()
+                                            .ghost()
+                                            .icon(Icon::new(AssetIconName::ChartColumn))
+                                            .selected(chart_open)
+                                            .accessibility_label(label)
+                                            .disabled(no_result)
+                                            .map(|mut button| {
+                                                button.interactivity().tooltip(
+                                                    StatusTooltip::new(label, "")
+                                                        .for_action(&ToggleChart, None),
+                                                );
+                                                button
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_chart(window, cx)
+                                            }))
+                                    })
+                                    .child({
+                                        let label = if transposed {
+                                            "Show standard layout"
+                                        } else {
+                                            "Transpose result"
+                                        };
+                                        Button::new("transpose-result")
+                                            .small()
+                                            .ghost()
+                                            .icon(Icon::new(AssetIconName::RotateCwSquare))
+                                            .selected(transposed && !chart_open)
+                                            .accessibility_label(label)
+                                            .disabled(no_result)
+                                            .map(|mut button| {
+                                                button.interactivity().tooltip(
+                                                    StatusTooltip::new(label, "")
+                                                        .for_action(&TransposeResult, None),
+                                                );
+                                                button
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.transpose_result(window, cx)
+                                            }))
+                                    })
                             })
                             .child(
                                 Button::new("export-results")
@@ -360,7 +475,7 @@ impl Qrow {
                                     })),
                             ),
                     )
-                    .when(!no_result, |row| {
+                    .when(!no_result && !chart_open, |row| {
                         row.child(
                             div()
                                 .id("page-label")
@@ -409,6 +524,7 @@ struct ResultToolbar {
     full: AnyElement,
     compact: AnyElement,
     minimal: AnyElement,
+    overflow: AnyElement,
 }
 
 impl IntoElement for ResultToolbar {
@@ -453,13 +569,16 @@ impl Element for ResultToolbar {
             0
         } else if self.compact.layout_as_root(intrinsic, window, cx).width <= bounds.size.width {
             1
-        } else {
+        } else if self.minimal.layout_as_root(intrinsic, window, cx).width <= bounds.size.width {
             2
+        } else {
+            3
         };
         let row = match mode {
             0 => &mut self.full,
             1 => &mut self.compact,
-            _ => &mut self.minimal,
+            2 => &mut self.minimal,
+            _ => &mut self.overflow,
         };
         row.prepaint_as_root(
             bounds.origin,
@@ -483,7 +602,8 @@ impl Element for ResultToolbar {
         let row = match mode {
             0 => &mut self.full,
             1 => &mut self.compact,
-            _ => &mut self.minimal,
+            2 => &mut self.minimal,
+            _ => &mut self.overflow,
         };
         row.paint(window, cx);
     }

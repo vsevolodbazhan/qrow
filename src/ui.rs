@@ -4,6 +4,7 @@ mod assistant_tools;
 mod assistant_view;
 mod button_pair;
 mod catalog_tree;
+mod cell_inspector;
 mod commands;
 mod comments;
 mod connection_form;
@@ -19,6 +20,7 @@ mod motion;
 mod output;
 mod palette;
 mod profile_view;
+mod result_chart;
 mod result_tabs;
 mod result_toolbar;
 mod results;
@@ -109,6 +111,9 @@ actions!(
         MinimizeAssistant,
         ToggleResults,
         TransposeResult,
+        ToggleChart,
+        InspectCell,
+        InspectMenuCell,
         ToggleActivity,
         OpenAbout,
         OpenSettings,
@@ -245,6 +250,8 @@ fn set_menus(cx: &mut App, assistant_enabled: bool) {
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Toggle results", ToggleResults),
         MenuItem::action("Transpose result", TransposeResult),
+        MenuItem::action("Toggle chart", ToggleChart),
+        MenuItem::action("Inspect cell", InspectCell),
         MenuItem::separator(),
     ];
     if assistant_enabled {
@@ -348,7 +355,7 @@ struct Tab {
     next_result: u64,
     /// A table for a new result tab. A run can start without a window, so
     /// pinning the last unpinned result tab makes it ready.
-    spare_table: Option<Entity<TableState<Results>>>,
+    spare_table: Option<(Entity<TableState<Results>>, Subscription)>,
     _subscription: Subscription,
     _observe: Subscription,
     _run_highlight: Subscription,
@@ -503,6 +510,15 @@ impl Tab {
             .unwrap_or_else(|| &self.results[0])
     }
 
+    fn shown_result_mut(&mut self) -> &mut ResultTab {
+        let active = self.active_result;
+        if let Some(pos) = self.results.iter().position(|result| result.id == active) {
+            &mut self.results[pos]
+        } else {
+            &mut self.results[0]
+        }
+    }
+
     /// The result tab that receives the rows of the worker.
     fn live_result(&self) -> Option<&ResultTab> {
         self.live.and_then(|id| self.result(id))
@@ -617,7 +633,7 @@ impl Tab {
         self.results
             .iter()
             .map(|result| &result.table)
-            .chain(&self.spare_table)
+            .chain(self.spare_table.iter().map(|(table, _)| table))
     }
 
     fn pinned_results(&self) -> usize {
@@ -636,14 +652,19 @@ impl Tab {
 
     /// Adds an empty result tab. Its name skips the names that renamed
     /// result tabs took.
-    fn add_result(&mut self, table: Entity<TableState<Results>>) -> u64 {
+    fn add_result(
+        &mut self,
+        table: Entity<TableState<Results>>,
+        table_observe: Subscription,
+    ) -> u64 {
         let id = self.next_result;
         self.next_result += 1;
         let title = (id..)
             .map(|number| format!("Result {number}"))
             .find(|title| self.results.iter().all(|result| &result.title != title))
             .expect("an unused result name exists");
-        self.results.push(ResultTab::new(id, title, table));
+        self.results
+            .push(ResultTab::new(id, title, table, table_observe));
         id
     }
 
@@ -681,6 +702,12 @@ struct ResultTab {
     /// The connection that ran the statement.
     profile: Option<Profile>,
     table: Entity<TableState<Results>>,
+    _table_observe: Subscription,
+    /// Whether this result tab currently shows the Chart view instead of the
+    /// result table.
+    chart_open: bool,
+    /// Lazily created chart view for this result tab.
+    chart: Option<Entity<result_chart::ResultChartView>>,
     elapsed: Option<Duration>,
     /// The cursor closed before the server sent all rows.
     unfetched: bool,
@@ -689,7 +716,12 @@ struct ResultTab {
 }
 
 impl ResultTab {
-    fn new(id: u64, title: String, table: Entity<TableState<Results>>) -> Self {
+    fn new(
+        id: u64,
+        title: String,
+        table: Entity<TableState<Results>>,
+        table_observe: Subscription,
+    ) -> Self {
         Self {
             id,
             title,
@@ -697,6 +729,9 @@ impl ResultTab {
             sql: None,
             profile: None,
             table,
+            _table_observe: table_observe,
+            chart_open: false,
+            chart: None,
             elapsed: None,
             unfetched: false,
             complete: false,
@@ -1061,6 +1096,11 @@ pub struct Qrow {
     /// The schema tree row that opened the dbt details sheet. Closing the
     /// sheet returns the focus to it.
     dbt_details_origin: Option<SharedString>,
+    /// The open Cell Value Inspector sheet, if any.
+    cell_inspector: Option<Entity<cell_inspector::CellInspectorView>>,
+    /// Whether the active result table had a cell selection in the last update,
+    /// so the toolbar only redraws when selection presence actually changes.
+    last_result_has_selection: bool,
     /// The open Command Palette / Quick Jump modal, if any.
     palette: Option<Entity<palette::PaletteView>>,
     /// The height of the status bar in the last frame. Side sheets end
@@ -1456,6 +1496,8 @@ impl Qrow {
             dbt,
             dbt_details: None,
             dbt_details_origin: None,
+            cell_inspector: None,
+            last_result_has_selection: false,
             palette: None,
             status_bar_height: Default::default(),
             workspace_body_size: Default::default(),
@@ -1596,7 +1638,7 @@ impl Qrow {
         });
         let run_highlight =
             run_highlight::track(&input, saved.id, self.tab_database_type(saved.profile), cx);
-        let table = self.result_table(saved.profile, window, cx);
+        let (table, table_observe) = self.result_table(saved.profile, window, cx);
         let initial_sql_rev = input.read(cx).text_revision();
         let initial_sql = std::mem::take(&mut saved.sql);
         Tab {
@@ -1605,7 +1647,7 @@ impl Qrow {
             revision: 0,
             pending_assistant_edit: None,
             input,
-            results: vec![ResultTab::new(1, "Result 1".into(), table)],
+            results: vec![ResultTab::new(1, "Result 1".into(), table, table_observe)],
             active_result: 1,
             live: None,
             next_result: 2,
@@ -1652,9 +1694,9 @@ impl Qrow {
         profile: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<TableState<Results>> {
+    ) -> (Entity<TableState<Results>>, Subscription) {
         let scale = self.settings.ui_scale;
-        cx.new(|cx| {
+        let table = cx.new(|cx| {
             let mut results = Results::default();
             results.set_ui_scale(scale, cx);
             results.export = self.settings.export.clone();
@@ -1670,7 +1712,36 @@ impl Qrow {
             TableState::new(results, window, cx)
                 .col_selectable(false)
                 .row_selectable(false)
-        })
+        });
+        let observe = cx.observe(&table, |this, table, cx| {
+            this.on_result_table_changed(table, cx);
+        });
+        (table, observe)
+    }
+
+    /// Synchronize the Cell Value Inspector and selection-dependent toolbar
+    /// controls when a result table changes, without redrawing the window on
+    /// ordinary hover or scroll frames.
+    fn on_result_table_changed(
+        &mut self,
+        table: Entity<TableState<Results>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let shown = tab.shown_result();
+        if shown.table != table {
+            return;
+        }
+        let has_selection = table.read(cx).delegate().selection.is_some();
+        if has_selection != self.last_result_has_selection {
+            self.last_result_has_selection = has_selection;
+            self.results_view.update(cx, |_, cx| cx.notify());
+        }
+        if self.cell_inspector.is_some() {
+            self.sync_cell_inspector(cx);
+        }
     }
     pub(super) fn current_layout(&self) -> crate::model::WorkspaceLayout {
         let mut layout = crate::model::WorkspaceLayout {
@@ -2802,7 +2873,8 @@ impl Qrow {
                     let spare = tab
                         .spare_table
                         .iter()
-                        .filter(|_| tab.saved.profile == Some(id));
+                        .filter(|_| tab.saved.profile == Some(id))
+                        .map(|(table, _)| table);
                     for table in results.chain(spare) {
                         table.update(cx, |table, _| {
                             table.delegate_mut().set_export_profile(&profile)
@@ -2932,6 +3004,7 @@ impl Qrow {
                 .update(cx, |view, _| view.return_focus_to(focus));
         }
         self.show_tab_conversation(window, cx);
+        self.sync_cell_inspector(cx);
         self.changed(cx);
     }
     fn active_profile(&self) -> Option<Uuid> {
@@ -3362,12 +3435,12 @@ impl Qrow {
         if let Some(unpinned) = tab.results.iter().rev().find(|result| !result.pinned) {
             return unpinned.id;
         }
-        let Some(table) = tab.spare_table.take() else {
+        let Some((table, table_observe)) = tab.spare_table.take() else {
             // Pinning the last unpinned result tab prepares the spare table.
             debug_assert!(false, "all result tabs are pinned without a spare table");
             return tab.shown_result().id;
         };
-        tab.add_result(table)
+        tab.add_result(table, table_observe)
     }
     /// Empties the result tab of a new run and shows it. The new operation
     /// closes the cursor of the previous result.
