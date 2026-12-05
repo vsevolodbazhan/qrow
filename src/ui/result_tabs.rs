@@ -260,7 +260,12 @@ impl Qrow {
 
     /// Makes a table ready for the next run when every result tab is pinned.
     /// A run can start without a window, and a new table needs one.
-    fn prepare_spare_result(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn prepare_spare_result(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab = &self.tabs[index];
         if tab.spare_table.is_some() || tab.results.iter().any(|result| !result.pinned) {
             return;

@@ -69,6 +69,150 @@ pub struct ResultSummary {
     pub more_rows_available: bool,
 }
 
+/// Summary of one pinned result tab kept in a query tab.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PinnedResultSummary {
+    pub id: u64,
+    pub title: String,
+    pub columns: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub columns_truncated: bool,
+    pub downloaded_rows: usize,
+    pub more_rows_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<String>,
+}
+
+/// The largest SQL preview included for a pinned result tab in workspace context.
+pub const MAX_PINNED_RESULT_SQL_BYTES: usize = 512;
+/// Shared byte budget for all pinned result summaries in workspace context and
+/// `query-read-status`, so wide pinned schemas cannot overflow tool outputs.
+pub const MAX_PINNED_RESULTS_SUMMARY_BYTES: usize = 16 * 1024;
+
+/// Cuts `sql` to at most `MAX_PINNED_RESULT_SQL_BYTES` bytes on a UTF-8 boundary.
+pub fn bound_pinned_sql(sql: &str) -> String {
+    if sql.len() <= MAX_PINNED_RESULT_SQL_BYTES {
+        return sql.to_owned();
+    }
+    let mut end = MAX_PINNED_RESULT_SQL_BYTES.saturating_sub('…'.len_utf8());
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &sql[..end])
+}
+
+/// Bounds pinned result summaries to `MAX_PINNED_RESULTS_SUMMARY_BYTES` of
+/// JSON-encoded output while preserving every pinned result's ID, title, and
+/// row counts whenever they fit.
+pub fn bound_pinned_result_summaries(
+    summaries: Vec<PinnedResultSummary>,
+) -> Vec<PinnedResultSummary> {
+    bound_pinned_result_summaries_to(summaries, MAX_PINNED_RESULTS_SUMMARY_BYTES)
+}
+
+/// Bounds pinned result summaries so their serialized JSON fits within
+/// `max_bytes`. Kept column names are always a contiguous prefix.
+pub fn bound_pinned_result_summaries_to(
+    mut summaries: Vec<PinnedResultSummary>,
+    max_bytes: usize,
+) -> Vec<PinnedResultSummary> {
+    if summaries.is_empty() {
+        return summaries;
+    }
+    if max_bytes < 2 {
+        return Vec::new();
+    }
+    let json_len = |value: &PinnedResultSummary| {
+        serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    };
+    let encoded_str = |text: &str| serde_json::to_vec(text).map_or(usize::MAX, |bytes| bytes.len());
+
+    // Pass 1: reserve every minimal summary (ID, title, row count) that fits
+    // so optional SQL or column names on an earlier pin never crowd out a
+    // later pin's ID.
+    let mut kept: Vec<(PinnedResultSummary, Vec<String>, Option<String>)> =
+        Vec::with_capacity(summaries.len());
+    let mut total_bytes = 2usize; // "[]"
+    for mut summary in summaries.drain(..) {
+        let separator = usize::from(!kept.is_empty());
+        let all_columns = std::mem::take(&mut summary.columns);
+        let original_sql = summary.sql.take();
+        if !all_columns.is_empty() {
+            summary.columns_truncated = true;
+        }
+        let minimal = json_len(&summary);
+        if total_bytes
+            .saturating_add(separator)
+            .saturating_add(minimal)
+            > max_bytes
+        {
+            continue;
+        }
+        total_bytes += separator + minimal;
+        kept.push((summary, all_columns, original_sql));
+    }
+
+    if kept.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 2: distribute remaining byte budget evenly across kept summaries
+    // for optional SQL previews and contiguous column prefixes.
+    let mut remaining = max_bytes.saturating_sub(total_bytes);
+    let kept_count = kept.len();
+    for (index, (summary, all_columns, original_sql)) in kept.iter_mut().enumerate() {
+        let share = remaining / (kept_count - index);
+        let mut extra = 0usize;
+
+        if let Some(sql) = original_sql.take() {
+            // Account for ,"sql": plus the JSON-encoded string.
+            let sql_cost = 7usize.saturating_add(encoded_str(&sql));
+            if extra.saturating_add(sql_cost) <= share {
+                extra += sql_cost;
+                summary.sql = Some(sql);
+            }
+        }
+
+        let mut kept_columns = Vec::new();
+        let mut first_column = true;
+        let mut truncated = false;
+        for column in all_columns.drain(..) {
+            let cost = encoded_str(&column).saturating_add(usize::from(!first_column));
+            if extra.saturating_add(cost) <= share {
+                extra += cost;
+                kept_columns.push(column);
+                first_column = false;
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        summary.columns = kept_columns;
+        summary.columns_truncated = truncated;
+        remaining = remaining.saturating_sub(extra);
+    }
+
+    let mut result: Vec<PinnedResultSummary> = kept.into_iter().map(|(s, _, _)| s).collect();
+    // Final exact serialized-size guard.
+    while serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() > max_bytes) {
+        if let Some(summary) = result
+            .iter_mut()
+            .rev()
+            .find(|s| !s.columns.is_empty() || s.sql.is_some())
+        {
+            if !summary.columns.is_empty() {
+                summary.columns.clear();
+                summary.columns_truncated = true;
+            } else {
+                summary.sql = None;
+            }
+        } else if result.pop().is_none() {
+            break;
+        }
+    }
+    result
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SelectedTabContext {
     #[serde(flatten)]
@@ -89,6 +233,10 @@ pub struct SelectedTabContext {
     pub statement_ranges_truncated: bool,
     pub editor_revision: u64,
     pub results: ResultSummary,
+    /// Pinned result tabs kept in this query tab. Pass `id` to
+    /// `query-read-results` as `result_id` to read their rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_results: Vec<PinnedResultSummary>,
     pub latest_error: Option<String>,
 }
 

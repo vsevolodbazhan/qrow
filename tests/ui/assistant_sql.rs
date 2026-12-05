@@ -300,4 +300,160 @@ fn the_catalog_tools_read_the_cached_schemas_without_a_session(cx: &mut TestAppC
     app.send(cx, "Read the catalog again");
     app.wait_reply(cx, "Catalog: loaded True, referenced bookings;");
     assert_eq!(app.credentials.reads(), 0, "The tools must not connect");
+
+    // catalog-search finds tables and columns across schemas in one call.
+    app.send(cx, "Search the catalog");
+    app.wait_reply(
+        cx,
+        "relations avia.bookings; columns avia.bookings:gate; empty invalid_arguments",
+    );
+    app.wait_idle(cx);
+    assert_eq!(app.credentials.reads(), 0, "Search must not connect");
+}
+
+#[gpui_kit::test]
+fn assistant_pins_and_reads_pinned_result_tabs(cx: &mut TestAppContext) {
+    use crate::support::labelled;
+    use crate::support::trino_protocol::{Reply, Server, done};
+    use qrow::storage::Credentials;
+    use serde_json::json;
+
+    let server = Server::new(
+        false,
+        vec![
+            // 0: Trino connect probe
+            done(),
+            // 1: First query -> Baseline result
+            Reply::page(json!({
+                "id": "q1",
+                "columns": [{ "name": "metric", "type": "varchar" }, { "name": "total", "type": "integer" }],
+                "data": [["before", 10]],
+                "stats": { "state": "FINISHED" }
+            })),
+            // 2: Second query -> Live result (does not overwrite pinned Baseline)
+            Reply::page(json!({
+                "id": "q2",
+                "columns": [{ "name": "metric", "type": "varchar" }, { "name": "total", "type": "integer" }],
+                "data": [["after", 25]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let (directory, codex) = FakeCodex::new();
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let mut tab = SavedTab::new(1, Some(server.profile.id));
+    tab.sql = "SELECT 'before' AS metric, 10 AS total".into();
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, credentials);
+
+    // Run the first query so the tab has a live result.
+    app.click(cx, "run");
+    app.wait_status(cx, "Complete");
+
+    // Assistant pins and renames the live result tab.
+    app.open_assistant(cx);
+    app.send(cx, "Pin current results as Baseline");
+    app.wait_reply(cx, "Pinned id=1 title=Baseline rows=1");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert!(labelled(window, "Baseline, pinned").is_some());
+    });
+
+    // Run a second query; it opens Result 2 and keeps Baseline intact.
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-a");
+    app.type_sql(cx, "SELECT 'after' AS metric, 25 AS total");
+    app.click(cx, "run");
+    app.wait_for(cx, "result-tab-2");
+    app.wait_status(cx, "Complete");
+
+    // Assistant sees Baseline in pinned_results, reads it by result_id, and
+    // compares it with the live result.
+    app.send(cx, "Compare pinned Baseline with live results");
+    app.wait_reply(
+        cx,
+        "Baseline=[['before', '10']] Live=[['after', '25']] pinned_count=1",
+    );
+    app.wait_idle(cx);
+
+    // Duplicate pinned result title is rejected cleanly.
+    app.send(cx, "Pin duplicate title");
+    app.wait_reply(cx, "Duplicate pin: invalid_arguments");
+    app.wait_idle(cx);
+
+    // query-read-status surfaces pinned_results, unknown result_id fails with
+    // result_unavailable, wrong tab_id with result_id does not fall back, and
+    // empty/overlong/wrong-tab pin requests are rejected.
+    app.send(cx, "Check pinned status and error paths");
+    app.wait_reply(
+        cx,
+        "status_pinned=Baseline missing_result=result_unavailable wrong_tab_read=invalid_arguments empty_title=invalid_arguments long_title=invalid_arguments wrong_tab_pin=invalid_arguments",
+    );
+    app.wait_idle(cx);
+}
+
+#[gpui_kit::test]
+fn assistant_pin_enforces_limit_and_still_renames_existing_pins(cx: &mut TestAppContext) {
+    use crate::support::labelled;
+    use crate::support::trino_protocol::{Reply, Server, done};
+    use qrow::storage::Credentials;
+    use serde_json::json;
+
+    let mut replies = vec![done()];
+    for n in 1..=11 {
+        replies.push(Reply::page(json!({
+            "id": format!("q{n}"),
+            "columns": [{ "name": "n", "type": "integer" }],
+            "data": [[n]],
+            "stats": { "state": "FINISHED" }
+        })));
+    }
+    let server = Server::new(false, replies);
+    let (directory, codex) = FakeCodex::new();
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let mut tab = SavedTab::new(1, Some(server.profile.id));
+    tab.sql = "SELECT 1 AS n".into();
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, credentials);
+
+    // Pin 10 results via the UI toolbar so the tab reaches MAX_PINNED_RESULTS.
+    for n in 1..=10 {
+        app.click(cx, "run");
+        app.wait_for(cx, ElementId::Name(format!("result-tab-{n}").into()));
+        app.wait_status(cx, "Complete");
+        app.click(cx, "pin-result");
+        app.settle(cx);
+    }
+    // Run an 11th query -> unpinned Result 11.
+    app.click(cx, "run");
+    app.wait_for(cx, "result-tab-11");
+    app.wait_status(cx, "Complete");
+
+    // Trying to pin Result 11 fails with limit_reached and does not rename it.
+    app.open_assistant(cx);
+    app.send(cx, "Pin live result as Eleventh");
+    app.wait_reply(cx, "Pin Eleventh: limit_reached");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(label(window, "result-tab-11").as_deref(), Some("Result 11"));
+        assert!(labelled(window, "Eleventh, pinned").is_none());
+    });
+
+    // Renaming an already-pinned result at the limit still succeeds.
+    app.send(cx, "Rename pinned result 1 to KeptFirst");
+    app.wait_reply(cx, "Rename 1: ok title=KeptFirst");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert!(labelled(window, "KeptFirst, pinned").is_some());
+    });
 }

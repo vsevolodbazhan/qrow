@@ -536,6 +536,70 @@ impl Tab {
         }
     }
 
+    /// The column names and downloaded rows of one result tab by ID.
+    fn result_rows<'a>(
+        &self,
+        id: u64,
+        cx: &'a App,
+    ) -> Option<(Vec<&'a str>, &'a dyn crate::assistant::broker::ResultRows)> {
+        let result = self.result(id)?;
+        let data = result.table.read(cx).delegate();
+        Some((
+            data.columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect(),
+            &data.rows,
+        ))
+    }
+
+    /// Summaries of the pinned result tabs kept in this query tab, bounded to
+    /// `max_bytes` of JSON-encoded output so wide schemas never overflow tool
+    /// responses or workspace context.
+    fn pinned_result_summaries_bounded(
+        &self,
+        max_bytes: usize,
+        cx: &App,
+    ) -> Vec<crate::assistant::broker::PinnedResultSummary> {
+        let summaries = self
+            .results
+            .iter()
+            .filter(|result| result.pinned)
+            .map(|result| {
+                let data = result.table.read(cx).delegate();
+                crate::assistant::broker::PinnedResultSummary {
+                    id: result.id,
+                    title: result.title.clone(),
+                    columns: data
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect(),
+                    columns_truncated: false,
+                    downloaded_rows: data.rows.len(),
+                    more_rows_available: self.can_fetch(result.id),
+                    sql: result
+                        .sql
+                        .as_deref()
+                        .map(crate::assistant::broker::bound_pinned_sql),
+                }
+            })
+            .collect();
+        crate::assistant::broker::bound_pinned_result_summaries_to(summaries, max_bytes)
+    }
+
+    /// Summaries of the pinned result tabs kept in this query tab under the
+    /// default workspace-context budget.
+    fn pinned_result_summaries(
+        &self,
+        cx: &App,
+    ) -> Vec<crate::assistant::broker::PinnedResultSummary> {
+        self.pinned_result_summaries_bounded(
+            crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES,
+            cx,
+        )
+    }
+
     /// The result tab can fetch more rows from the server.
     fn can_fetch(&self, result: u64) -> bool {
         self.more && self.live == Some(result)

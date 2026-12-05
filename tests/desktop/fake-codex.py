@@ -824,6 +824,209 @@ for line in sys.stdin:
                 }, listed_relations)
 
             call_tool(thread_id, turn_id, "catalog-list-schemas", {"version": 1, "connection_id": connection}, listed_schemas)
+        elif message == "Search the catalog":
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            connection = context["selected_tab"]["connection_id"]
+            found = {}
+
+            def empty_search(success, result):
+                code = result.get("error", {}).get("code", "ok") if not success else "ok"
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    f"relations {found['relations']}; columns {found['columns']}; empty {code}",
+                )
+
+            def searched_columns(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Tool failed: {result}")
+                    return
+                found["columns"] = ",".join(
+                    f"{m['schema']}.{m['relation']}:{','.join(c['name'] for c in m.get('matched_columns', []))}"
+                    for m in result["matches"]
+                )
+                call_tool(thread_id, turn_id, "catalog-search", {
+                    "version": 1, "connection_id": connection,
+                }, empty_search)
+
+            def searched_relations(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Tool failed: {result}")
+                    return
+                found["relations"] = ",".join(
+                    f"{m['schema']}.{m['relation']}" for m in result["matches"]
+                )
+                call_tool(thread_id, turn_id, "catalog-search", {
+                    "version": 1, "connection_id": connection, "column_pattern": "*gate*",
+                }, searched_columns)
+
+            call_tool(thread_id, turn_id, "catalog-search", {
+                "version": 1, "connection_id": connection, "relation_pattern": "*book*",
+            }, searched_relations)
+        elif message == "Pin current results as Baseline":
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+
+            def pinned(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Pin failed: {result}")
+                    return
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    f"Pinned id={result['result_id']} title={result['title']} rows={result['downloaded_rows']}",
+                )
+
+            call_tool(thread_id, turn_id, "query-pin-results", {
+                "version": 1, "tab_id": tab["id"], "title": "Baseline",
+            }, pinned)
+        elif message == "Compare pinned Baseline with live results":
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            pinned_list = tab.get("pinned_results", [])
+            baseline = next((r for r in pinned_list if r["title"] == "Baseline"), None)
+            if baseline is None:
+                finish_turn(thread_id, turn_id, f"Missing Baseline in context: {pinned_list}")
+            else:
+                read = {}
+
+                def read_live(success, result):
+                    if not success:
+                        finish_turn(thread_id, turn_id, f"Live read failed: {result}")
+                        return
+                    read["live"] = result["rows"]
+                    finish_turn(
+                        thread_id,
+                        turn_id,
+                        f"Baseline={read['baseline']} Live={read['live']} pinned_count={len(pinned_list)}",
+                    )
+
+                def read_baseline(success, result):
+                    if not success:
+                        finish_turn(thread_id, turn_id, f"Pinned read failed: {result}")
+                        return
+                    assert result["result_id"] == baseline["id"]
+                    assert result["title"] == "Baseline"
+                    assert result["pinned"] is True
+                    read["baseline"] = result["rows"]
+                    call_tool(thread_id, turn_id, "query-read-results", {
+                        "version": 1, "tab_id": tab["id"], "offset": 0, "count": 10,
+                    }, read_live)
+
+                call_tool(thread_id, turn_id, "query-read-results", {
+                    "version": 1, "tab_id": tab["id"], "result_id": baseline["id"], "offset": 0, "count": 10,
+                }, read_baseline)
+        elif message == "Pin duplicate title":
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+
+            def pinned(success, result):
+                code = result.get("error", {}).get("code", "ok") if not success else "ok"
+                finish_turn(thread_id, turn_id, f"Duplicate pin: {code}")
+
+            call_tool(thread_id, turn_id, "query-pin-results", {
+                "version": 1, "tab_id": tab["id"], "title": "Baseline",
+            }, pinned)
+        elif message.startswith("Pin live result as "):
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            title = message.removeprefix("Pin live result as ")
+
+            def pinned(success, result):
+                if not success:
+                    code = result.get("error", {}).get("code", "failed")
+                    finish_turn(thread_id, turn_id, f"Pin {title}: {code}")
+                    return
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    f"Pin {title}: ok id={result['result_id']} title={result['title']}",
+                )
+
+            call_tool(thread_id, turn_id, "query-pin-results", {
+                "version": 1, "tab_id": tab["id"], "title": title,
+            }, pinned)
+        elif message.startswith("Rename pinned result "):
+            # Format: "Rename pinned result <id> to <title>"
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            rest = message.removeprefix("Rename pinned result ")
+            result_id_str, title = rest.split(" to ", 1)
+
+            def pinned(success, result):
+                if not success:
+                    code = result.get("error", {}).get("code", "failed")
+                    finish_turn(thread_id, turn_id, f"Rename {result_id_str}: {code}")
+                    return
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    f"Rename {result_id_str}: ok title={result['title']}",
+                )
+
+            call_tool(thread_id, turn_id, "query-pin-results", {
+                "version": 1,
+                "tab_id": tab["id"],
+                "result_id": int(result_id_str),
+                "title": title,
+            }, pinned)
+        elif message == "Check pinned status and error paths":
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            tab = context["selected_tab"]
+            other_tab_id = "00000000-0000-0000-0000-000000000099"
+            checks = {}
+
+            def checked_wrong_tab_pin(success, result):
+                checks["wrong_tab_pin"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                finish_turn(
+                    thread_id,
+                    turn_id,
+                    (
+                        f"status_pinned={checks['status_pinned']} "
+                        f"missing_result={checks['missing_result']} "
+                        f"wrong_tab_read={checks['wrong_tab_read']} "
+                        f"empty_title={checks['empty_title']} "
+                        f"long_title={checks['long_title']} "
+                        f"wrong_tab_pin={checks['wrong_tab_pin']}"
+                    ),
+                )
+
+            def checked_long_title(success, result):
+                checks["long_title"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-pin-results", {
+                    "version": 1, "tab_id": other_tab_id, "result_id": 1, "title": "Other",
+                }, checked_wrong_tab_pin)
+
+            def checked_empty_title(success, result):
+                checks["empty_title"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-pin-results", {
+                    "version": 1, "tab_id": tab["id"], "title": "x" * 61,
+                }, checked_long_title)
+
+            def checked_wrong_tab_read(success, result):
+                checks["wrong_tab_read"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-pin-results", {
+                    "version": 1, "tab_id": tab["id"], "title": "   ",
+                }, checked_empty_title)
+
+            def checked_missing_result(success, result):
+                checks["missing_result"] = result.get("error", {}).get("code", "ok") if not success else "ok"
+                call_tool(thread_id, turn_id, "query-read-results", {
+                    "version": 1, "tab_id": other_tab_id, "result_id": 1, "offset": 0, "count": 5,
+                }, checked_wrong_tab_read)
+
+            def checked_status(success, result):
+                if not success:
+                    finish_turn(thread_id, turn_id, f"Status failed: {result}")
+                    return
+                checks["status_pinned"] = ",".join(r["title"] for r in result.get("pinned_results", []))
+                call_tool(thread_id, turn_id, "query-read-results", {
+                    "version": 1, "tab_id": tab["id"], "result_id": 999, "offset": 0, "count": 5,
+                }, checked_missing_result)
+
+            call_tool(thread_id, turn_id, "query-read-status", {
+                "version": 1, "tab_id": tab["id"],
+            }, checked_status)
         elif message.startswith("Read the latest execution logs"):
             context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
 

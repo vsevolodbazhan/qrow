@@ -141,8 +141,21 @@ fn run_request(
 struct RowsInput {
     version: u32,
     tab_id: Uuid,
+    #[serde(default)]
+    result_id: Option<u64>,
     offset: usize,
     count: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinResultsInput {
+    version: u32,
+    tab_id: Uuid,
+    #[serde(default)]
+    result_id: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -254,9 +267,29 @@ struct DbtLineageInput {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchCatalogInput {
+    version: u32,
+    connection_id: Uuid,
+    #[serde(default)]
+    schema_pattern: Option<String>,
+    #[serde(default)]
+    relation_pattern: Option<String>,
+    #[serde(default)]
+    column_pattern: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 /// What a catalog tool call reads.
 enum CatalogRequest {
     Schemas(SchemasInput),
+    Search(SearchCatalogInput, Option<crate::catalog::RelationKind>),
     Relations(RelationsInput),
     Relation(DescribeInput),
 }
@@ -268,6 +301,35 @@ impl CatalogRequest {
             "catalog-list-schemas" => {
                 let input: SchemasInput = parse(arguments)?;
                 (input.version, Self::Schemas(input))
+            }
+            "catalog-search" => {
+                let input: SearchCatalogInput = parse(arguments)?;
+                let has_relation = input
+                    .relation_pattern
+                    .as_deref()
+                    .is_some_and(|pattern| !pattern.trim().is_empty());
+                let has_column = input
+                    .column_pattern
+                    .as_deref()
+                    .is_some_and(|pattern| !pattern.trim().is_empty());
+                if !has_relation && !has_column {
+                    return Err(failure(
+                        "invalid_arguments",
+                        "Provide relation_pattern, column_pattern, or both.",
+                    ));
+                }
+                let kind = match input.kind.as_deref() {
+                    None => None,
+                    Some("table") => Some(crate::catalog::RelationKind::Table),
+                    Some("view") => Some(crate::catalog::RelationKind::View),
+                    Some(_) => {
+                        return Err(failure(
+                            "invalid_arguments",
+                            "kind must be \"table\" or \"view\".",
+                        ));
+                    }
+                };
+                (input.version, Self::Search(input, kind))
             }
             "catalog-list-relations" => {
                 let input: RelationsInput = parse(arguments)?;
@@ -285,6 +347,7 @@ impl CatalogRequest {
     fn connection_id(&self) -> Uuid {
         match self {
             Self::Schemas(input) => input.connection_id,
+            Self::Search(input, _) => input.connection_id,
             Self::Relations(input) => input.connection_id,
             Self::Relation(input) => input.connection_id,
         }
@@ -330,6 +393,16 @@ fn read_catalog(
         CatalogRequest::Schemas(input) => {
             reader.schemas(input.offset, input.limit.unwrap_or(catalog::DEFAULT_PAGE))
         }
+        CatalogRequest::Search(input, kind) => reader.search(
+            &catalog::SearchOptions {
+                schema_pattern: input.schema_pattern.as_deref(),
+                relation_pattern: input.relation_pattern.as_deref(),
+                column_pattern: input.column_pattern.as_deref(),
+                kind: *kind,
+            },
+            input.offset,
+            input.limit.unwrap_or(catalog::DEFAULT_PAGE),
+        ),
         CatalogRequest::Relations(input) => reader.relations(
             &input.schema,
             input.pattern.as_deref(),
@@ -577,9 +650,13 @@ impl Qrow {
             "query-cancel" => self.tool_cancel(call, cx),
             "query-read-status" => self.tool_status(call, cx),
             "query-read-results" => self.tool_results(call, cx),
+            "query-pin-results" => self.tool_pin_results(call, window, cx),
             "query-fetch-results" => return self.tool_fetch(call, cx),
             "query-read-logs" => self.tool_logs(call),
-            "catalog-list-schemas" | "catalog-list-relations" | "catalog-describe-relation" => {
+            "catalog-list-schemas"
+            | "catalog-search"
+            | "catalog-list-relations"
+            | "catalog-describe-relation" => {
                 return self.tool_catalog(call, cx);
             }
             "dbt-search-models" | "dbt-describe-model" | "dbt-read-lineage" => self.tool_dbt(call),
@@ -600,11 +677,39 @@ impl Qrow {
         let (connection, notes) = self.conversation_connection_notes(&call.thread_id);
         let notes = notes.to_owned();
         let (_, record) = crate::assistant::notes::for_message(None, connection, &notes);
-        let context = self.assistant_context(
+        let mut context = self.assistant_context(
             &call.thread_id,
             crate::assistant::notes::ContextNotes::Send(notes),
             cx,
         );
+        // Ensure pinned_results never push workspace-read-context over the
+        // 64 KiB tool output cap when SQL, catalog, and dbt context are large.
+        let removed_pinned = serde_json::to_vec(&context)
+            .is_ok_and(|bytes| bytes.len() > MAX_TOOL_OUTPUT_BYTES)
+            && context
+                .get_mut("selected_tab")
+                .and_then(Value::as_object_mut)
+                .and_then(|selected_tab| selected_tab.remove("pinned_results"))
+                .is_some();
+        if removed_pinned
+            && let Some(tab) = self
+                .thread_tab_index(&call.thread_id)
+                .map(|index| &self.tabs[index])
+        {
+            let base_bytes =
+                serde_json::to_vec(&context).map_or(MAX_TOOL_OUTPUT_BYTES, |b| b.len());
+            let budget = MAX_TOOL_OUTPUT_BYTES
+                .saturating_sub(base_bytes.saturating_add(64))
+                .min(crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES);
+            let bounded = tab.pinned_result_summaries_bounded(budget, cx);
+            if !bounded.is_empty()
+                && let Some(selected_tab) = context
+                    .get_mut("selected_tab")
+                    .and_then(Value::as_object_mut)
+            {
+                selected_tab.insert("pinned_results".into(), json!(bounded));
+            }
+        }
         let result = success(context);
         // Codex has the notes only when it gets the result.
         if result.success {
@@ -1261,19 +1366,38 @@ impl Qrow {
             .find(|tab| tab.saved.id == args.tab_id)
             .ok_or_else(|| failure("invalid_arguments", "The query tab was not found."))?;
         let (columns, rows) = tab.live_rows(cx);
-        Ok(success(
-            json!({"version": 1, "tab_id": args.tab_id, "status": tab.status_label(),
+        let mut content = json!({"version": 1, "tab_id": args.tab_id, "status": tab.status_label(),
             "running": tab.busy, "cancelling": tab.cancelling,
             "columns": columns,
             "downloaded_rows": rows.row_count(), "more_rows_available": tab.more,
-            "latest_error": tab.output.latest_error().map(|entry| bound_text(&entry.text).0)}),
-        ))
+            "pinned_results": [],
+            "latest_error": tab.output.latest_error().map(|entry| bound_text(&entry.text).0)});
+        let base_bytes = serde_json::to_vec(&content).map_or(MAX_TOOL_OUTPUT_BYTES, |b| b.len());
+        let budget = MAX_TOOL_OUTPUT_BYTES
+            .saturating_sub(base_bytes.saturating_add(96))
+            .min(crate::assistant::broker::MAX_PINNED_RESULTS_SUMMARY_BYTES);
+        let total_pinned = tab.pinned_results();
+        let pinned_results = tab.pinned_result_summaries_bounded(budget, cx);
+        content["pinned_results"] = json!(pinned_results);
+        if pinned_results.len() < total_pinned {
+            content["pinned_results_truncated"] = json!(true);
+            if serde_json::to_vec(&content).is_ok_and(|bytes| bytes.len() > MAX_TOOL_OUTPUT_BYTES)
+                && let Some(object) = content.as_object_mut()
+            {
+                object.remove("pinned_results_truncated");
+            }
+        }
+        Ok(success(content))
     }
 
     fn tool_results(&self, call: &ToolCall, cx: &App) -> Result<ToolResult, ToolResult> {
         let mut args: RowsInput = parse(call.arguments.clone())?;
         version(args.version)?;
-        args.tab_id = self.tool_tab_id(call, args.tab_id);
+        // Result IDs are per-tab (starting at 1 in every tab), so never fall
+        // back to the conversation tab when a caller requests a specific result_id.
+        if args.result_id.is_none() {
+            args.tab_id = self.tool_tab_id(call, args.tab_id);
+        }
         if self.tool_target(call).is_none() {
             return Err(failure("no_action_target", "Wait for a new user message."));
         }
@@ -1282,11 +1406,40 @@ impl Qrow {
             .iter()
             .find(|tab| tab.saved.id == args.tab_id)
             .ok_or_else(|| failure("invalid_arguments", "The query tab was not found."))?;
-        let (columns, rows) = tab.live_rows(cx);
+        let (columns, rows, result_meta) = match args.result_id {
+            Some(id) => {
+                let result = tab.result(id).ok_or_else(|| {
+                    failure(
+                        "result_unavailable",
+                        "The requested result tab was not found.",
+                    )
+                })?;
+                let (columns, rows) = tab.result_rows(id, cx).ok_or_else(|| {
+                    failure(
+                        "result_unavailable",
+                        "The requested result tab was not found.",
+                    )
+                })?;
+                (
+                    columns,
+                    rows,
+                    Some((id, result.title.clone(), result.pinned)),
+                )
+            }
+            None => {
+                let (columns, rows) = tab.live_rows(cx);
+                (columns, rows, None)
+            }
+        };
         let mut content = json!({"version": 1, "tab_id": args.tab_id,
             "columns": columns,
             "downloaded_rows": rows.row_count(), "rows": [], "next_offset": args.offset,
             "more_downloaded_rows": false, "truncated": false, "omitted_row_offsets": []});
+        if let Some((result_id, title, pinned)) = result_meta {
+            content["result_id"] = json!(result_id);
+            content["title"] = json!(title);
+            content["pinned"] = json!(pinned);
+        }
         let used = serde_json::to_vec(&content).map_or(MAX_TOOL_OUTPUT_BYTES, |bytes| bytes.len());
         let bounded =
             bound_rows_after(rows, args.offset, args.count, used).map_err(|error| ToolResult {
@@ -1299,6 +1452,95 @@ impl Qrow {
         content["truncated"] = json!(bounded.truncated);
         content["omitted_row_offsets"] = json!(bounded.omitted_row_offsets);
         Ok(success(content))
+    }
+
+    fn tool_pin_results(
+        &mut self,
+        call: &ToolCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<ToolResult, ToolResult> {
+        let args: PinResultsInput = parse(call.arguments.clone())?;
+        version(args.version)?;
+        let index = self.tool_tab_index(call)?;
+        let tab_id = self.tabs[index].saved.id;
+        if args.tab_id != tab_id {
+            return Err(failure(
+                "invalid_arguments",
+                "You can pin results only in the query tab of this conversation.",
+            ));
+        }
+        let target = self
+            .tool_target(call)
+            .ok_or_else(|| failure("no_action_target", "Wait for a new user message."))?;
+        if target.conversation_id != call.thread_id
+            || target.turn_id != call.turn_id
+            || target.tab_id != tab_id
+            || target.connection_id != self.tabs[index].saved.profile
+        {
+            return Err(failure(
+                "stale_target",
+                "The query tab or connection of this conversation changed. Read the workspace and retry.",
+            ));
+        }
+        let result_id = args
+            .result_id
+            .or(self.tabs[index].live)
+            .unwrap_or(self.tabs[index].active_result);
+        let title = match args.title {
+            Some(raw) => {
+                let trimmed = raw.trim().to_owned();
+                if trimmed.is_empty() {
+                    return Err(failure("invalid_arguments", "Result name cannot be empty."));
+                }
+                if trimmed.chars().count() > MAX_TAB_TITLE {
+                    return Err(failure(
+                        "invalid_arguments",
+                        format!("Result name must be {MAX_TAB_TITLE} characters or fewer."),
+                    ));
+                }
+                if self.tabs[index]
+                    .results
+                    .iter()
+                    .any(|result| result.id != result_id && result.title == trimmed)
+                {
+                    return Err(failure(
+                        "invalid_arguments",
+                        "A result with this name already exists in this tab.",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let pinned_count = self.tabs[index].pinned_results();
+        let Some(result) = self.tabs[index].result_mut(result_id) else {
+            return Err(failure(
+                "result_unavailable",
+                "The requested result tab was not found.",
+            ));
+        };
+        if !result.pinned && pinned_count >= MAX_PINNED_RESULTS {
+            return Err(failure(
+                "limit_reached",
+                format!("Unpin a result first. Up to {MAX_PINNED_RESULTS} results can be pinned."),
+            ));
+        }
+        result.pinned = true;
+        if let Some(title) = title {
+            result.title = title;
+        }
+        let final_title = result.title.clone();
+        let downloaded_rows = result.table.read(cx).delegate().rows.len();
+        self.prepare_spare_result(index, window, cx);
+        Ok(success(json!({
+            "version": 1,
+            "tab_id": tab_id,
+            "result_id": result_id,
+            "title": final_title,
+            "pinned": true,
+            "downloaded_rows": downloaded_rows,
+        })))
     }
 
     fn tool_fetch(&mut self, call: &ToolCall, cx: &mut Context<Self>) -> Option<ToolResult> {

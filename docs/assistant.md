@@ -229,7 +229,12 @@ part that Qrow sends.
 When an assistant query or row fetch ends, Qrow sends its first downloaded rows
 to Codex with the result: up to 20 rows and 16 KB. Codex then does not need a
 separate request to read them. Codex can use **Read results** to read later
-downloaded rows. Each result gives the
+downloaded rows, or to read a [pinned result tab](results.md#result-tabs) by
+its ID. Each message lists the pinned result tabs of the conversation's query
+tab in the workspace context, and **Check query status** lists the pinned result
+tabs of a tab. Codex can also use **Pin results** to pin a result tab of its
+conversation and give it a name, up to the tab's pin limit of 10 pinned results.
+Each result gives the
 offset for the next read and tells Codex if more downloaded rows remain. If a
 row is too large for a tool result, Qrow lists its offset and continues with
 later rows. Codex cannot read that row through **Read results**.
@@ -248,7 +253,8 @@ For other runs, the assistant must give the current editor revision. It must
 also give the revision if the selected statement, tab, or connection changes.
 A rename keeps the tab ID. Read tools can use another open tab. If a read tool
 uses an ID that is not in the open tabs, Qrow uses the tab of the conversation
-and returns its ID. Qrow always changes and runs SQL in the tab of the
+and returns its ID, except when **Read results** specifies a `result_id`
+(which requires an exact open tab ID). Qrow always changes and runs SQL in the tab of the
 conversation, even if a tool call names another open tab. It checks that the
 tab and connection have not changed during the turn. When the assistant changes
 the selected statement, Qrow keeps that statement selected, and the assistant
@@ -324,6 +330,11 @@ does not guess the names. It uses these tools:
 
 - **List schemas**: the schemas of a connection, with the number of tables
   and views of each schema that Qrow has read.
+- **Search catalog**: tables, views, and cached columns across all visible
+  schemas of a connection. Glob patterns match table names (including
+  `schema.table`), column names, or both, and optional schema and kind filters
+  narrow the results. Each result also reports how many schemas or tables have
+  not loaded relations or columns yet.
 - **List tables**: the tables and views of one schema. A pattern can select
   the names, for example `sales_*`.
 - **Describe table**: the kind, comment, and columns of one table or view,
@@ -339,7 +350,9 @@ does.
 
 When the catalog does not have the data, and a tab of the connection has a
 live session, Qrow reads it before it answers: the schemas of a connection
-that Qrow never read, the tables of a schema, or the columns of a table. This
+that Qrow never read, the tables of a schema, or the columns of a table.
+**Search catalog** reads only a missing schema list; it skips schemas and
+tables that are not loaded and reports their counts instead of reading them. This
 opens a separate session, like a refresh in the sidebar. Qrow returns the
 requested data as soon as it is available. If a refresh fails before the data
 is available, the tool returns the refresh error.

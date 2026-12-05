@@ -366,6 +366,7 @@ fn context_serialization_contains_only_allow_list_fields() {
                 downloaded_rows: 1,
                 more_rows_available: false,
             },
+            pinned_results: vec![],
             latest_error: None,
         }),
     );
@@ -373,9 +374,123 @@ fn context_serialization_contains_only_allow_list_fields() {
 
     assert!(json.contains("Analytics"));
     assert!(json.contains(r#""read_only":true"#));
+    assert!(!json.contains("pinned_results"));
     for forbidden in ["host", "port", "username", "password", "parameters"] {
         assert!(!json.contains(forbidden));
     }
+}
+
+#[test]
+fn pinned_result_sql_preview_is_bounded_on_utf8_boundaries() {
+    let short = "SELECT 1";
+    assert_eq!(bound_pinned_sql(short), short);
+
+    let wide = "ж".repeat(MAX_PINNED_RESULT_SQL_BYTES);
+    let bounded = bound_pinned_sql(&wide);
+    assert!(bounded.len() <= MAX_PINNED_RESULT_SQL_BYTES);
+    assert!(bounded.ends_with('…'));
+}
+
+#[test]
+fn pinned_result_summaries_preserve_ids_and_rows_under_shared_budget() {
+    let wide_columns: Vec<String> = (0..200)
+        .map(|index| format!("col_{index:03}_{}", "x".repeat(56)))
+        .collect();
+    let summaries: Vec<PinnedResultSummary> = (1..=10)
+        .map(|id| PinnedResultSummary {
+            id,
+            title: format!("Pinned {id}"),
+            columns: wide_columns.clone(),
+            columns_truncated: false,
+            downloaded_rows: id as usize * 10,
+            more_rows_available: false,
+            sql: Some(format!("SELECT {id}")),
+        })
+        .collect();
+
+    let bounded = bound_pinned_result_summaries(summaries);
+    assert_eq!(bounded.len(), 10);
+    for (index, summary) in bounded.iter().enumerate() {
+        let id = (index + 1) as u64;
+        assert_eq!(summary.id, id);
+        assert_eq!(summary.downloaded_rows, id as usize * 10);
+        assert!(summary.columns_truncated);
+    }
+    let encoded = serde_json::to_vec(&bounded).unwrap();
+    assert!(
+        encoded.len() < MAX_TOOL_OUTPUT_BYTES / 2,
+        "encoded summaries were {} bytes",
+        encoded.len()
+    );
+}
+
+#[test]
+fn pinned_result_summaries_preserve_prefix_order_and_respect_json_escaping() {
+    let prefix = bound_pinned_result_summaries_to(
+        vec![PinnedResultSummary {
+            id: 1,
+            title: "T".into(),
+            columns: vec!["id".into(), "x".repeat(400), "amount".into()],
+            columns_truncated: false,
+            downloaded_rows: 1,
+            more_rows_available: false,
+            sql: None,
+        }],
+        300,
+    );
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(prefix[0].columns, vec!["id"]);
+    assert!(prefix[0].columns_truncated);
+
+    // Control characters expand 6x in JSON; encoded size must still stay within budget.
+    let escaped: Vec<PinnedResultSummary> = (1..=10)
+        .map(|id| PinnedResultSummary {
+            id,
+            title: format!("P{id}"),
+            columns: (0..10).map(|_| "\x01".repeat(140)).collect(),
+            columns_truncated: false,
+            downloaded_rows: 5,
+            more_rows_available: false,
+            sql: Some("\x01".repeat(200)),
+        })
+        .collect();
+    let bounded = bound_pinned_result_summaries(escaped);
+    let encoded = serde_json::to_vec(&bounded).unwrap();
+    assert!(
+        encoded.len() <= MAX_PINNED_RESULTS_SUMMARY_BYTES,
+        "encoded escaped summaries were {} bytes",
+        encoded.len()
+    );
+    assert_eq!(bounded.len(), 10);
+
+    // Optional columns on pin 1 must never crowd out pin 2's minimal summary.
+    let two_pins = bound_pinned_result_summaries_to(
+        vec![
+            PinnedResultSummary {
+                id: 1,
+                title: "A".into(),
+                columns: vec!["col_one".into(), "col_two".into()],
+                columns_truncated: false,
+                downloaded_rows: 1,
+                more_rows_available: false,
+                sql: None,
+            },
+            PinnedResultSummary {
+                id: 2,
+                title: "B_longer_title_here".into(),
+                columns: vec!["col_three".into()],
+                columns_truncated: false,
+                downloaded_rows: 2,
+                more_rows_available: false,
+                sql: None,
+            },
+        ],
+        300,
+    );
+    assert_eq!(two_pins.len(), 2);
+    assert_eq!(two_pins[0].id, 1);
+    assert_eq!(two_pins[1].id, 2);
+    assert!(serde_json::to_vec(&two_pins).unwrap().len() <= 300);
 }
 
 #[test]
