@@ -68,6 +68,7 @@ impl Qrow {
             )
         });
         self.dbt_details = Some(view.clone());
+        self.cell_inspector = None;
         self.open_dbt_details_sheet(view, window, cx);
     }
 

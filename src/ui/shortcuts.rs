@@ -371,6 +371,22 @@ fn base_commands() -> Vec<Command> {
             [(TransposeResult, None)]
         ),
         command!(
+            "toggle_chart",
+            "Toggle Chart",
+            Results,
+            Window,
+            Unset,
+            [(ToggleChart, None)]
+        ),
+        command!(
+            "inspect_cell",
+            "Inspect Cell",
+            Results,
+            Window,
+            Unset,
+            [(InspectCell, None)]
+        ),
+        command!(
             "pin_result",
             "Pin Result",
             Results,

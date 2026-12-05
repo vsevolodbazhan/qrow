@@ -862,7 +862,9 @@ fn cell_preview(value: &str) -> &str {
 
 /// The data type as the catalog tree shows it: drivers report some types in
 /// uppercase.
-fn display_type(data_type: &str) -> String {
+/// The short type shown next to a column name in the table header and
+/// inspector header.
+pub(super) fn display_type(data_type: &str) -> String {
     data_type.to_lowercase()
 }
 
@@ -1073,11 +1075,16 @@ impl TableDelegate for Results {
                         }
                         Some((row, column)) => {
                             data.select_cell(row, column, event.modifiers.shift);
-                            data.drag = Some(event.position);
-                            if let Some(hitbox) = data.drag_hitbox {
-                                window.capture_pointer(hitbox);
+                            if event.click_count >= 2 && !event.modifiers.shift {
+                                data.drag = None;
+                                window.dispatch_action(Box::new(super::InspectCell), cx);
+                            } else {
+                                data.drag = Some(event.position);
+                                if let Some(hitbox) = data.drag_hitbox {
+                                    window.capture_pointer(hitbox);
+                                }
+                                start_drag(state, window, cx);
                             }
-                            start_drag(state, window, cx);
                         }
                     }
                     window.focus(&state.focus_handle(cx), cx);
@@ -1182,6 +1189,17 @@ impl TableDelegate for Results {
         .map(|format| (format.label(), self.copy_as_options(format)));
         let export_profile = self.export_profile;
         let transposed = self.transposed;
+        let can_inspect = self.selection.is_some() && in_line;
+        let menu = menu.when(can_inspect, |menu| {
+            menu.item(
+                PopupMenuItem::new("Inspect cell…")
+                    .action(Box::new(super::InspectCell))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(super::InspectCell), cx);
+                    }),
+            )
+            .separator()
+        });
         let menu = if let Ok(source) = source {
             let submenu = PopupMenu::build(window, cx, move |menu, _, _| {
                 let menu = menu.when_some(plain_selection, |menu, selection| {
@@ -1490,7 +1508,7 @@ fn move_focus(
 }
 
 /// Scroll the table so that a result cell is in view.
-fn scroll_to_cell(
+pub(super) fn scroll_to_cell(
     state: &mut TableState<Results>,
     cell: (usize, usize),
     cx: &mut Context<TableState<Results>>,

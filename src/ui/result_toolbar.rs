@@ -192,6 +192,8 @@ impl Qrow {
         let pages = data.pagination.pages(data.rows.len());
         let export_disabled = data.columns.is_empty();
         let transposed = data.transposed;
+        let chart_open = result.chart_open;
+        let has_selection = data.selection.is_some();
         // Without a result set, counts and pages describe nothing.
         let no_result = data.columns.is_empty();
         // A cursor drain reads only the live result.
@@ -267,6 +269,48 @@ impl Qrow {
                         h_flex()
                             .gap_1()
                             .child({
+                                Button::new("inspect-cell")
+                                    .small()
+                                    .ghost()
+                                    .icon(Icon::new(AssetIconName::Eye))
+                                    .accessibility_label("Inspect cell")
+                                    .disabled(no_result || chart_open || !has_selection)
+                                    .map(|mut button| {
+                                        button.interactivity().tooltip(
+                                            StatusTooltip::new("Inspect cell", "")
+                                                .for_action(&InspectCell, None),
+                                        );
+                                        button
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.inspect_selected_cell(window, cx)
+                                    }))
+                            })
+                            .child({
+                                let label = if chart_open {
+                                    "Show table"
+                                } else {
+                                    "Show chart"
+                                };
+                                Button::new("toggle-chart")
+                                    .small()
+                                    .ghost()
+                                    .icon(Icon::new(AssetIconName::ChartColumn))
+                                    .selected(chart_open)
+                                    .accessibility_label(label)
+                                    .disabled(no_result)
+                                    .map(|mut button| {
+                                        button.interactivity().tooltip(
+                                            StatusTooltip::new(label, "")
+                                                .for_action(&ToggleChart, None),
+                                        );
+                                        button
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_chart(window, cx)
+                                    }))
+                            })
+                            .child({
                                 let label = if transposed {
                                     "Show standard layout"
                                 } else {
@@ -276,7 +320,7 @@ impl Qrow {
                                     .small()
                                     .ghost()
                                     .icon(Icon::new(AssetIconName::RotateCwSquare))
-                                    .selected(transposed)
+                                    .selected(transposed && !chart_open)
                                     .accessibility_label(label)
                                     .disabled(no_result)
                                     .map(|mut button| {
@@ -360,7 +404,7 @@ impl Qrow {
                                     })),
                             ),
                     )
-                    .when(!no_result, |row| {
+                    .when(!no_result && !chart_open, |row| {
                         row.child(
                             div()
                                 .id("page-label")

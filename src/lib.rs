@@ -4,6 +4,8 @@ mod assets;
 pub mod assistant;
 pub use qrow_build_info as build_info;
 pub mod catalog;
+pub mod cell_format;
+pub mod chart_data;
 pub mod completion;
 pub mod connector;
 pub mod dbt;

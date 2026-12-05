@@ -130,7 +130,9 @@ impl Qrow {
                             .item(
                                 PopupMenuItem::new("Transpose result")
                                     .action(Box::new(TransposeResult)),
-                            );
+                            )
+                            .item(PopupMenuItem::new("Toggle chart").action(Box::new(ToggleChart)))
+                            .item(PopupMenuItem::new("Inspect cell").action(Box::new(InspectCell)));
                         let menu = if assistant_enabled {
                             menu.item(
                                 PopupMenuItem::new("Toggle assistant")
@@ -600,8 +602,37 @@ impl Qrow {
         }
         let transposed = !data.transposed;
         results::set_transposed(&table, transposed, cx);
+        let tab = &mut self.tabs[self.active];
+        tab.shown_result_mut().chart_open = false;
         self.restore_results(cx);
         self.tabs[self.active].panel.user_select(Panel::Results);
+        cx.notify();
+    }
+
+    /// Switch the shown result between the result table and the lightweight
+    /// Chart view.
+    pub(super) fn toggle_chart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let result = tab.shown_result();
+        if result.table.read(cx).delegate().columns.is_empty() {
+            self.notify_unavailable("toggle_chart", window, cx);
+            return;
+        }
+        let result_id = result.id;
+        let table = result.table.clone();
+        let next_open = !result.chart_open;
+        if next_open && result.chart.is_none() {
+            let chart =
+                cx.new(|cx| result_chart::ResultChartView::new(result_id, table, window, cx));
+            self.tabs[self.active].shown_result_mut().chart = Some(chart);
+        }
+        self.tabs[self.active].shown_result_mut().chart_open = next_open;
+        self.restore_results(cx);
+        self.tabs[self.active].panel.user_select(Panel::Results);
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 
@@ -684,24 +715,43 @@ impl Qrow {
             .into_any_element()
     }
 
-    /// The result toolbar and the result table of the active tab.
+    /// The result toolbar and the result table (or chart) of the active tab.
     pub(super) fn results_content(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let table = &self.tabs[self.active].shown_result().table;
+        let result = self.tabs[self.active].shown_result();
+        let table = &result.table;
         // Without a result set the toolbar has nothing to count, export,
         // or pin.
         let has_result = !table.read(cx).delegate().columns.is_empty();
+        let body = if has_result
+            && result.chart_open
+            && let Some(chart) = result.chart.clone()
+        {
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(chart)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(results::view(
+                    table,
+                    self.dialog_open(),
+                    self.settings.ui_scale,
+                    cx,
+                ))
+                .into_any_element()
+        };
         results::selection_boundary(table)
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
             .when(has_result, |el| el.child(self.result_toolbar(cx)))
-            .child(div().flex_1().min_h_0().min_w_0().child(results::view(
-                table,
-                self.dialog_open(),
-                self.settings.ui_scale,
-                cx,
-            )))
+            .child(body)
             .into_any_element()
     }
 
@@ -1298,6 +1348,12 @@ impl Qrow {
             )
             .on_action(cx.listener(|this, _: &TransposeResult, window, cx| {
                 this.transpose_result(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleChart, window, cx| this.toggle_chart(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &InspectCell, window, cx| {
+                this.inspect_selected_cell(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| {
                 this.toggle_assistant(window, cx)
