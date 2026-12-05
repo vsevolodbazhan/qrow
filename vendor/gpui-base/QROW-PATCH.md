@@ -181,3 +181,17 @@ as one unit.
   lines: no Cmd-hover underline, no Cmd-click, and no hover box. The Qrow UI
   test `definition::a_secondary_click_works_at_the_end_of_a_long_trino_tab`
   checks a scrolled editor.
+- `src/text/markdown_ext.rs`, `src/text/format/markdown.rs`, and
+  `src/text/node.rs`: `MarkdownPlugin::parse_inline_text` lets an inline plugin
+  split plain-text runs (`mdast::Node::Text`) into custom inline
+  `MarkdownNode`s while leaving inline code and code blocks untouched, omitting
+  `source_range` when Markdown decoding changed byte offsets.
+  `MarkdownParseContext::map_text_source_ranges` maps raw Markdown byte ranges
+  into decoded `Node::Text` byte ranges in a single linear pass using
+  `markdown`'s exact CommonMark escape and HTML5 character-reference rules.
+  `Paragraph`'s `selected_text` and `selected_source` preserve newline-only runs
+  between selected inline objects so drag-copying stacked chips keeps line
+  breaks. Qrow uses this path to render `@` references in sent assistant
+  messages as inline reference chips. The test
+  `inline_text_plugin_splits_plain_text_but_skips_code_spans` in
+  `src/text/format/markdown.rs` checks the parser hook.

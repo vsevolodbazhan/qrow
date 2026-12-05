@@ -31,8 +31,8 @@ the assistant pane.
 
 Select the default query mode in **General → Query Execution**. A new
 conversation starts with this mode. Each conversation keeps its own mode after
-you change it. The two modes are **Ask before running** and **Run
-automatically**.
+you change it. The three modes are **Ask before running**, **Auto-run read-only
+SQL**, and **Run automatically**.
 
 To let the assistant search the web, turn on **General → Web Search**. It is
 off by default. See [Search the web](#search-the-web).
@@ -166,6 +166,37 @@ Select the **Copy code** icon above a code block in an assistant reply to copy i
 contents. The copy keeps spaces and line breaks. It does not include the
 Markdown fences or the text around the block.
 
+Hover over or focus a message in the transcript to show its quick actions (errors
+show their actions inline below the error):
+
+- **Copy message** (or **Copy error** on errors) copies the raw Markdown text.
+- **Retry** sends the prompt again on an idle conversation. Failed turns show
+  **Retry** directly on the error entry so you can rerun that turn without retyping.
+- **Fork conversation from here** opens a new query tab on the same connection, copies
+  the current tab SQL and the transcript up to that message, and sends a bounded
+  summary of that prior conversation on the first turn of the fork. Forking works the
+  same way across Codex and Claude Code. If you close Qrow before sending the first
+  message of a fork, the new tab and its copied SQL remain, while the unsent fork
+  prefix is cleared.
+
+Type `@` in the message field to mention workspace resources directly:
+
+- Type `@` followed by a table or view name (for example `@public.orders`) to include
+  its cached columns, types, comments, and any matching dbt metadata (description, tags,
+  tests, direct lineage, and documented columns).
+- Type `@` or `@tab:` followed by an open query tab title (on the current connection or
+  another connection) to include its connection and SQL.
+
+Use **Up** and **Down** to select a suggestion, **Enter** or **Tab** to insert it, and
+**Esc** to close the suggestion list without leaving the message field or cancelling a
+pending query approval. Sent messages show resolved `@` references as inline chips. Qrow
+bounds the injected `@` mention context to 32 KB per message.
+
+If you edit the SQL or move the selection in the query tab while the assistant works,
+Qrow does not overwrite your edit or run a different selection silently. Instead, Qrow
+reports the live revision and selection so the assistant can refresh workspace context
+and continue the turn.
+
 To copy text from the conversation, drag across it and press **⌘C**. When
 you drag past the top or bottom edge, the conversation scrolls. When you
 scroll while you hold the button, the selection continues to the text under
@@ -271,8 +302,9 @@ and returns its ID, except when **Read results** specifies a `result_id`
 conversation, even if a tool call names another open tab. It checks that the
 tab and connection have not changed during the turn. When the assistant changes
 the selected statement, Qrow keeps that statement selected, and the assistant
-can run it in the same turn. If you change the selection during a turn, the
-assistant cannot run SQL until you send another message.
+can run it in the same turn. If you change the selection during a turn, Qrow
+rejects stale runs with the current revision and selection so the assistant
+must refresh workspace context before running SQL.
 Ask the assistant to change existing SQL when you want an edit or replacement.
 
 The assistant can write SQL before you select a connection. Select a connection

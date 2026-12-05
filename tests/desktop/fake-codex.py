@@ -429,6 +429,48 @@ for line in sys.stdin:
                 "sql": "-- Assistant value\nSELECT 3 AS assistant_value",
             }, appended_for_run)
             continue
+        if message.startswith("Report fork context"):
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            prefix = context.get("prior_conversation_prefix")
+            if prefix:
+                finish_turn(thread_id, turn_id, f"Fork prefix received: {len(prefix)} bytes")
+            else:
+                finish_turn(thread_id, turn_id, "No fork prefix")
+            continue
+        if message.startswith("Report mentioned items"):
+            context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
+            mentioned = context.get("mentioned_items") or {}
+            tab_titles = [t.get("title", "") for t in mentioned.get("tabs", [])]
+            tab_sqls = [t.get("sql", "") for t in mentioned.get("tabs", [])]
+            table_names = [
+                f"{t.get('schema', '')}.{t.get('relation', '')}"
+                for t in mentioned.get("tables", [])
+            ]
+            finish_turn(
+                thread_id,
+                turn_id,
+                f"Mentioned tabs={tab_titles} sql={tab_sqls} tables={table_names}",
+            )
+            continue
+        if message.startswith("Fail once then succeed"):
+            fail_marker = os.path.join(state_dir, "fail-once-done")
+            if not os.path.exists(fail_marker):
+                open(fail_marker, "w").close()
+                send({
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": thread_id,
+                        "turn": {
+                            "id": turn_id,
+                            "status": "failed",
+                            "error": {"message": "Transient test error"},
+                            "items": [],
+                        },
+                    },
+                })
+                continue
+            finish_turn(thread_id, turn_id, "Recovered on retry")
+            continue
         if message.startswith("Explore and edit SQL"):
             context = json.loads(params["additionalContext"]["qrow_workspace"]["value"])
             tab = context["selected_tab"]

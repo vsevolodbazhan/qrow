@@ -177,8 +177,74 @@ impl Qrow {
         self.assistant_state
             .drafts
             .remove(&ComposerTarget::Tab(tab_id));
+        self.assistant_state
+            .draft_mentions
+            .remove(&ComposerTarget::Tab(tab_id));
         self.assistant_state.draft_modes.remove(&tab_id);
         self.assistant_state.new_conversation_tabs.remove(&tab_id);
+        self.assistant_state.pending_forks.remove(&tab_id);
+    }
+
+    /// Rolls back a provisional fork whose first `Start` failed or disconnected
+    /// before `TurnStarted`, restoring its fork state, SQL execution mode,
+    /// mentions, and any remaining unsent prompts without leaving an orphaned
+    /// transcript file on disk.
+    pub(super) fn rollback_provisional_fork(
+        &mut self,
+        thread_id: &str,
+        restore: PendingForkRestore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let latest_mode = self
+            .assistant
+            .conversation(thread_id)
+            .map(|conversation| conversation.execution_mode)
+            .unwrap_or(restore.mode);
+        let extra_sent: Vec<String> = self
+            .assistant_state
+            .runs
+            .get_mut(thread_id)
+            .map(|run| {
+                run.sent_messages
+                    .drain(..)
+                    .filter(|msg| !msg.is_retry)
+                    .map(|msg| msg.text)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.delete_local_transcript(thread_id);
+        self.assistant_state.loaded_threads.remove(thread_id);
+        self.assistant_state.local.remove(thread_id);
+        self.assistant_state.transcripts.remove(thread_id);
+        self.assistant_state.unstarted_threads.remove(thread_id);
+        self.assistant_state.runs.remove(thread_id);
+        self.assistant
+            .conversations
+            .retain(|conversation| conversation.thread_id != thread_id);
+        if self.tabs.iter().any(|tab| tab.saved.id == restore.tab_id) {
+            self.assistant_state
+                .pending_forks
+                .insert(restore.tab_id, restore.fork);
+            self.assistant_state
+                .draft_modes
+                .insert(restore.tab_id, latest_mode);
+            if !restore.mentions.is_empty() {
+                self.assistant_state
+                    .draft_mentions
+                    .entry(ComposerTarget::Tab(restore.tab_id))
+                    .or_default()
+                    .extend(restore.mentions);
+            }
+            if !extra_sent.is_empty() {
+                self.restore_draft(
+                    ComposerTarget::Tab(restore.tab_id),
+                    extra_sent.join("\n"),
+                    window,
+                    cx,
+                );
+            }
+        }
     }
 
     /// Ends the live state of all conversations after Codex stops. A first
@@ -189,6 +255,12 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) {
         let mut searches = Vec::new();
+        let mut restore_forks: Vec<(
+            String,
+            PendingForkRestore,
+            Vec<String>,
+            Vec<ComposerMention>,
+        )> = Vec::new();
         for (thread_id, run) in &mut self.assistant_state.runs {
             // Codex may not have the tool results of an active turn, with
             // their notes.
@@ -197,7 +269,24 @@ impl Qrow {
             {
                 conversation.sent_notes = Some(crate::assistant::notes::unknown());
             }
+            if let Some(restore) = run.pending_fork_restore.take() {
+                let mut texts: Vec<String> = run
+                    .sent_messages
+                    .drain(..)
+                    .filter(|msg| !msg.is_retry)
+                    .map(|msg| msg.text)
+                    .collect();
+                let mut mentions = Vec::new();
+                for queued in run.queued_messages.drain(..) {
+                    texts.push(queued.text);
+                    mentions.extend(queued.mentions);
+                }
+                restore_forks.push((thread_id.clone(), restore, texts, mentions));
+            }
             run.active_turn = None;
+            run.active_turn_prompt = None;
+            run.active_turn_mentions.clear();
+            run.starting_entry = None;
             run.pending_reply = false;
             run.target = None;
             run.pending_query = None;
@@ -209,6 +298,19 @@ impl Qrow {
             run.notes_read_while_pending = false;
             run.web_search_turn = None;
             searches.push((thread_id.clone(), std::mem::take(&mut run.web_searches)));
+        }
+        for (thread_id, mut restore, pending_texts, queued_mentions) in restore_forks {
+            restore.mentions.extend(queued_mentions);
+            let tab_id = restore.tab_id;
+            self.rollback_provisional_fork(&thread_id, restore, window, cx);
+            if !pending_texts.is_empty() && self.tabs.iter().any(|tab| tab.saved.id == tab_id) {
+                self.restore_draft(
+                    ComposerTarget::Tab(tab_id),
+                    pending_texts.join("\n"),
+                    window,
+                    cx,
+                );
+            }
         }
         for (thread_id, cards) in searches {
             self.cancel_web_search_cards(&thread_id, &cards);
@@ -238,6 +340,13 @@ impl Qrow {
         cx: &mut Context<Self>,
     ) {
         self.restore_draft(ComposerTarget::Tab(first.tab_id), first.text, window, cx);
+        if !first.mentions.is_empty() {
+            self.assistant_state
+                .draft_mentions
+                .entry(ComposerTarget::Tab(first.tab_id))
+                .or_default()
+                .extend(first.mentions);
+        }
         self.assistant_state
             .draft_modes
             .insert(first.tab_id, first.mode);
@@ -281,18 +390,21 @@ impl Qrow {
         let run = self.thread_run_mut(thread_id);
         // A queued message names its entry.
         let starting = run.starting_entry.take();
-        let Some(text) = run.sent_messages.pop_front() else {
+        let Some(sent) = run.sent_messages.pop_front() else {
             return;
         };
+        let target_entry_id = starting.or(sent.entry_id);
         if let Some(entries) = self.assistant_state.transcripts.get_mut(thread_id)
-            && let Some(position) = entries.iter().rposition(|entry| match starting {
+            && let Some(position) = entries.iter().rposition(|entry| match target_entry_id {
                 Some(id) => entry.id == id,
-                None => entry.speaker == Speaker::User && *entry.text() == text,
+                None => entry.speaker == Speaker::User && *entry.text() == sent.text,
             })
         {
             entries.remove(position);
         }
-        self.restore_draft(self.conversation_target(thread_id), text, window, cx);
+        if !sent.is_retry {
+            self.restore_draft(self.conversation_target(thread_id), sent.text, window, cx);
+        }
     }
 
     pub(super) fn load_older_assistant_messages(&mut self, cx: &mut Context<Self>) {
@@ -359,6 +471,116 @@ impl Qrow {
             .insert(self.tabs[index].saved.id);
         self.activate(index, window, cx);
         self.focus_assistant_composer(window, cx);
+    }
+
+    /// Forks the displayed conversation up to `up_to_entry_id` into a new query
+    /// tab, copying the current tab's SQL and seeding the new conversation with
+    /// a bounded transcript prefix on its first turn.
+    pub(in crate::ui) fn fork_assistant_conversation(
+        &mut self,
+        source_thread: Option<&str>,
+        up_to_entry_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_open() {
+            return;
+        }
+        let (source_title, source_mode, source_profile, source_sql, source_entries) =
+            if let Some(thread_id) = source_thread {
+                let Some(conversation) = self.assistant.conversation(thread_id) else {
+                    return;
+                };
+                let tab_index = self.thread_tab_index(thread_id);
+                let profile = tab_index
+                    .and_then(|idx| self.tabs[idx].saved.profile)
+                    .or(conversation.detached_profile)
+                    .filter(|id| self.profiles.iter().any(|p| p.id == *id))
+                    .or_else(|| self.active_profile());
+                let sql = tab_index
+                    .map(|idx| self.tabs[idx].input.read(cx).value().to_string())
+                    .unwrap_or_default();
+                let Some(entries) = self.assistant_state.transcripts.get(thread_id) else {
+                    return;
+                };
+                (
+                    conversation.title.clone(),
+                    conversation.execution_mode,
+                    profile,
+                    sql,
+                    entries.as_slice(),
+                )
+            } else {
+                let Some(tab_id) = self.active_tab_id() else {
+                    return;
+                };
+                let Some(fork) = self.assistant_state.pending_forks.get(&tab_id) else {
+                    return;
+                };
+                let profile = self.tabs[self.active].saved.profile;
+                let sql = self.tabs[self.active].input.read(cx).value().to_string();
+                let mode = self
+                    .assistant_state
+                    .draft_modes
+                    .get(&tab_id)
+                    .copied()
+                    .unwrap_or(self.settings.assistant.default_execution_mode);
+                (
+                    fork.title.clone(),
+                    mode,
+                    profile,
+                    sql,
+                    fork.entries.as_slice(),
+                )
+            };
+        let Some(pos) = source_entries
+            .iter()
+            .position(|entry| entry.id == up_to_entry_id)
+        else {
+            return;
+        };
+        let prefix_slice = &source_entries[..=pos];
+        let cloned_entries: Vec<TranscriptEntry> = prefix_slice
+            .iter()
+            .map(TranscriptEntry::cloned_for_fork)
+            .collect();
+        let context_messages: Vec<(&str, &str)> = prefix_slice
+            .iter()
+            .filter(|entry| entry.tool.is_none())
+            .filter_map(|entry| match entry.speaker {
+                Speaker::User => Some(("User", entry.text())),
+                Speaker::Assistant => Some(("Assistant", entry.text())),
+                Speaker::Activity | Speaker::Error => None,
+            })
+            .collect();
+        let prior_context = crate::assistant::broker::build_fork_context(&context_messages);
+        let fork_title = fork_conversation_title(&source_title);
+
+        let index = self.add_tab(source_profile, window, cx);
+        let new_tab_id = self.tabs[index].saved.id;
+        if !source_sql.is_empty() {
+            let editor = self.tabs[index].input.clone();
+            editor.update(cx, |editor, cx| {
+                editor.replace_all(source_sql, window, cx);
+            });
+            self.tabs[index].revision = self.tabs[index].revision.saturating_add(1);
+        }
+        self.name_assistant_tab(new_tab_id, &fork_title);
+        self.assistant_state
+            .draft_modes
+            .insert(new_tab_id, source_mode);
+        self.assistant_state.pending_forks.insert(
+            new_tab_id,
+            PendingFork {
+                title: fork_title,
+                entries: cloned_entries,
+                prior_context,
+            },
+        );
+        self.assistant_state.browsed_thread = None;
+        self.activate(index, window, cx);
+        self.focus_assistant_composer(window, cx);
+        self.changed(cx);
     }
 
     pub(super) fn name_assistant_tab(&mut self, tab_id: Uuid, title: &str) {
@@ -732,4 +954,19 @@ impl Qrow {
         }
         requested
     }
+}
+
+/// Builds a bounded title for a forked conversation.
+fn fork_conversation_title(source_title: &str) -> String {
+    const SUFFIX: &str = " (fork)";
+    let base = source_title.trim();
+    let base = base.strip_suffix(SUFFIX).unwrap_or(base);
+    let base = if base.is_empty() {
+        "Conversation"
+    } else {
+        base
+    };
+    let max_base = MAX_ASSISTANT_CONVERSATION_TITLE.saturating_sub(SUFFIX.chars().count());
+    let truncated: String = base.chars().take(max_base).collect();
+    format!("{}{SUFFIX}", truncated.trim_end())
 }

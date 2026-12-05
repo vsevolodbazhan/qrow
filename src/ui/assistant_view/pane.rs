@@ -7,7 +7,9 @@
 //! to Qrow through [`on_qrow`].
 use super::*;
 use gpui_kit::base::{FocusableExt as _, TextSelection};
+use gpui_kit::component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 
 /// The most rows of the message field in a window `height` high.
 pub(super) fn composer_max_rows(height: Pixels, line_height: Pixels) -> usize {
@@ -153,11 +155,20 @@ pub(in crate::ui) struct AssistantPane {
     /// The most rows that the message field grows to at this window height.
     composer_max_rows: usize,
     /// Content width presented by the shell during resize transitions.
-    layout_width: Option<Pixels>,
+    pub(super) layout_width: Option<Pixels>,
     /// Cached shaped widths for composer selector labels keyed by
     /// `(label, font_family, rem_bits)`.
     label_widths: RefCell<HashMap<(String, SharedString, u32), Pixels>>,
-    _subscriptions: [Subscription; 2],
+    /// Selected row index in the `@` mention suggestion popover.
+    mention_selected: usize,
+    /// Last active `@query` observed in the composer, used to reset selection
+    /// whenever the filter changes.
+    mention_last_query: Option<(Range<usize>, String)>,
+    /// Active `@query` dismissed with `Esc`, kept suppressed until edited.
+    mention_dismissed: Option<(Range<usize>, String)>,
+    /// Scroll handle keeping the keyboard-selected mention row visible.
+    mention_scroll: ScrollHandle,
+    _subscriptions: [Subscription; 3],
 }
 
 impl AssistantPane {
@@ -205,6 +216,24 @@ impl AssistantPane {
             }),
             // The jump button follows the scroll position.
             cx.observe(&transcript, |_, _, cx| cx.notify()),
+            // Keep the `@` mention popover synced with typing and caret movement.
+            cx.observe(&composer, |pane, composer, cx| {
+                let text = composer.read(cx).value();
+                let cursor = composer.read(cx).cursor();
+                let active = active_mention_query(&text, cursor);
+                let active_key = active
+                    .as_ref()
+                    .map(|active| (active.range.clone(), active.query.clone()));
+                if pane.mention_last_query != active_key {
+                    pane.mention_last_query = active_key.clone();
+                    pane.mention_selected = 0;
+                    pane.mention_scroll.scroll_to_item(0);
+                }
+                if pane.mention_dismissed.is_some() && pane.mention_dismissed != active_key {
+                    pane.mention_dismissed = None;
+                }
+                cx.notify();
+            }),
         ];
         Self {
             qrow: qrow.downgrade(),
@@ -222,6 +251,10 @@ impl AssistantPane {
             composer_max_rows: COMPOSER_MIN_ROWS,
             layout_width: None,
             label_widths: RefCell::default(),
+            mention_selected: 0,
+            mention_last_query: None,
+            mention_dismissed: None,
+            mention_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -275,7 +308,92 @@ impl AssistantPane {
         self.rows = TranscriptRows::default();
         self.message_views = MessageViews::default();
         self.order_shift = 0;
+        self.mention_selected = 0;
+        self.mention_last_query = None;
+        self.mention_dismissed = None;
+        self.mention_scroll.scroll_to_item(0);
         self.transcript.update(cx, |list, cx| list.reset(0, cx));
+        cx.notify();
+    }
+
+    fn active_mention(
+        &self,
+        qrow: &Qrow,
+        displayed: Option<&str>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(ActiveMention, Vec<ComposerMention>)> {
+        if !self.composer.focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let cursor = state.cursor();
+        let active = active_mention_query(&text, cursor)?;
+        if self
+            .mention_dismissed
+            .as_ref()
+            .is_some_and(|(range, query)| *range == active.range && *query == active.query)
+        {
+            return None;
+        }
+        let candidates = mention_candidates(qrow, displayed, &active.query);
+        (!candidates.is_empty()).then_some((active, candidates))
+    }
+
+    fn current_mention_popup(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(ActiveMention, Vec<ComposerMention>)> {
+        let qrow_entity = self.qrow.upgrade()?;
+        let qrow = qrow_entity.read(cx);
+        let displayed = qrow.displayed_thread();
+        let other_harness = displayed
+            .as_deref()
+            .is_some_and(|thread| !qrow.conversation_runs(thread));
+        let signed_out = matches!(qrow.assistant_state.status, Status::SignInRequired);
+        if signed_out || other_harness {
+            return None;
+        }
+        self.active_mention(qrow, displayed.as_deref(), window, cx)
+    }
+
+    fn accept_mention(
+        &mut self,
+        range: Range<usize>,
+        mention: ComposerMention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacement = mention.token.clone();
+        self.composer.update(cx, |composer, cx| {
+            composer.set_selected_range(range, cx);
+            composer.replace(replacement, window, cx);
+            composer.focus(window, cx);
+        });
+        let active_after = {
+            let composer = self.composer.read(cx);
+            active_mention_query(&composer.value(), composer.cursor())
+                .map(|active| (active.range, active.query))
+        };
+        let _ = self.qrow.update(cx, |qrow, _| {
+            if let Some(target) = qrow.assistant_state.composer_target.clone() {
+                let list = qrow
+                    .assistant_state
+                    .draft_mentions
+                    .entry(target)
+                    .or_default();
+                list.retain(|existing| {
+                    existing.token != mention.token && existing.kind != mention.kind
+                });
+                list.push(mention);
+            }
+        });
+        self.mention_selected = 0;
+        self.mention_last_query = active_after.clone();
+        self.mention_dismissed = active_after;
+        self.mention_scroll.scroll_to_item(0);
         cx.notify();
     }
 
@@ -656,10 +774,15 @@ impl AssistantPane {
         let displayed_title = displayed
             .as_deref()
             .and_then(|thread| qrow.assistant.conversation(thread))
-            .map_or_else(
-                || "New conversation".to_owned(),
-                |conversation| conversation.title.clone(),
-            );
+            .map(|conversation| conversation.title.clone())
+            .or_else(|| {
+                (displayed.is_none() && qrow.assistant_state.browsed_thread.is_none())
+                    .then(|| qrow.active_tab_id())
+                    .flatten()
+                    .and_then(|tab| qrow.assistant_state.pending_forks.get(&tab))
+                    .map(|fork| fork.title.clone())
+            })
+            .unwrap_or_else(|| "New conversation".to_owned());
         let title_generating = qrow.assistant_title_generating(selected);
         let threads_label = if show_threads {
             "Hide conversations"
@@ -1041,23 +1164,210 @@ impl AssistantPane {
                         ),
                 )
             })
-            .child(
+            .child({
+                let mention_popup = (!signed_out && other_harness.is_none())
+                    .then(|| self.active_mention(qrow, displayed.as_deref(), window, cx))
+                    .flatten();
+                let selected_mention = mention_popup.as_ref().map_or(0, |(_, items)| {
+                    self.mention_selected.min(items.len().saturating_sub(1))
+                });
                 v_flex()
+                    .relative()
                     .flex_shrink_0()
                     .p_3()
                     .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
+                    .when_some(mention_popup, |composer_box, (active, candidates)| {
+                        let range = active.range;
+                        let scrollable = candidates.len() > 7;
+                        composer_box.child(
+                            div()
+                                .absolute()
+                                .bottom_full()
+                                .left_3()
+                                .right_3()
+                                .mb_1()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().popover)
+                                .shadow_md()
+                                .occlude()
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    v_flex()
+                                        .id("assistant-mention-popup")
+                                        .test_support()
+                                        .role(Role::ListBox)
+                                        .aria_label("Mention suggestions")
+                                        .w_full()
+                                        .max_h(qrow.ui_px(220.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.mention_scroll)
+                                        .p_1()
+                                        .when(scrollable, |list| list.pr_3())
+                                        .gap_0p5()
+                                        .children(candidates.into_iter().enumerate().map(|(idx, candidate)| {
+                                            let is_selected = idx == selected_mention;
+                                            let range = range.clone();
+                                            let icon = candidate.icon();
+                                            let label = candidate.label.clone();
+                                            let detail = candidate.detail.clone();
+                                            let aria = if detail.is_empty() {
+                                                label.clone()
+                                            } else {
+                                                format!("{label} ({detail})")
+                                            };
+                                            h_flex()
+                                                .id(format!("assistant-mention-item-{idx}"))
+                                                .test_support()
+                                                .role(Role::ListItem)
+                                                .aria_label(aria)
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_1()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded(cx.theme().radius)
+                                                .cursor_pointer()
+                                                .when(is_selected, |row| row.bg(cx.theme().list_active))
+                                                .hover(|style| style.bg(cx.theme().list_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |pane, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        pane.accept_mention(
+                                                            range.clone(),
+                                                            candidate.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    Icon::new(icon)
+                                                        .xsmall()
+                                                        .flex_shrink_0()
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .child(label),
+                                                )
+                                                .when(!detail.is_empty(), |row| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(detail),
+                                                    )
+                                                })
+                                        })),
+                                )
+                                .vertical_scrollbar(&self.mention_scroll),
+                        )
+                    })
                     .child(
                         // GPUI Kit's Textarea has no ID setter; tests find the
-                        // message field through its container.
-                        div().id("assistant-composer").test_support().key_context("AssistantComposer").child(
-                            Textarea::new(&self.composer)
-                                .smooth_caret(qrow.settings.assistant_smooth_caret)
-                                .smooth_resize(qrow.settings.assistant_smooth_resize && qrow.assistant_state.resizing.is_none())
-                                .focus_ring(false)
-                                .w_full()
-                                .aria_label("Assistant Message")),
+                        // message field through its container. Capture textarea
+                        // actions here so `@` popup keys take precedence over
+                        // caret movement, tab indentation, submit, and approval
+                        // cancellation.
+                        div()
+                            .id("assistant-composer")
+                            .test_support()
+                            .key_context("AssistantComposer")
+                            .capture_action(cx.listener(|pane, _: &MoveDown, window, cx| {
+                                if let Some((_, candidates)) =
+                                    pane.current_mention_popup(window, cx)
+                                {
+                                    pane.mention_selected =
+                                        (pane.mention_selected + 1) % candidates.len();
+                                    pane.mention_scroll.scroll_to_item(pane.mention_selected);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, _: &MoveUp, window, cx| {
+                                if let Some((_, candidates)) =
+                                    pane.current_mention_popup(window, cx)
+                                {
+                                    pane.mention_selected = pane
+                                        .mention_selected
+                                        .checked_sub(1)
+                                        .unwrap_or(candidates.len() - 1);
+                                    pane.mention_scroll.scroll_to_item(pane.mention_selected);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, action: &Enter, window, cx| {
+                                if Enter::is_primary(action)
+                                    && let Some((active, candidates)) =
+                                        pane.current_mention_popup(window, cx)
+                                {
+                                    let idx = pane
+                                        .mention_selected
+                                        .min(candidates.len().saturating_sub(1));
+                                    let chosen = candidates[idx].clone();
+                                    pane.accept_mention(active.range, chosen, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, _: &IndentInline, window, cx| {
+                                if let Some((active, candidates)) =
+                                    pane.current_mention_popup(window, cx)
+                                {
+                                    let idx = pane
+                                        .mention_selected
+                                        .min(candidates.len().saturating_sub(1));
+                                    let chosen = candidates[idx].clone();
+                                    pane.accept_mention(active.range, chosen, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .capture_action(cx.listener(|pane, _: &Escape, window, cx| {
+                                if let Some((active, _)) = pane.current_mention_popup(window, cx) {
+                                    pane.mention_dismissed =
+                                        Some((active.range, active.query));
+                                    pane.mention_selected = 0;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .capture_action(cx.listener(
+                                |pane, _: &CancelAssistantApproval, window, cx| {
+                                    if let Some((active, _)) =
+                                        pane.current_mention_popup(window, cx)
+                                    {
+                                        pane.mention_dismissed =
+                                            Some((active.range, active.query));
+                                        pane.mention_selected = 0;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .smooth_caret(qrow.settings.assistant_smooth_caret)
+                                    .smooth_resize(
+                                        qrow.settings.assistant_smooth_resize
+                                            && qrow.assistant_state.resizing.is_none(),
+                                    )
+                                    .focus_ring(false)
+                                    .w_full()
+                                    .aria_label("Assistant Message"),
+                            ),
                     )
                     .child(
                         h_flex().min_w_0().gap_1()
@@ -1201,8 +1511,8 @@ impl AssistantPane {
                                             })),
                                     )
                             )),
-                    ),
-            )))
+                    )
+            })))
             .when(show_threads, |panel| panel.child(self.thread_list(qrow, narrow, width, cx)))
     }
 }

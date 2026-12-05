@@ -19,6 +19,10 @@ pub const MAX_CONTEXT_STATEMENTS: usize = 100;
 pub const MAX_CONTEXT_SQL_BYTES: usize = 32 * 1024;
 /// The largest part of the tab SQL that one `tab-read-sql` call returns.
 pub const MAX_SQL_PAGE_BYTES: usize = 32 * 1024;
+/// Total JSON byte budget for `@`-mentioned items attached to workspace context.
+pub const MAX_MENTIONED_CONTEXT_BYTES: usize = 32 * 1024;
+/// Maximum SQL bytes included for a single `@tab:` mention.
+pub const MAX_MENTIONED_TAB_SQL_BYTES: usize = 8 * 1024;
 pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MAX_HARNESS_ID_BYTES: usize = 256;
 const TOOL_OUTPUT_ENVELOPE_BYTES: usize = 1024;
@@ -240,6 +244,71 @@ pub struct SelectedTabContext {
     pub latest_error: Option<String>,
 }
 
+/// Maximum encoded size of `prior_conversation_prefix` sent on the first turn
+/// of a forked conversation.
+pub const MAX_FORK_CONTEXT_BYTES: usize = 64 * 1024;
+
+/// Builds a bounded plain-text summary of prior conversation messages up to a
+/// fork point, trimming oldest messages first when the summary exceeds
+/// `MAX_FORK_CONTEXT_BYTES`.
+pub fn build_fork_context(messages: &[(&str, &str)]) -> Option<String> {
+    build_fork_context_with_limit(messages, MAX_FORK_CONTEXT_BYTES)
+}
+
+pub fn build_fork_context_with_limit(
+    messages: &[(&str, &str)],
+    max_bytes: usize,
+) -> Option<String> {
+    const TRIMMED_HEADER: &str = "[Earlier messages omitted due to length.]\n\n";
+    let encoded_len = |text: &str| serde_json::to_vec(text).map_or(usize::MAX, |b| b.len());
+    let formatted: Vec<String> = messages
+        .iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(role, text)| format!("{role}:\n{text}"))
+        .collect();
+    if formatted.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    let full = formatted.join("\n\n");
+    if encoded_len(&full) <= max_bytes {
+        return Some(full);
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for chunk in formatted.iter().rev() {
+        let mut candidate_parts = Vec::with_capacity(kept.len() + 1);
+        candidate_parts.push(chunk.as_str());
+        candidate_parts.extend(kept.iter().rev().copied());
+        let candidate = format!("{TRIMMED_HEADER}{}", candidate_parts.join("\n\n"));
+        if encoded_len(&candidate) <= max_bytes {
+            kept.push(chunk.as_str());
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        let last = formatted.last().unwrap();
+        let mut lo = 0usize;
+        let mut hi = last.len();
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let boundary = last.floor_char_boundary(mid);
+            let candidate = format!("{TRIMMED_HEADER}{}", &last[..boundary]);
+            if encoded_len(&candidate) <= max_bytes {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let end = last.floor_char_boundary(lo);
+        if end == 0 {
+            return None;
+        }
+        return Some(format!("{TRIMMED_HEADER}{}", &last[..end]));
+    }
+    kept.reverse();
+    Some(format!("{TRIMMED_HEADER}{}", kept.join("\n\n")))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct WorkspaceContext {
     pub version: u32,
@@ -262,6 +331,180 @@ pub struct WorkspaceContext {
     /// Whether the notes of an earlier message still apply.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub connection_notes_unchanged: bool,
+    /// Bounded prior conversation messages when this conversation was forked
+    /// from an earlier point. Sent once on the first turn of the fork.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_conversation_prefix: Option<String>,
+    /// Resources explicitly referenced with `@` mentions in the user's message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mentioned_items: Option<MentionedContext>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MentionedColumn {
+    pub name: String,
+    pub data_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MentionedTable {
+    pub schema: String,
+    pub relation: String,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dbt_model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<MentionedColumn>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub columns_truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MentionedDbtColumn {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MentionedDbtModel {
+    pub unique_id: String,
+    pub resource_type: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub materialized: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tests: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<MentionedDbtColumn>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub columns_truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MentionedTab {
+    pub id: Uuid,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection_name: Option<String>,
+    pub sql: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sql_truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct MentionedContext {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<MentionedTable>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dbt_models: Vec<MentionedDbtModel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<MentionedTab>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl MentionedContext {
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.dbt_models.is_empty() && self.tabs.is_empty()
+    }
+
+    /// Bounds the serialized JSON size of this mentioned context to `max_bytes`.
+    /// Trims large detail fields first, then drops trailing items so the
+    /// assistant always stays within context limits.
+    pub fn bound(mut self, max_bytes: usize) -> Option<Self> {
+        if self.is_empty() {
+            return None;
+        }
+        let encoded_len = |ctx: &Self| serde_json::to_vec(ctx).map_or(usize::MAX, |b| b.len());
+        if encoded_len(&self) <= max_bytes {
+            return Some(self);
+        }
+        self.truncated = true;
+        const MIN_TRIM_BYTES: usize = 256;
+        let ellipsis_len = '…'.len_utf8();
+        // Phase 1: shrink verbose fields (table columns, dbt columns/descriptions, tab SQL).
+        for _ in 0..64 {
+            if encoded_len(&self) <= max_bytes {
+                break;
+            }
+            let mut shrank = false;
+            for table in &mut self.tables {
+                if !table.columns.is_empty() {
+                    let keep = table.columns.len() / 2;
+                    table.columns.truncate(keep);
+                    table.columns_truncated = true;
+                    shrank = true;
+                }
+            }
+            for model in &mut self.dbt_models {
+                if !model.columns.is_empty() {
+                    let keep = model.columns.len() / 2;
+                    model.columns.truncate(keep);
+                    model.columns_truncated = true;
+                    shrank = true;
+                } else if let Some(desc) = &mut model.description
+                    && desc.len() > MIN_TRIM_BYTES
+                {
+                    let prev_len = desc.len();
+                    let target = (prev_len / 2)
+                        .max(MIN_TRIM_BYTES)
+                        .saturating_sub(ellipsis_len);
+                    let end = desc.floor_char_boundary(target);
+                    desc.truncate(end);
+                    desc.push('…');
+                    if desc.len() < prev_len {
+                        shrank = true;
+                    }
+                }
+            }
+            for tab in &mut self.tabs {
+                if tab.sql.len() > MIN_TRIM_BYTES {
+                    let prev_len = tab.sql.len();
+                    let target = (prev_len / 2)
+                        .max(MIN_TRIM_BYTES)
+                        .saturating_sub(ellipsis_len);
+                    let end = tab.sql.floor_char_boundary(target);
+                    tab.sql.truncate(end);
+                    tab.sql.push('…');
+                    tab.sql_truncated = true;
+                    if tab.sql.len() < prev_len {
+                        shrank = true;
+                    }
+                }
+            }
+            if !shrank {
+                break;
+            }
+        }
+        // Phase 2: drop trailing items until the payload fits.
+        while encoded_len(&self) > max_bytes {
+            if self.tabs.pop().is_some()
+                || self.dbt_models.pop().is_some()
+                || self.tables.pop().is_some()
+            {
+                continue;
+            }
+            return None;
+        }
+        (!self.is_empty()).then_some(self)
+    }
 }
 
 /// Returns up to `MAX_CONTEXT_STATEMENTS` ranges of the statements that
@@ -337,7 +580,19 @@ impl WorkspaceContext {
             dbt: None,
             connection_notes: None,
             connection_notes_unchanged: false,
+            prior_conversation_prefix: None,
+            mentioned_items: None,
         }
+    }
+
+    pub fn with_prior_conversation_prefix(mut self, prefix: Option<String>) -> Self {
+        self.prior_conversation_prefix = prefix.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    pub fn with_mentioned_items(mut self, mentioned_items: Option<MentionedContext>) -> Self {
+        self.mentioned_items = mentioned_items.filter(|items| !items.is_empty());
+        self
     }
 
     pub fn with_catalog(mut self, catalog: Option<super::catalog::CatalogContext>) -> Self {
@@ -471,6 +726,10 @@ pub enum ToolErrorCode {
 pub struct ToolError {
     pub code: ToolErrorCode,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_editor_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_selected_range: Option<Range<usize>>,
 }
 
 impl ToolError {
@@ -478,7 +737,15 @@ impl ToolError {
         Self {
             code,
             message: message.into(),
+            current_editor_revision: None,
+            current_selected_range: None,
         }
+    }
+
+    fn with_editor_state(mut self, revision: u64, selected_range: Option<Range<usize>>) -> Self {
+        self.current_editor_revision = Some(revision);
+        self.current_selected_range = selected_range;
+        self
     }
 }
 
@@ -684,8 +951,9 @@ impl ToolBroker {
         if document.selected_range != target.selected_range {
             return Err(ToolError::new(
                 ToolErrorCode::StaleTarget,
-                "The editor selection changed. Send another message to set a new target.",
-            ));
+                "The editor selection changed. Call workspace-read-context to refresh the target and retry.",
+            )
+            .with_editor_state(document.revision, document.selected_range.clone()));
         }
         let range = request
             .statement_range
@@ -772,8 +1040,9 @@ impl ToolBroker {
         if editor_revision != document.revision {
             return Err(ToolError::new(
                 ToolErrorCode::StaleRevision,
-                "The query changed. Review it and wait for a new user instruction.",
-            ));
+                "The query changed. Call workspace-read-context or tab-read-sql to read the updated SQL and retry with current_editor_revision.",
+            )
+            .with_editor_state(document.revision, document.selected_range.clone()));
         }
         Ok(())
     }

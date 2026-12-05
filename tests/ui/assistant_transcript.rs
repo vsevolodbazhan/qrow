@@ -2,6 +2,7 @@
 //! the views that changed, like the window does.
 use crate::support::assistant::{FakeCodex, REPLY_TIMEOUT, composer_text, transcript};
 use crate::support::{MemoryCredentials, TestApp, label, offline_profile, present};
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::{ElementId, Keystroke, TestAppContext, Window};
 use qrow::model::{AssistantConversation, SavedTab, Workspace};
 use qrow::ui::NewTab;
@@ -820,4 +821,518 @@ fn grouped_exploration_calls_and_structured_edit_diff_jump_and_revert_work(
             Some("SELECT 999 AS user_edit")
         );
     });
+}
+
+#[gpui_kit::test]
+fn message_actions_copy_retry_and_fork_conversation_work(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let profile = offline_profile("Synthetic");
+    let mut tab = SavedTab::new(1, Some(profile.id));
+    tab.sql = "SELECT 'fork_source' AS origin".into();
+    let workspace = codex.workspace(Workspace {
+        tabs: vec![tab],
+        profiles: vec![profile],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Trigger a failed turn, then click Retry specifically on the error entry.
+    app.send(cx, "Fail once then succeed");
+    app.wait_until(cx, "transient error entry", REPLY_TIMEOUT, |window, _| {
+        crate::support::labels(window)
+            .iter()
+            .any(|label| label.contains("Transient test error"))
+    });
+    app.wait_idle(cx);
+    let error_id = app.update(cx, |window, _| {
+        crate::support::elements(window)
+            .into_iter()
+            .filter_map(|el| {
+                let id = el.path().last().map(|id| format!("{id:?}"))?;
+                let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                let uuid = name.strip_prefix("assistant-entry-")?;
+                el.label()
+                    .is_some_and(|label| label.contains("Transient test error"))
+                    .then(|| uuid.to_owned())
+            })
+            .next()
+            .expect("error entry should exist")
+    });
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-msg-retry-{error_id}").into()),
+    );
+    app.wait_reply(cx, "Recovered on retry");
+    app.wait_idle(cx);
+
+    // Copy message copies the raw Markdown of the assistant reply.
+    let reply_id = app.update(cx, |window, _| {
+        crate::support::elements(window)
+            .into_iter()
+            .filter_map(|el| {
+                let id = el.path().last().map(|id| format!("{id:?}"))?;
+                let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                let uuid = name.strip_prefix("assistant-entry-")?;
+                (el.label() == Some("Assistant: Recovered on retry")).then(|| uuid.to_owned())
+            })
+            .next()
+            .expect("assistant reply entry should exist")
+    });
+    // Hover the assistant reply to reveal its message actions, then copy its raw Markdown.
+    app.hover_labelled(cx, "Assistant: Recovered on retry");
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-msg-copy-{reply_id}").into()),
+    );
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Recovered on retry")
+    );
+
+    // Fork from the assistant reply opens a new tab with copied SQL and
+    // prior transcript prefix, and sends prior_conversation_prefix once.
+    app.hover_labelled(cx, "Assistant: Recovered on retry");
+    app.click(
+        cx,
+        ElementId::Name(format!("assistant-msg-fork-{reply_id}").into()),
+    );
+    app.wait_until(cx, "forked tab and title", REPLY_TIMEOUT, |window, _| {
+        label(window, "assistant-conversation-title").is_some_and(|title| title.contains("(fork)"))
+            && crate::support::assistant::editor_text(window).as_deref()
+                == Some("SELECT 'fork_source' AS origin")
+            && crate::support::labelled(window, "Assistant: Recovered on retry").is_some()
+    });
+    app.send(cx, "Report fork context");
+    app.wait_reply(cx, "Fork prefix received:");
+    app.wait_idle(cx);
+
+    // A second turn in the forked conversation does NOT re-send fork_context.
+    app.send(cx, "Report fork context");
+    app.wait_reply(cx, "No fork prefix");
+    app.wait_idle(cx);
+}
+
+#[gpui_kit::test]
+fn composer_at_mentions_popup_and_context_injection(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let profile = offline_profile("Warehouse");
+    let mut tab1 = SavedTab::new(1, Some(profile.id));
+    tab1.title = "Active Tab".into();
+    tab1.sql = "SELECT 1".into();
+    let mut tab2 = SavedTab::new(2, Some(profile.id));
+    tab2.title = "Revenue Report".into();
+    tab2.sql = "SELECT SUM(amount) FROM revenue".into();
+    let workspace = codex.workspace(Workspace {
+        tabs: vec![tab1, tab2],
+        profiles: vec![profile],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Typing `@tab:` opens the mention popup with both open tabs.
+    app.type_message(cx, "Report mentioned items @tab:");
+    app.wait_for(cx, "assistant-mention-popup");
+
+    // Blurring the composer hides the popup; refocusing restores it.
+    app.click(cx, "sql-editor");
+    app.wait_until(
+        cx,
+        "mention popup hidden on blur",
+        REPLY_TIMEOUT,
+        |window, _| label(window, "assistant-mention-popup").is_none(),
+    );
+    app.click(cx, "assistant-composer");
+    app.wait_for(cx, "assistant-mention-popup");
+
+    // Pressing Escape dismisses the popup while keeping focus in the composer.
+    app.press(cx, "escape");
+    app.wait_until(cx, "mention popup dismissed", REPLY_TIMEOUT, |window, _| {
+        label(window, "assistant-mention-popup").is_none()
+    });
+
+    // Continuing to type without re-focusing proves Escape kept focus in the
+    // composer and re-opens the popup; Down selects Revenue Report, and Enter
+    // accepts the suggestion WITHOUT submitting the message.
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, "Rev", cx);
+    });
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "mention token inserted without sending",
+        REPLY_TIMEOUT,
+        |window, _| {
+            label(window, "assistant-mention-popup").is_none()
+                && crate::support::assistant::composer_text(window).as_deref()
+                    == Some("Report mentioned items @tab:\"Revenue Report\"")
+        },
+    );
+
+    // Pressing Enter again submits the message with `mentioned_items` attached.
+    app.press(cx, "enter");
+    app.wait_reply(
+        cx,
+        "Mentioned tabs=['Revenue Report'] sql=['SELECT SUM(amount) FROM revenue']",
+    );
+    app.wait_idle(cx);
+}
+
+#[gpui_kit::test]
+fn mention_popup_scrolls_without_scrolling_transcript_and_omits_table_cols_and_hex(
+    cx: &mut TestAppContext,
+) {
+    let (directory, codex) = FakeCodex::new();
+    let warehouse = offline_profile("Warehouse");
+    let analytics = offline_profile("Analytics");
+
+    // Seed a cached catalog with 20 tables (with columns) on Warehouse.
+    let mut catalog = qrow::catalog::Catalog::new(&warehouse);
+    catalog.apply_schemas(
+        vec!["public".into()],
+        &qrow::model::CatalogSettings::default(),
+        1,
+    );
+    let relations: Vec<qrow::catalog::RelationEntry> = (0..20)
+        .map(|i| qrow::catalog::RelationEntry {
+            name: format!("tbl_{i:02}"),
+            kind: qrow::catalog::RelationKind::Table,
+            comment: None,
+        })
+        .collect();
+    catalog.apply_relations("public", None, relations, 1);
+    let cols: std::collections::BTreeMap<String, Vec<qrow::catalog::CatalogColumn>> = (0..20)
+        .map(|i| {
+            (
+                format!("tbl_{i:02}"),
+                vec![qrow::catalog::CatalogColumn {
+                    name: "id".into(),
+                    data_type: "BIGINT".into(),
+                    comment: None,
+                }],
+            )
+        })
+        .collect();
+    catalog.apply_columns("public", None, cols, 1);
+    let cache = qrow::storage::catalog_cache_path(directory.path(), warehouse.id);
+    qrow::storage::save_catalog(&cache, &catalog).unwrap();
+
+    // Both connections have a tab titled "Query 1".
+    let mut wh_tab = SavedTab::new(1, Some(warehouse.id));
+    wh_tab.title = "Query 1".into();
+    wh_tab.sql = "SELECT 'warehouse'".into();
+    let mut an_tab = SavedTab::new(1, Some(analytics.id));
+    an_tab.title = "Query 1".into();
+    an_tab.sql = "SELECT 'analytics'".into();
+
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![warehouse, analytics],
+        tabs: vec![wh_tab, an_tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Populate a tall transcript so we can prove scrolling the popup does not scroll it.
+    for i in 0..4 {
+        app.send(cx, &format!("Explain table {i}"));
+        app.wait_reply(cx, "I can help with this query");
+        app.wait_idle(cx);
+    }
+
+    // 1. Typing `@` surfaces open query tabs FIRST (current connection first,
+    // then other connections with connection name) ahead of catalog tables.
+    app.type_message(cx, "Report mentioned items @");
+    app.wait_for(cx, "assistant-mention-popup");
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "assistant-mention-item-0").as_deref(),
+            Some("Query 1")
+        );
+        assert_eq!(
+            label(window, "assistant-mention-item-1").as_deref(),
+            Some("Query 1 (Analytics)")
+        );
+    });
+    // Accepting item 0 inserts clean `@tab:"Query 1"` with NO trailing space.
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "clean current-connection @tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let text = crate::support::assistant::composer_text(window);
+            text.as_deref() == Some("Report mentioned items @tab:\"Query 1\"")
+        },
+    );
+    // Also mention the cross-connection Analytics tab via `@tab:` -> Down -> Enter.
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, " and @tab:", cx);
+    });
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "down");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "clean cross-connection @tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let text = crate::support::assistant::composer_text(window);
+            text.as_deref()
+                == Some("Report mentioned items @tab:\"Query 1\" and @tab:\"Query 1 (Analytics)\"")
+        },
+    );
+    app.press(cx, "enter");
+    app.wait_reply(
+        cx,
+        "Mentioned tabs=['Query 1', 'Query 1'] sql=[\"SELECT 'warehouse'\", \"SELECT 'analytics'\"]",
+    );
+    app.wait_idle(cx);
+
+    // 2. Typing `@public.` shows tables WITHOUT "table" or "cols" text, and scrolling
+    // inside the popup moves the popup items without scrolling the transcript behind it.
+    app.type_message(cx, "@public.");
+    app.wait_for(cx, "assistant-mention-popup");
+    app.wait_for(cx, "assistant-mention-item-0");
+    let before_top = app.update(cx, |window, _| {
+        let item0 = label(window, "assistant-mention-item-0").unwrap();
+        assert_eq!(item0, "public.tbl_00");
+        assert!(!item0.contains("table") && !item0.contains("cols"));
+        assert!(window.try_find("assistant-mention-item-19").is_some());
+        crate::support::bounds_of(window, "assistant-mention-item-0").top()
+    });
+    app.update(cx, |window, cx| {
+        window.scroll(
+            "assistant-mention-popup",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-160.))),
+            cx,
+        );
+    });
+    app.settle(cx);
+    let after_down = app.update(cx, |window, _| {
+        let after_top = crate::support::bounds_of(window, "assistant-mention-item-0").top();
+        assert!(
+            after_top < before_top,
+            "Expected mention popup to scroll down (before={before_top:?}, after={after_top:?})"
+        );
+        after_top
+    });
+    // Scrolling back up (past the top of the popup) must scroll the popup back
+    // to the top without leaking wheel events to the transcript behind it.
+    app.update(cx, |window, cx| {
+        window.scroll(
+            "assistant-mention-popup",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(400.))),
+            cx,
+        );
+    });
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        let after_up = crate::support::bounds_of(window, "assistant-mention-item-0").top();
+        assert!(
+            after_up > after_down,
+            "Expected mention popup to scroll back up (down={after_down:?}, up={after_up:?})"
+        );
+        assert!(
+            crate::support::labelled(window, "Jump to latest").is_none(),
+            "Scrolling up over the mention popup must not scroll the transcript behind it"
+        );
+    });
+
+    // Accepting an unquoted table mention inserts no trailing space and keeps
+    // the popup closed so trailing punctuation (like `?`) works naturally.
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "unquoted table mention accepted without trailing space",
+        REPLY_TIMEOUT,
+        |window, _| {
+            label(window, "assistant-mention-popup").is_none()
+                && crate::support::assistant::composer_text(window).as_deref()
+                    == Some("@public.tbl_00")
+        },
+    );
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, "?", cx);
+    });
+    app.wait_until(
+        cx,
+        "question mark appended cleanly",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::assistant::composer_text(window).as_deref() == Some("@public.tbl_00?")
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn sent_messages_render_mentions_as_inline_chips(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let warehouse = offline_profile("Warehouse");
+    let spire_dev = offline_profile("spire (dev)");
+
+    let mut catalog = qrow::catalog::Catalog::new(&warehouse);
+    catalog.apply_schemas(
+        vec!["public".into()],
+        &qrow::model::CatalogSettings::default(),
+        1,
+    );
+    catalog.apply_relations(
+        "public",
+        None,
+        vec![qrow::catalog::RelationEntry {
+            name: "orders".into(),
+            kind: qrow::catalog::RelationKind::Table,
+            comment: None,
+        }],
+        1,
+    );
+    let cache = qrow::storage::catalog_cache_path(directory.path(), warehouse.id);
+    qrow::storage::save_catalog(&cache, &catalog).unwrap();
+
+    let mut wh_tab = SavedTab::new(1, Some(warehouse.id));
+    wh_tab.title = "Query 1".into();
+    wh_tab.sql = "SELECT 1".into();
+    let mut spire_tab = SavedTab::new(1, Some(spire_dev.id));
+    spire_tab.title = "Query 1".into();
+    spire_tab.sql = "SELECT 42".into();
+    let mut quoted_tab = SavedTab::new(2, Some(warehouse.id));
+    quoted_tab.title = "Sales \"East\"".into();
+    quoted_tab.sql = "SELECT 99".into();
+
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![warehouse, spire_dev],
+        tabs: vec![wh_tab, spire_tab, quoted_tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+
+    // Pick cross-connection tab `Query 1` on `spire (dev)` and escaped-quote tab
+    // `Sales "East"`, plus manually reference `@public.orders`, bold `**@tab:"Query 1"**`,
+    // unresolved `@tab:Missing`/`@alex`, and inline code `` `@public.orders` ``.
+    app.type_message(cx, "Compare @tab:");
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "down");
+    app.press(cx, "down");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "cross-connection tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::assistant::composer_text(window).as_deref()
+                == Some("Compare @tab:\"Query 1 (spire (dev))\"")
+        },
+    );
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(window, " and @tab:Sales", cx);
+    });
+    app.wait_for(cx, "assistant-mention-popup");
+    app.press(cx, "enter");
+    app.wait_until(
+        cx,
+        "escaped-quote tab token inserted",
+        REPLY_TIMEOUT,
+        |window, _| {
+            crate::support::assistant::composer_text(window).as_deref()
+                == Some("Compare @tab:\"Query 1 (spire (dev))\" and @tab:\"Sales \\\"East\\\"\"")
+        },
+    );
+    app.update(cx, |window, cx| {
+        gpui_kit::test::TestWindowExt::input(
+            window,
+            " with @public.orders, ping @alex, ignore @tab:Missing and `@public.orders`",
+            cx,
+        );
+    });
+    app.click(cx, "assistant-send");
+    app.wait_reply(cx, "I can help with this query");
+    app.wait_idle(cx);
+
+    app.wait_until(
+        cx,
+        "inline reference chips rendered in sent user message",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let mut chips: Vec<(f32, f32, String)> = crate::support::elements(window)
+                .into_iter()
+                .filter_map(|node| {
+                    let id = node.path().last().map(|id| format!("{id:?}"))?;
+                    let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                    name.starts_with("assistant-mention-chip-").then(|| {
+                        let bounds = node.bounds();
+                        (
+                            f32::from(bounds.top()),
+                            f32::from(bounds.left()),
+                            node.label().unwrap_or_default().to_owned(),
+                        )
+                    })
+                })
+                .collect();
+            chips.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let labels: Vec<String> = chips.into_iter().map(|(_, _, label)| label).collect();
+            labels
+                == vec![
+                    "Query 1 · spire (dev)".to_owned(),
+                    "Sales \"East\"".to_owned(),
+                    "public.orders".to_owned(),
+                ]
+        },
+    );
+
+    // Hover the user message to reveal actions, then Copy message copies the exact raw text.
+    let (user_label, copy_id) = app.update(cx, |window, _| {
+        crate::support::elements(window)
+            .into_iter()
+            .filter_map(|node| {
+                let id = node.path().last().map(|id| format!("{id:?}"))?;
+                let name = id.trim_start_matches("Name(\"").trim_end_matches("\")");
+                let uuid = name.strip_prefix("assistant-entry-")?;
+                node.label()
+                    .filter(|label| label.starts_with("You: Compare @tab:"))
+                    .map(|label| (label.to_owned(), format!("assistant-msg-copy-{uuid}")))
+            })
+            .next()
+            .expect("user message copy button")
+    });
+    app.hover_labelled(cx, &user_label);
+    app.click(cx, ElementId::Name(copy_id.into()));
+    app.settle(cx);
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(
+            "Compare @tab:\"Query 1 (spire (dev))\" and @tab:\"Sales \\\"East\\\"\" with @public.orders, ping @alex, ignore @tab:Missing and `@public.orders`"
+        )
+    );
+
+    // Leading escaped punctuation + HTML entities (`\&amp; &lt;`) still render
+    // the trailing `@public.orders` chip through real `markdown-rs` parsing.
+    app.send(cx, r"\&amp; &lt; @public.orders");
+    app.wait_until(
+        cx,
+        "escaped-start entity message renders public.orders chip",
+        REPLY_TIMEOUT,
+        |window, _| {
+            let public_orders_chips = crate::support::elements(window)
+                .into_iter()
+                .filter(|node| {
+                    let id = node.path().last().map(|id| format!("{id:?}"));
+                    id.as_deref()
+                        .and_then(|s| s.strip_prefix("Name(\""))
+                        .and_then(|s| s.strip_suffix("\")"))
+                        .is_some_and(|name| name.starts_with("assistant-mention-chip-"))
+                        && node.label() == Some("public.orders")
+                })
+                .count();
+            public_orders_chips == 2
+        },
+    );
+    app.wait_idle(cx);
 }

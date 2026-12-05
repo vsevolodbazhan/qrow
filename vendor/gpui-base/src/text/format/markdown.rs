@@ -218,12 +218,50 @@ fn parse_paragraph(
             // so a CRLF document still carries its carriage return here. Take
             // the CR with the newline: dropping only the newline would strand
             // the CR in the middle of the reflowed line.
-            text = if cx.markdown_extensions.keeps_line_breaks() {
+            let normalized = if cx.markdown_extensions.keeps_line_breaks() {
                 val.value.replace("\r\n", "\n").replace('\r', "\n")
             } else {
                 val.value.replace("\r\n", " ").replace(['\n', '\r'], " ")
             };
-            paragraph.push_str(&text)
+            let mut text_parse_cx = MarkdownParseContext::new(source, cx.offset);
+            text_parse_cx.text_range = span.map(|s| s.start..s.end);
+            text_parse_cx.text_value = Some(&val.value);
+            let splits = cx
+                .markdown_extensions
+                .parse_inline_text(&normalized, &text_parse_cx);
+            if splits.is_empty() {
+                text = normalized;
+                paragraph.push_str(&text);
+            } else {
+                let exact_source = parse_cx.node_source(node) == Some(normalized.as_str());
+                let mut cursor = 0;
+                for (range, mut custom) in splits {
+                    if range.start > cursor {
+                        let plain = &normalized[cursor..range.start];
+                        paragraph.push_str(plain);
+                        text.push_str(plain);
+                    }
+                    let slice = &normalized[range.clone()];
+                    let custom_span = exact_source
+                        .then(|| {
+                            span.map(|s| Span {
+                                start: s.start + range.start,
+                                end: s.start + range.end,
+                            })
+                        })
+                        .flatten();
+                    custom.set_span(custom_span);
+                    let custom = custom.with_inline_source(slice);
+                    text.push_str(custom.as_text());
+                    paragraph.push(InlineNode::custom(custom));
+                    cursor = range.end;
+                }
+                if cursor < normalized.len() {
+                    let tail = &normalized[cursor..];
+                    paragraph.push_str(tail);
+                    text.push_str(tail);
+                }
+            }
         }
         Node::Emphasis(val) => {
             text = merge_children_with_mark(
@@ -1061,5 +1099,90 @@ mod tests {
                 symbol: "TSLA.US".to_string()
             })
         );
+    }
+
+    #[test]
+    fn inline_text_plugin_splits_plain_text_but_skips_code_spans() {
+        struct MentionPlugin;
+        impl MarkdownPlugin for MentionPlugin {
+            fn name(&self) -> &str {
+                "mention"
+            }
+
+            fn parse(
+                &self,
+                _node: &Node,
+                _cx: &crate::text::MarkdownParseContext<'_>,
+            ) -> Option<MarkdownNode> {
+                None
+            }
+
+            fn parse_inline_text(
+                &self,
+                text: &str,
+                _cx: &crate::text::MarkdownParseContext<'_>,
+            ) -> Vec<(std::ops::Range<usize>, MarkdownNode)> {
+                let mut out = Vec::new();
+                let mut pos = 0;
+                while let Some(rel) = text[pos..].find('@') {
+                    let start = pos + rel;
+                    let tail = &text[start + 1..];
+                    let len = tail
+                        .find(|ch: char| ch.is_whitespace())
+                        .unwrap_or(tail.len());
+                    if len > 0 {
+                        let end = start + 1 + len;
+                        let token = &text[start..end];
+                        out.push((
+                            start..end,
+                            MarkdownNode::new("mention", token.to_string())
+                                .text(token.to_string())
+                                .markdown(token.to_string()),
+                        ));
+                        pos = end;
+                    } else {
+                        pos = start + 1;
+                    }
+                }
+                out
+            }
+        }
+
+        let extensions = MarkdownExtensions::default().plugin(MentionPlugin);
+        let mut cx = NodeContext {
+            markdown_extensions: extensions.into(),
+            ..NodeContext::default()
+        };
+        let document = parse("Check @orders and `@raw` with **@users**", &mut cx).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let custom_tokens: Vec<&str> = paragraph
+            .children
+            .iter()
+            .filter_map(|node| node.custom.as_ref().map(MarkdownNode::as_text))
+            .collect();
+        assert_eq!(custom_tokens, vec!["@orders", "@users"]);
+        assert!(
+            paragraph
+                .children
+                .iter()
+                .any(|node| node.custom.is_none() && node.text == "@raw"),
+            "inline code must not be split by inline text plugins"
+        );
+
+        // Decoded entities change byte lengths relative to raw Markdown source;
+        // `source_range` must be omitted rather than pointing mid-UTF-8.
+        let decoded = parse("&amp; 😀 @orders", &mut cx).unwrap();
+        let BlockNode::Paragraph(decoded_p) = &decoded.blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let decoded_node = decoded_p
+            .children
+            .iter()
+            .find_map(|node| node.custom.as_ref())
+            .expect("expected decoded custom node");
+        assert_eq!(decoded_node.as_text(), "@orders");
+        assert_eq!(decoded_node.source_range(), None);
     }
 }

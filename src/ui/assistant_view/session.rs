@@ -117,9 +117,9 @@ pub(in crate::ui) struct ThreadRun {
     pub pending_query: Option<PendingQuery>,
     pub unread: Option<Unread>,
     pub loading_older: bool,
-    /// The texts of the sent messages that Codex has not started or steered
-    /// yet, oldest first. A failed send puts its text back in the message field.
-    pub sent_messages: VecDeque<String>,
+    /// The sent messages that Codex has not started or steered yet, oldest
+    /// first. A failed non-retry send puts its text back in the message field.
+    pub sent_messages: VecDeque<SentMessage>,
     /// The notes record of each message in `sent_messages`. The
     /// conversation keeps the record only when Codex takes the message.
     pub pending_notes: VecDeque<crate::model::SentNotes>,
@@ -142,6 +142,33 @@ pub(in crate::ui) struct ThreadRun {
     /// The turn in which the assistant searched the web. Its queries wait
     /// for approval in every query mode.
     pub web_search_turn: Option<String>,
+    /// The exact user prompt of the currently active turn, bound to any
+    /// turn-completion error so Retry always resends that turn's prompt.
+    pub active_turn_prompt: Option<String>,
+    /// The exact `@` mentions sent with the currently active turn, bound to any
+    /// turn-completion error so Retry preserves original tab identities.
+    pub active_turn_mentions: Vec<ComposerMention>,
+    /// Backup of a pending fork promoted on `Created` until `TurnStarted`
+    /// confirms the harness accepted the first turn.
+    pub pending_fork_restore: Option<PendingForkRestore>,
+}
+
+/// An in-flight message waiting for `TurnStarted` or `Steered`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::ui) struct SentMessage {
+    pub text: String,
+    pub entry_id: Option<Uuid>,
+    pub mentions: Vec<ComposerMention>,
+    pub is_retry: bool,
+}
+
+/// Full rollback snapshot for a provisional fork until `TurnStarted`.
+#[derive(Clone)]
+pub(in crate::ui) struct PendingForkRestore {
+    pub tab_id: Uuid,
+    pub fork: PendingFork,
+    pub mode: AssistantExecutionMode,
+    pub mentions: Vec<ComposerMention>,
 }
 
 /// A message that waits for the end of the running turn, with the
@@ -150,6 +177,7 @@ pub(in crate::ui) struct ThreadRun {
 pub(in crate::ui) struct QueuedMessage {
     pub entry: Uuid,
     pub text: String,
+    pub mentions: Vec<ComposerMention>,
 }
 
 /// Where a reply message starts in its transcript entry.
@@ -237,6 +265,17 @@ pub(in crate::ui) struct FirstMessage {
     pub mode: AssistantExecutionMode,
     /// Shows the message until the conversation has it.
     pub entry: TranscriptEntry,
+    /// `@` mentions picked in the composer for this first message.
+    pub mentions: Vec<ComposerMention>,
+}
+
+/// A forked conversation attached to a new query tab before its first message
+/// creates a remote harness thread.
+#[derive(Clone)]
+pub(in crate::ui) struct PendingFork {
+    pub title: String,
+    pub entries: Vec<TranscriptEntry>,
+    pub prior_context: Option<String>,
 }
 
 /// A conversation, or a tab that does not have one yet.
@@ -282,6 +321,8 @@ pub(in crate::ui) struct AssistantState {
     pub first_messages: VecDeque<FirstMessage>,
     /// Unsent messages outside the current composer target.
     pub drafts: BTreeMap<ComposerTarget, String>,
+    /// Resolved `@` mentions picked from the composer popup per draft target.
+    pub draft_mentions: BTreeMap<ComposerTarget, Vec<ComposerMention>>,
     /// The tab or closed conversation whose draft the composer shows.
     pub composer_target: Option<ComposerTarget>,
     /// Query modes of tabs that do not have a conversation yet.
@@ -317,6 +358,8 @@ pub(in crate::ui) struct AssistantState {
     pub save_transcripts: Option<Task<()>>,
     /// Anchor entry IDs of expanded exploration tool-call groups.
     pub expanded_groups: BTreeSet<Uuid>,
+    /// Forked conversations awaiting their first message on a newly opened tab.
+    pub pending_forks: BTreeMap<Uuid, PendingFork>,
 }
 
 impl AssistantState {
@@ -336,6 +379,7 @@ impl AssistantState {
             loaded_threads: BTreeSet::new(),
             first_messages: VecDeque::new(),
             drafts: BTreeMap::new(),
+            draft_mentions: BTreeMap::new(),
             composer_target: None,
             draft_modes: BTreeMap::new(),
             new_conversation_tabs: BTreeSet::new(),
@@ -356,6 +400,7 @@ impl AssistantState {
             local: BTreeMap::new(),
             save_transcripts: None,
             expanded_groups: BTreeSet::new(),
+            pending_forks: BTreeMap::new(),
         }
     }
 
@@ -538,7 +583,15 @@ impl Qrow {
         let entries = thread
             .as_deref()
             .and_then(|thread| self.assistant_state.transcripts.get(thread))
-            .map_or(&[][..], Vec::as_slice);
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (thread.is_none() && self.assistant_state.browsed_thread.is_none())
+                    .then_some(active_tab)
+                    .flatten()
+                    .and_then(|tab| self.assistant_state.pending_forks.get(&tab))
+                    .map(|fork| fork.entries.as_slice())
+            })
+            .unwrap_or(&[]);
         Shown {
             thread,
             run,

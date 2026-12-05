@@ -1092,3 +1092,167 @@ fn assistant_keeps_postgres_continued_string_newlines() {
     assert_eq!(edited.sql, long);
     assert!(!edited.formatted);
 }
+
+#[test]
+fn stale_revision_and_selection_errors_include_live_editor_state() {
+    let (tab, connection) = ids();
+    let broker = ToolBroker::new(Some(target(tab, connection)));
+    let mut doc = document(tab, connection, "SELECT 1;\nSELECT 2");
+    doc.revision = 5;
+    doc.selected_range = Some(10..18);
+
+    let err = broker
+        .plan_edit(
+            call(),
+            &EditRequest {
+                version: TOOL_SCHEMA_VERSION,
+                tab_id: tab,
+                connection_id: Some(connection),
+                editor_revision: 4,
+                edits: vec![TextEdit {
+                    start: 0,
+                    end: 0,
+                    replacement: "-- hi\n".into(),
+                }],
+                replace_existing: false,
+            },
+            &doc,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ToolErrorCode::StaleRevision);
+    assert_eq!(err.current_editor_revision, Some(5));
+    assert_eq!(err.current_selected_range, Some(10..18));
+
+    let err = broker
+        .plan_run(
+            call(),
+            &RunRequest {
+                version: TOOL_SCHEMA_VERSION,
+                tab_id: tab,
+                connection_id: connection,
+                editor_revision: 5,
+                statement_range: Some(0..8),
+            },
+            &doc,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ToolErrorCode::StaleTarget);
+    assert_eq!(err.current_editor_revision, Some(5));
+    assert_eq!(err.current_selected_range, Some(10..18));
+
+    // After workspace-read-context refreshes the target selection, retrying
+    // with the updated revision and statement_range executes the selected SQL.
+    let mut refreshed_target = target(tab, connection);
+    refreshed_target.selected_range = err.current_selected_range.clone();
+    let refreshed_broker = ToolBroker::new(Some(refreshed_target));
+    let plan = refreshed_broker
+        .plan_run(
+            call(),
+            &RunRequest {
+                version: TOOL_SCHEMA_VERSION,
+                tab_id: tab,
+                connection_id: connection,
+                editor_revision: err.current_editor_revision.unwrap(),
+                statement_range: err.current_selected_range,
+            },
+            &doc,
+        )
+        .unwrap();
+    assert_eq!(plan.sql, "SELECT 2");
+}
+
+#[test]
+fn build_fork_context_bounds_size_and_trims_oldest_messages_first() {
+    assert_eq!(build_fork_context(&[]), None);
+    let short = build_fork_context(&[("User", "Count rows"), ("Assistant", "42 rows.")]).unwrap();
+    assert_eq!(short, "User:\nCount rows\n\nAssistant:\n42 rows.");
+
+    let messages = vec![
+        ("User", "oldest question that should be trimmed first"),
+        ("Assistant", "older reply"),
+        ("User", "newest question"),
+        ("Assistant", "newest answer"),
+    ];
+    let bounded = build_fork_context_with_limit(&messages, 120).unwrap();
+    assert!(serde_json::to_vec(&bounded).unwrap().len() <= 120);
+    assert!(bounded.starts_with("[Earlier messages omitted due to length.]"));
+    assert!(bounded.contains("newest answer"));
+    assert!(!bounded.contains("oldest question"));
+
+    // Control characters, quotes, and multibyte characters stay within the
+    // JSON-encoded byte budget.
+    let escaped_text = "\"\n\t\x01é".repeat(40);
+    let bounded_escaped = build_fork_context_with_limit(&[("User", &escaped_text)], 160).unwrap();
+    assert!(serde_json::to_vec(&bounded_escaped).unwrap().len() <= 160);
+}
+
+#[test]
+fn mentioned_context_bounds_serialized_json_size() {
+    assert_eq!(MentionedContext::default().bound(1024), None);
+    let large = MentionedContext {
+        tables: vec![MentionedTable {
+            schema: "public".into(),
+            relation: "orders".into(),
+            kind: "table",
+            comment: Some("Orders fact table".into()),
+            dbt_model: Some("model.shop.orders".into()),
+            columns: (0..200)
+                .map(|idx| MentionedColumn {
+                    name: format!("column_{idx}"),
+                    data_type: "varchar(255)".into(),
+                    comment: Some("Long description text for column".into()),
+                })
+                .collect(),
+            columns_truncated: false,
+        }],
+        dbt_models: Vec::new(),
+        tabs: vec![MentionedTab {
+            id: Uuid::new_v4(),
+            title: "Sales".into(),
+            connection_name: Some("Warehouse".into()),
+            sql: "SELECT 1 ".repeat(1000),
+            sql_truncated: false,
+        }],
+        truncated: false,
+    };
+    let bounded = large.bound(1024).expect("should keep trimmed items");
+    assert!(bounded.truncated);
+    assert!(serde_json::to_vec(&bounded).unwrap().len() <= 1024);
+
+    // Regression (F1): when Phase 1 hits the 256-byte floor on descriptions and
+    // tab SQL and the payload is still over max_bytes, Phase 1 must terminate
+    // and fall through to Phase 2 (dropping trailing items) without hanging.
+    let phase2_fallback = MentionedContext {
+        tables: Vec::new(),
+        dbt_models: vec![MentionedDbtModel {
+            unique_id: "model.shop.orders".into(),
+            resource_type: "model".into(),
+            name: "orders".into(),
+            relation: Some("core.orders".into()),
+            materialized: Some("table".into()),
+            description: Some("D".repeat(400)),
+            tags: (0..20).map(|i| format!("tag_{i}")).collect(),
+            tests: Vec::new(),
+            parents: Vec::new(),
+            children: Vec::new(),
+            columns: Vec::new(),
+            columns_truncated: false,
+        }],
+        tabs: (0..10)
+            .map(|i| MentionedTab {
+                id: Uuid::new_v4(),
+                title: format!("Tab {i}"),
+                connection_name: Some("Warehouse".into()),
+                sql: "SELECT 1 ".repeat(60),
+                sql_truncated: false,
+            })
+            .collect(),
+        truncated: false,
+    };
+    let tight = phase2_fallback
+        .bound(900)
+        .expect("should terminate and drop trailing items");
+    assert!(tight.truncated);
+    assert!(serde_json::to_vec(&tight).unwrap().len() <= 900);
+    assert!(tight.tabs.len() < 10);
+}

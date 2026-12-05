@@ -738,13 +738,21 @@ impl DbtLookup {
         })
     }
 
-    fn relation(&self, schema: &str, relation: &str) -> Option<&Entry> {
+    pub(super) fn entry_index(&self, schema: &str, relation: &str) -> Option<u32> {
         let key = if self.exact {
             (schema.to_owned(), relation.to_owned())
         } else {
             (schema.to_lowercase(), relation.to_lowercase())
         };
-        Some(self.index.entry(*self.relations.get(&key)?))
+        self.relations.get(&key).copied()
+    }
+
+    pub(super) fn entry_name(&self, schema: &str, relation: &str) -> Option<&str> {
+        Some(self.relation(schema, relation)?.name.as_ref())
+    }
+
+    fn relation(&self, schema: &str, relation: &str) -> Option<&Entry> {
+        Some(self.index.entry(self.entry_index(schema, relation)?))
     }
 
     /// The dbt description of the table `relation` in `schema`, or of its

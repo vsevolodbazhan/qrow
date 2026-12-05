@@ -1,7 +1,228 @@
 //! The rows of the conversation transcript.
 use super::*;
 use gpui_kit::base::{Easing, text::TextViewMotion};
-use gpui_kit::component::text::TextViewState;
+use gpui_kit::component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin, TextViewState, markdown_ast,
+};
+use gpui_kit::component::tooltip::Tooltip;
+
+const MENTION_NODE_NAME: &str = "qrow-mention";
+
+struct MentionMarkdownPlugin {
+    /// Resolved mentions keyed by their exact UTF-8 byte range in the full
+    /// message text (sorted, non-overlapping).
+    spans: Vec<(Range<usize>, RenderedMention)>,
+    max_chip_width: Pixels,
+}
+
+impl MarkdownPlugin for MentionMarkdownPlugin {
+    fn name(&self) -> &str {
+        MENTION_NODE_NAME
+    }
+
+    fn parse(
+        &self,
+        _node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        None
+    }
+
+    fn parse_inline_text(
+        &self,
+        text: &str,
+        cx: &MarkdownParseContext<'_>,
+    ) -> Vec<(Range<usize>, MarkdownNode)> {
+        let Some(node_range) = cx.text_range() else {
+            return Vec::new();
+        };
+        let start_idx = self
+            .spans
+            .partition_point(|(span, _)| span.end <= node_range.start);
+        let mut targets: Vec<Range<usize>> = Vec::new();
+        let mut matched_mentions: Vec<&RenderedMention> = Vec::new();
+
+        for (span, rendered) in &self.spans[start_idx..] {
+            if span.start >= node_range.end {
+                break;
+            }
+            if span.start < node_range.start || span.end > node_range.end {
+                continue;
+            }
+            targets.push(span.clone());
+            matched_mentions.push(rendered);
+        }
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        let mapped = cx.map_text_source_ranges(text, &targets);
+        let mut out: Vec<(Range<usize>, MarkdownNode)> = Vec::with_capacity(targets.len());
+        for (mapped_range, rendered) in mapped.into_iter().zip(matched_mentions) {
+            if let Some(range) = mapped_range {
+                let node = MarkdownNode::new(MENTION_NODE_NAME, rendered.clone())
+                    .text(rendered.raw_token.clone())
+                    .markdown(rendered.raw_token.clone())
+                    .accessibility_label(rendered.accessible_label.clone());
+                out.push((range, node));
+            }
+        }
+        out
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<InlineElement> {
+        let rendered = node.data::<RenderedMention>()?;
+        let tokens = cx.theme().semantic_tokens();
+        let is_dark = cx.theme().is_dark();
+
+        let label = rendered.label.replace(['\r', '\n'], " ");
+        let detail = rendered
+            .detail
+            .as_deref()
+            .map(|detail| detail.replace(['\r', '\n'], " "));
+
+        let chip_font_size = (context.font_size() * 0.93).max(px(11.));
+        let icon_size = (chip_font_size * 0.95).round();
+        let mut label_style = context.text_style().clone();
+        label_style.font_weight = FontWeight::MEDIUM;
+        let sample = window.text_system().shape_line(
+            "Ag".into(),
+            chip_font_size,
+            &[label_style.to_run(2)],
+            None,
+        );
+        let text_height = sample.ascent + sample.descent;
+        let inner_line_height = text_height.ceil();
+        let chip_height = (context.line_height() - px(3.)).max((text_height + px(3.)).ceil());
+        // IBM Plex Sans includes top internal leading in `ascent`, which pushes
+        // glyphs slightly below the optical center of a bordered chip. Lift the
+        // text runs by 1 pt inside the chip and shift the reported baseline by
+        // the same amount so chip text stays locked to surrounding prose.
+        let text_lift = px(1.);
+        let baseline = (chip_height + sample.ascent - sample.descent) / 2. - text_lift + px(0.5);
+
+        let label_width = window
+            .text_system()
+            .shape_line(
+                label.clone().into(),
+                chip_font_size,
+                &[label_style.to_run(label.len())],
+                None,
+            )
+            .width;
+        let detail_max_width = (self.max_chip_width * 0.42).min(px(140.));
+        let (detail_width, detail_truncated) = match &detail {
+            Some(detail) => {
+                let mut detail_style = context.text_style().clone();
+                detail_style.font_weight = FontWeight::NORMAL;
+                let width = window
+                    .text_system()
+                    .shape_line(
+                        detail.clone().into(),
+                        chip_font_size,
+                        &[detail_style.to_run(detail.len())],
+                        None,
+                    )
+                    .width;
+                (width, width > detail_max_width)
+            }
+            None => (Pixels::ZERO, false),
+        };
+        let rem = window.rem_size();
+        let pad_x = rem * 0.375;
+        let gap = rem * 0.25;
+        let detail_ml = px(2.);
+        let chrome = px(2.)
+            + pad_x * 2.
+            + icon_size
+            + gap
+            + if detail.is_some() {
+                gap + detail_ml
+            } else {
+                Pixels::ZERO
+            };
+        let truncated = detail_truncated
+            || (chrome + label_width + detail_width.min(detail_max_width)) > self.max_chip_width;
+
+        let bg = tokens
+            .colors
+            .background
+            .opacity(if is_dark { 0.55 } else { 0.85 });
+        let border = tokens
+            .colors
+            .border
+            .opacity(if is_dark { 0.7 } else { 0.85 });
+
+        let chip_id = node.source_range().map_or_else(
+            || {
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for &byte in node.as_text().as_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                hash as usize
+            },
+            |range| range.start,
+        );
+        let tooltip_text: SharedString = rendered.accessible_label.clone().into();
+        let chip = h_flex()
+            .id(SharedString::from(format!(
+                "assistant-mention-chip-{chip_id}"
+            )))
+            .test_support()
+            .aria_label(rendered.accessible_label.clone())
+            .h(chip_height)
+            .max_w(self.max_chip_width)
+            .px(pad_x)
+            .gap(gap)
+            .items_center()
+            .rounded(tokens.radius.sm)
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_size(chip_font_size)
+            .line_height(inner_line_height)
+            .when(truncated, |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            })
+            .child(
+                Icon::new(rendered.icon)
+                    .size(icon_size)
+                    .flex_shrink_0()
+                    .text_color(tokens.colors.muted_foreground),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .pb(text_lift * 2.)
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.colors.foreground)
+                    .child(label),
+            )
+            .when_some(detail, |chip, detail| {
+                chip.child(
+                    div()
+                        .min_w_0()
+                        .max_w(detail_max_width)
+                        .ml(detail_ml)
+                        .pb(text_lift * 2.)
+                        .truncate()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(tokens.colors.muted_foreground)
+                        .child(detail),
+                )
+            });
+        Some(InlineElement::new(chip).with_baseline(baseline))
+    }
+}
 
 /// The selection order of the row at `index`, with room for up to 1,023 child
 /// tool details inside an exploration group. `shift` counts the rows that
@@ -133,7 +354,9 @@ pub(super) fn transcript_row(
                     working_entry(qrow, cx)
                 }
                 None => match view {
-                    Some(view) => message_entry(qrow, entry, view, order, pane, window, cx),
+                    Some(view) => {
+                        message_entry(qrow, handle, &shown, entry, view, order, pane, window, cx)
+                    }
                     None => div().into_any_element(),
                 },
             }
@@ -203,8 +426,11 @@ fn entry_opacity(
 }
 
 /// A message, a reply, or an error.
+#[allow(clippy::too_many_arguments)]
 fn message_entry(
     qrow: &Qrow,
+    handle: &WeakEntity<Qrow>,
+    shown: &Shown<'_>,
     entry: &TranscriptEntry,
     view: &Entity<TextViewState>,
     order: u64,
@@ -216,6 +442,39 @@ fn message_entry(
     let mut table_style = StyleRefinement::default();
     table_style.overflow.x = Some(Overflow::Scroll);
     let entry_id = entry.id;
+    let rendered_mentions = if entry.speaker == Speaker::User {
+        resolve_rendered_mentions(qrow, shown.thread.as_deref(), entry)
+    } else {
+        RenderedMentions::default()
+    };
+    let user_extensions = (entry.speaker == Speaker::User).then(|| {
+        let mut extensions = MarkdownExtensions::default().line_breaks();
+        if !rendered_mentions.spans.is_empty() {
+            let pane_width = pane
+                .upgrade()
+                .and_then(|pane| pane.read(cx).layout_width)
+                .unwrap_or_else(|| qrow.assistant_width(window.viewport_size().width));
+            let narrow = pane_width < qrow.ui_px(600.);
+            let thread_list_width = pane
+                .upgrade()
+                .filter(|pane| {
+                    !narrow && show_thread_list(narrow, pane.read(cx).thread_list_override)
+                })
+                .map_or(Pixels::ZERO, |_| qrow.ui_px(230.));
+            let transcript_width = (pane_width - thread_list_width).max(qrow.ui_px(220.));
+            let bubble_inner_width = ((transcript_width - qrow.ui_px(102.)) * 0.8
+                - qrow.ui_px(24.))
+            .max(qrow.ui_px(120.));
+            let max_chip_width = bubble_inner_width.min(qrow.ui_px(480.));
+            extensions = extensions
+                .plugin(MentionMarkdownPlugin {
+                    spans: rendered_mentions.spans,
+                    max_chip_width,
+                })
+                .parser_revision(rendered_mentions.revision);
+        }
+        extensions
+    });
     let content = TextView::markdown(
         format!("assistant-markdown-{}", entry.id),
         entry.shown_text().clone(),
@@ -232,10 +491,10 @@ fn message_entry(
                 .with_stream_fade_easing(Easing::EaseInOut),
         )
     })
-    // A line break that you type in a message stays a line break. Replies
-    // keep the Markdown rule that joins the lines of a paragraph.
-    .when(entry.speaker == Speaker::User, |view| {
-        view.markdown_line_breaks()
+    // A line break that you type in a message stays a line break, and `@`
+    // references render as inline chips. Replies keep standard Markdown rules.
+    .when_some(user_extensions, |view, extensions| {
+        view.markdown_extensions(extensions)
     })
     .when(entry.speaker == Speaker::Assistant, |view| {
         view.code_block_actions(move |block, _, _| {
@@ -298,7 +557,146 @@ fn message_entry(
     // it at another, so the transcript clips it. Replies use the full width,
     // as tool cards do.
     let full_width = entry.speaker != Speaker::User;
-    Message::new()
+    let is_streaming_reply =
+        entry.speaker == Speaker::Assistant && (!entry.reply_complete() || entry.revealing());
+    let in_transcript = shown
+        .entries
+        .iter()
+        .any(|candidate| candidate.id == entry.id);
+    let can_retry_thread = shown.thread.as_deref().is_some_and(|thread| {
+        matches!(qrow.assistant_state.status, Status::Ready)
+            && qrow.conversation_runs(thread)
+            && !qrow.thread_status(thread).busy()
+    });
+    let retry_prompt = if can_retry_thread {
+        match entry.speaker {
+            Speaker::User => {
+                let text = entry.text();
+                (!text.trim().is_empty()).then(|| text.to_owned())
+            }
+            Speaker::Error => entry.retry_prompt().map(str::to_owned),
+            Speaker::Assistant | Speaker::Activity => None,
+        }
+    } else {
+        None
+    };
+    let can_fork = in_transcript
+        && matches!(entry.speaker, Speaker::User | Speaker::Assistant)
+        && !is_streaming_reply;
+    let show_actions = !is_streaming_reply && !entry.text().trim().is_empty();
+    let copy_text = entry.text().to_owned();
+    let copy_label = if entry.speaker == Speaker::Error {
+        "Copy error"
+    } else {
+        "Copy message"
+    };
+    let copy_toast = if entry.speaker == Speaker::Error {
+        "Error copied"
+    } else {
+        "Message copied"
+    };
+    let is_error = entry.speaker == Speaker::Error;
+    let is_user = entry.speaker == Speaker::User;
+    let starts_with_code_block = !is_user && entry.text().trim_start().starts_with("```");
+    let popover_bg = cx.theme().popover.opacity(0.94);
+    let border_color = cx.theme().border;
+    let retry_mentions = entry.mentions().to_vec();
+    let style_action = move |button: Button| {
+        if is_error {
+            button
+        } else if is_user {
+            button
+                .opacity(0.0)
+                .group_hover("assistant-msg", |style| style.opacity(1.0))
+                .focus_visible(|style| style.opacity(1.0))
+        } else {
+            button
+                .bg(popover_bg)
+                .border_1()
+                .border_color(border_color)
+                .opacity(0.0)
+                .group_hover("assistant-msg", |style| style.opacity(1.0))
+                .focus_visible(|style| style.opacity(1.0))
+        }
+    };
+    let actions = show_actions.then(|| {
+        let retry_thread = shown.thread.clone();
+        let fork_thread = shown.thread.clone();
+        h_flex()
+            .flex_shrink_0()
+            .gap_0p5()
+            .when(is_error, |row| row.pt_0p5().gap_1())
+            .when(!is_error && is_user, |row| {
+                row.w(qrow.ui_px(66.)).justify_end()
+            })
+            .when(!is_error && !is_user && starts_with_code_block, |row| {
+                row.absolute().bottom_0p5().right_1()
+            })
+            .when(!is_error && !is_user && !starts_with_code_block, |row| {
+                row.absolute().top_0p5().right_1()
+            })
+            .child(style_action(
+                Button::new(format!("assistant-msg-copy-{entry_id}"))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .accessibility_label(copy_label)
+                    .tooltip(copy_label)
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        window.push_notification(
+                            crate::ui::toast::notice(
+                                crate::ui::toast::NotificationType::Success,
+                                "assistant-message-copied",
+                                copy_toast,
+                                None,
+                            ),
+                            cx,
+                        );
+                    }),
+            ))
+            .when_some(retry_prompt.zip(retry_thread), |row, (prompt, thread)| {
+                let retry_mentions = retry_mentions.clone();
+                row.child(style_action(
+                    Button::new(format!("assistant-msg-retry-{entry_id}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(AssetIconName::RefreshCw)
+                        .when(is_error, |btn| btn.label("Retry"))
+                        .accessibility_label("Retry")
+                        .tooltip("Retry")
+                        .on_click(on_qrow(handle, move |this, _, window, cx| {
+                            this.retry_assistant_message(
+                                &thread,
+                                prompt.clone(),
+                                retry_mentions.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                ))
+            })
+            .when(can_fork, |row| {
+                row.child(style_action(
+                    Button::new(format!("assistant-msg-fork-{entry_id}"))
+                        .ghost()
+                        .xsmall()
+                        .icon(AssetIconName::GitBranch)
+                        .accessibility_label("Fork conversation from here")
+                        .tooltip("Fork conversation from here")
+                        .on_click(on_qrow(handle, move |this, _, window, cx| {
+                            this.fork_assistant_conversation(
+                                fork_thread.as_deref(),
+                                entry_id,
+                                window,
+                                cx,
+                            );
+                        })),
+                ))
+            })
+    });
+    let message = Message::new()
         .flex_shrink_0()
         .opacity(opacity)
         .alignment(alignment)
@@ -331,8 +729,43 @@ fn message_entry(
                                 .child(content),
                         ),
                 ),
-        )
-        .into_any_element()
+        );
+    if is_error {
+        v_flex()
+            .group("assistant-msg")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .child(message)
+            .children(actions)
+            .into_any_element()
+    } else if is_user {
+        // Reserve a fixed-width left rail beside right-aligned user messages so
+        // actions never overlap text or shift wrapping when Retry toggles.
+        h_flex()
+            .group("assistant-msg")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_1()
+            .children(actions)
+            .child(div().flex_1().min_w_0().child(message))
+            .into_any_element()
+    } else {
+        // Keep assistant replies at full transcript width (wide tables and
+        // alignment checks depend on full width) and reveal hover/focus actions
+        // at the unobstructed corner.
+        v_flex()
+            .relative()
+            .group("assistant-msg")
+            .flex_shrink_0()
+            .w_full()
+            .min_w_0()
+            .child(message)
+            .children(actions)
+            .into_any_element()
+    }
 }
 
 /// A collapsed/expandable row grouping consecutive exploration tool calls in one turn.
@@ -428,7 +861,7 @@ fn exploration_group_row(
                     .child(format!("{failed_count} failed")),
             )
         })
-        .when(failed_count == 0 && cancelled_count > 0, |row| {
+        .when(cancelled_count > 0, |row| {
             let label = if cancelled_count == entries.len() {
                 "Cancelled".to_owned()
             } else {
@@ -602,12 +1035,17 @@ fn tool_entry(
                 ),
             )
             .on_click(on_qrow(handle, move |this, _, _, cx| {
-                if let Some(entry) = this
-                    .assistant_state
-                    .transcripts
-                    .get_mut(&thread)
-                    .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
-                {
+                let entry = if thread.is_empty() {
+                    this.active_tab_id()
+                        .and_then(|tab| this.assistant_state.pending_forks.get_mut(&tab))
+                        .and_then(|fork| fork.entries.iter_mut().find(|entry| entry.id == id))
+                } else {
+                    this.assistant_state
+                        .transcripts
+                        .get_mut(&thread)
+                        .and_then(|entries| entries.iter_mut().find(|entry| entry.id == id))
+                };
+                if let Some(entry) = entry {
                     entry.toggle_expanded();
                     cx.notify();
                 }
@@ -894,9 +1332,7 @@ fn structured_tool_detail(
                 } else {
                     raw_title.to_owned()
                 };
-                let openable = is_openable_http_url(&url);
-                if openable {
-                    let open_url = url.clone();
+                if let Some(open_url) = canonical_http_url(&url) {
                     Button::new(format!("assistant-tool-link-{entry_id}-{index}"))
                         .ghost()
                         .xsmall()
@@ -933,12 +1369,13 @@ fn structured_tool_detail(
     }
 }
 
-/// Returns whether `url` is a valid `http` or `https` URL with a host and no
-/// control characters.
-fn is_openable_http_url(url: &str) -> bool {
+/// Validates `url` as an `http` or `https` URL with a host and no control or
+/// whitespace characters, returning the canonical parsed string to pass to OS open.
+fn canonical_http_url(url: &str) -> Option<String> {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
+        return None;
     }
-    url::Url::parse(url)
-        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+    let parsed = url::Url::parse(url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
+        .then(|| parsed.as_str().to_owned())
 }

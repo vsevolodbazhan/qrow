@@ -295,9 +295,47 @@ impl Qrow {
                     .assistant_state
                     .new_conversation_tabs
                     .remove(&first.tab_id);
+                let pending_fork = self.assistant_state.pending_forks.remove(&first.tab_id);
+                if let Some(fork) = &pending_fork {
+                    entry.title = fork.title.clone();
+                    entry.title_source = AssistantTitleSource::User;
+                    entry.fork_context = fork.prior_context.clone();
+                    self.assistant_state
+                        .transcripts
+                        .insert(id.clone(), fork.entries.clone());
+                }
                 self.assistant.conversations.push(entry);
-                if !self.send_assistant_message(&id, first.text.clone(), cx) {
+                if !self.send_assistant_message_with_mentions(
+                    &id,
+                    first.text.clone(),
+                    first.mentions.clone(),
+                    false,
+                    None,
+                    cx,
+                ) {
+                    if let Some(fork) = pending_fork {
+                        self.assistant_state.loaded_threads.remove(&id);
+                        self.assistant_state.local.remove(&id);
+                        self.assistant_state.transcripts.remove(&id);
+                        self.assistant_state.unstarted_threads.remove(&id);
+                        self.assistant_state.runs.remove(&id);
+                        self.assistant
+                            .conversations
+                            .retain(|conversation| conversation.thread_id != id);
+                        self.assistant_state
+                            .pending_forks
+                            .insert(first.tab_id, fork);
+                    }
                     self.restore_first_message(first, window, cx);
+                } else if let Some(fork) = pending_fork {
+                    // Keep the fork provisional until TurnStarted confirms the
+                    // harness accepted the first turn.
+                    self.thread_run_mut(&id).pending_fork_restore = Some(PendingForkRestore {
+                        tab_id: first.tab_id,
+                        fork,
+                        mode: first.mode,
+                        mentions: first.mentions,
+                    });
                 }
                 if self.displayed_thread().as_deref() == Some(id.as_str()) {
                     self.scroll_assistant_to_bottom(cx);
@@ -391,26 +429,42 @@ impl Qrow {
                 self.acknowledge_notes(&thread_id, true, cx);
             }
             AssistantServiceEvent::TurnStarted { thread_id, turn } => {
-                self.thread_run_mut(&thread_id).sent_messages.pop_front();
+                let started = self.thread_run_mut(&thread_id).sent_messages.pop_front();
                 self.acknowledge_notes(&thread_id, true, cx);
+                let was_unstarted = self.assistant_state.unstarted_threads.remove(&thread_id);
                 let starting = self.thread_run_mut(&thread_id).starting_entry.take();
+                let target_entry_id =
+                    starting.or_else(|| started.as_ref().and_then(|m| m.entry_id));
                 if let Some(entry) = self
                     .assistant_state
                     .transcripts
                     .get_mut(&thread_id)
                     .and_then(|entries| {
-                        entries.iter_mut().rev().find(|entry| match starting {
-                            Some(id) => entry.id == id,
-                            None => entry.speaker == Speaker::User && entry.turn_id.is_none(),
-                        })
+                        entries
+                            .iter_mut()
+                            .rev()
+                            .find(|entry| match target_entry_id {
+                                Some(id) => entry.id == id,
+                                None => entry.speaker == Speaker::User && entry.turn_id.is_none(),
+                            })
                     })
                 {
                     entry.turn_id = Some(turn.id.clone());
                 }
                 let run = self.thread_run_mut(&thread_id);
                 run.active_turn = Some(turn.id.clone());
+                let (started_prompt, started_mentions) = match started {
+                    Some(msg) => (Some(msg.text), msg.mentions),
+                    None => (None, Vec::new()),
+                };
+                run.active_turn_prompt = started_prompt;
+                run.active_turn_mentions = started_mentions;
+                let confirmed_fork = run.pending_fork_restore.take().is_some();
                 if let Some(target) = &mut run.target {
                     target.turn_id = turn.id;
+                }
+                if was_unstarted || confirmed_fork {
+                    self.schedule_transcript_save(cx);
                 }
                 if self.displayed_thread().as_deref() == Some(thread_id.as_str()) {
                     self.scroll_assistant_to_bottom(cx);
@@ -496,6 +550,8 @@ impl Qrow {
                     }
                 }
                 run.active_turn = None;
+                let failed_turn_prompt = run.active_turn_prompt.take();
+                let failed_turn_mentions = std::mem::take(&mut run.active_turn_mentions);
                 run.target = None;
                 run.web_search_turn = None;
                 let searches = std::mem::take(&mut run.web_searches);
@@ -535,7 +591,11 @@ impl Qrow {
                         .transcripts
                         .entry(thread_id.clone())
                         .or_default()
-                        .push(TranscriptEntry::new(Speaker::Error, error, Some(turn.id)));
+                        .push(
+                            TranscriptEntry::new(Speaker::Error, error, Some(turn.id))
+                                .with_retry_prompt(failed_turn_prompt)
+                                .with_mentions(failed_turn_mentions),
+                        );
                 }
                 self.save_transcripts(Some(&thread_id));
                 self.send_queued_message(&thread_id, window, cx);
@@ -752,6 +812,7 @@ impl Qrow {
                         }
                     }
                 }
+                let mut restored_pending_fork = false;
                 if let Some(thread) = id.as_ref()
                     && matches!(operation, Operation::Start | Operation::Steer)
                 {
@@ -764,12 +825,25 @@ impl Qrow {
                     // The record stays unknown, so the next message sends
                     // the notes again.
                     self.acknowledge_notes(thread, false, cx);
+                    if operation == Operation::Start
+                        && let Some(restore) =
+                            self.thread_run_mut(thread).pending_fork_restore.take()
+                    {
+                        self.rollback_provisional_fork(thread, restore, window, cx);
+                        self.assistant_state.notice = Some(AssistantNotice::error(error.clone()));
+                        self.changed(cx);
+                        restored_pending_fork = true;
+                    }
+                }
+                if restored_pending_fork {
+                    return;
                 }
                 if let Some(thread) = id.as_ref() {
                     let run = self.thread_run_mut(thread);
                     match operation {
                         Operation::Start => {
                             run.active_turn = None;
+                            run.active_turn_prompt = None;
                             run.pending_reply = false;
                             run.target = None;
                             run.pending_query = None;

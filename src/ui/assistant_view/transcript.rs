@@ -256,6 +256,10 @@ pub(in crate::ui) struct TranscriptEntry {
     pub tool: Option<ToolActivity>,
     pub detail: Option<String>,
     pub structured: Option<crate::assistant::transcripts::StoredToolDetail>,
+    /// Exact prompt that produced this turn error, when retrying is safe.
+    retry_prompt: Option<String>,
+    /// Exact `@` mention identities captured when sending this prompt or turn.
+    mentions: Vec<ComposerMention>,
     expanded: bool,
     /// Counts the changes that can change the height of the entry.
     revision: u64,
@@ -275,11 +279,31 @@ impl TranscriptEntry {
             tool: None,
             detail: None,
             structured: None,
+            retry_prompt: None,
+            mentions: Vec::new(),
             expanded: false,
             revision: 0,
         };
         entry.set_text(text);
         entry
+    }
+
+    pub fn with_retry_prompt(mut self, prompt: Option<String>) -> Self {
+        self.retry_prompt = prompt.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    pub fn retry_prompt(&self) -> Option<&str> {
+        self.retry_prompt.as_deref()
+    }
+
+    pub fn with_mentions(mut self, mentions: Vec<ComposerMention>) -> Self {
+        self.mentions = mentions;
+        self
+    }
+
+    pub fn mentions(&self) -> &[ComposerMention] {
+        &self.mentions
     }
 
     /// The first part of a streamed reply. Its text shows step by step.
@@ -475,6 +499,35 @@ impl TranscriptEntry {
 
     pub fn bump_revision(&mut self) {
         self.revision += 1;
+    }
+
+    /// Clones this entry for a forked conversation with a fresh UUID, settled
+    /// text, no turn ID, no running appearance animation, and collapsed state.
+    pub fn cloned_for_fork(&self) -> Self {
+        let text: SharedString = self.text().to_owned().into();
+        let tool = self.tool.clone().map(|mut tool| {
+            if matches!(tool.state, ToolState::Running(_)) {
+                tool.state = ToolState::Cancelled;
+            }
+            tool
+        });
+        Self {
+            id: Uuid::new_v4(),
+            speaker: self.speaker,
+            text: text.clone(),
+            growing: None,
+            shown: text,
+            reveal: None,
+            appearance_started: None,
+            turn_id: None,
+            tool,
+            detail: self.detail.clone(),
+            structured: self.structured.clone(),
+            retry_prompt: None,
+            mentions: self.mentions.clone(),
+            expanded: false,
+            revision: 0,
+        }
     }
 
     /// Update a card without replacing its identity or appearance clock.

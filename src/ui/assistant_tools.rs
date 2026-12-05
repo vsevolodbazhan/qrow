@@ -843,6 +843,11 @@ impl Qrow {
                 )
             })?;
         let sql = tab.input.read(cx).value().to_string();
+        let selected = tab.input.read(cx).selected_range();
+        let selected_range = (!selected.is_empty()).then_some(selected);
+        let tab_profile = tab.saved.profile;
+        let tab_revision = tab.revision;
+        let database_type = self.tab_database_type(tab_profile);
         if sql.len() > MAX_SQL_BYTES {
             return Err(failure("limit_reached", "The SQL text is too large."));
         }
@@ -857,14 +862,12 @@ impl Qrow {
                     "The offset is past the end of the SQL or inside a character. Use 0 or next_offset.",
                 )
             })?;
-            let (statement_ranges, statement_ranges_truncated) = context_statement_ranges_for(
-                &sql,
-                &page,
-                self.tab_database_type(tab.saved.profile),
-            );
+            let (statement_ranges, statement_ranges_truncated) =
+                context_statement_ranges_for(&sql, &page, database_type);
             let next_offset = (page.end < sql.len()).then_some(page.end);
             let value = json!({"version": 1, "tab_id": args.tab_id,
-                "connection_id": tab.saved.profile, "editor_revision": tab.revision,
+                "connection_id": tab_profile, "editor_revision": tab_revision,
+                "selected_range": selected_range,
                 "sql": &sql[page.clone()], "sql_offset": page.start, "sql_bytes": sql.len(),
                 "next_offset": next_offset, "statement_ranges": statement_ranges,
                 "statement_ranges_truncated": statement_ranges_truncated});
@@ -985,13 +988,14 @@ impl Qrow {
         args.tab_id = tab.saved.id;
         args.connection_id = tab.saved.profile;
         let sql = tab.input.read(cx).value().to_string();
+        let selected = tab.input.read(cx).selected_range();
         let document = EditorDocument {
             database_type: self.tab_database_type(tab.saved.profile),
             tab_id: tab.saved.id,
             connection_id: tab.saved.profile,
             revision: tab.revision,
             sql: &sql,
-            selected_range: None,
+            selected_range: (!selected.is_empty()).then_some(selected),
             busy: tab.busy,
             sql_style: self.settings.sql_style(),
         };

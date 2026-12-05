@@ -272,6 +272,33 @@ fn check_statement(
             "The connection is read-only. Qrow cannot confirm that {keyword} only reads data. {TURN_OFF}"
         );
     }
+    if strict_auto_run
+        && database_type == DatabaseType::Kyuubi
+        && tokens.windows(2).any(|pair| {
+            let (text, kind) = pair[0];
+            let followed_by_call = pair[1].0 == "(";
+            if !followed_by_call {
+                return false;
+            }
+            let name = if is_word(text, kind) {
+                Some(text)
+            } else if matches!(kind, Kind::Identifier | Kind::String) {
+                quoted_name(text)
+            } else {
+                None
+            };
+            name.is_some_and(|name| {
+                name.eq_ignore_ascii_case("REFLECT")
+                    || name.eq_ignore_ascii_case("TRY_REFLECT")
+                    || name.eq_ignore_ascii_case("JAVA_METHOD")
+                    || name.eq_ignore_ascii_case("IDENTIFIER")
+            })
+        })
+    {
+        anyhow::bail!(
+            "Spark reflection and dynamic IDENTIFIER calls require approval in auto-run mode."
+        );
+    }
     let metadata_first = if strict_auto_run {
         AUTO_RUN_METADATA_FIRST
     } else {
@@ -365,31 +392,6 @@ fn check_statement(
         anyhow::bail!(
             "The connection is read-only, and Spark script TRANSFORM/MAP/REDUCE USING can run external commands. {TURN_OFF}"
         );
-    }
-    if strict_auto_run
-        && database_type == DatabaseType::Kyuubi
-        && tokens.windows(2).any(|pair| {
-            let (text, kind) = pair[0];
-            let followed_by_call = pair[1].0 == "(";
-            if !followed_by_call {
-                return false;
-            }
-            let name = if is_word(text, kind) {
-                Some(text)
-            } else if matches!(kind, Kind::Identifier | Kind::String) {
-                quoted_name(text)
-            } else {
-                None
-            };
-            name.is_some_and(|name| {
-                name.eq_ignore_ascii_case("REFLECT")
-                    || name.eq_ignore_ascii_case("TRY_REFLECT")
-                    || name.eq_ignore_ascii_case("JAVA_METHOD")
-                    || name.eq_ignore_ascii_case("IDENTIFIER")
-            })
-        })
-    {
-        anyhow::bail!("Spark reflect/java_method/IDENTIFIER calls require approval.");
     }
     if strict_auto_run
         && (words
@@ -702,6 +704,7 @@ mod tests {
             "SELECT try_reflect('java.lang.Runtime', 'getRuntime')",
             "SELECT java_method('java.lang.Runtime', 'getRuntime')",
             "SELECT IDENTIFIER('ref' || 'lect')('java.lang.Runtime', 'getRuntime')",
+            "DESCRIBE IDENTIFIER('my_table')",
         ] {
             assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
         }
