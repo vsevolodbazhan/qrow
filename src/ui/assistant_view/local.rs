@@ -81,10 +81,12 @@ impl TranscriptEntry {
             turn_id: self.turn_id.clone(),
             tool: self.tool.as_ref().map(|tool| StoredTool {
                 name: tool.kind.name().to_owned(),
+                subject: tool.subject.clone(),
                 target: tool.target.clone(),
                 state: tool.state.stored(),
             }),
             detail: self.detail.clone(),
+            structured: self.structured.clone(),
         }
     }
 
@@ -100,6 +102,7 @@ impl TranscriptEntry {
             Some(tool) => TranscriptEntry::tool(
                 ToolActivity {
                     kind: ToolKind::from_name(&tool.name),
+                    subject: tool.subject,
                     target: tool.target,
                     state: ToolState::from_stored(tool.state),
                 },
@@ -109,6 +112,7 @@ impl TranscriptEntry {
         };
         entry.id = stored.id;
         entry.detail = stored.detail;
+        entry.structured = stored.structured;
         entry
     }
 }
@@ -125,8 +129,12 @@ fn fingerprint(entries: &[TranscriptEntry], older_cursor: Option<&String>) -> u6
         entry.text().hash(&mut hasher);
         entry.turn_id.hash(&mut hasher);
         entry.detail.hash(&mut hasher);
+        if let Some(structured) = &entry.structured {
+            format!("{structured:?}").hash(&mut hasher);
+        }
         if let Some(tool) = &entry.tool {
             tool.kind.name().hash(&mut hasher);
+            tool.subject.hash(&mut hasher);
             tool.target.hash(&mut hasher);
             format!("{:?}", tool.state).hash(&mut hasher);
         }
@@ -277,7 +285,7 @@ impl Qrow {
     }
 
     /// Saves the changed transcripts after a short delay.
-    pub(super) fn schedule_transcript_save(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn schedule_transcript_save(&mut self, cx: &mut Context<Self>) {
         if self.assistant_state.store.is_none() || self.assistant_state.save_transcripts.is_some() {
             return;
         }
@@ -376,6 +384,7 @@ mod tests {
         let card = TranscriptEntry::tool(
             ToolActivity {
                 kind: ToolKind::Workspace,
+                subject: None,
                 target: None,
                 state: ToolState::Done(None),
             },
@@ -393,6 +402,7 @@ mod tests {
         let mut card = TranscriptEntry::tool(
             ToolActivity {
                 kind: ToolKind::RunQuery,
+                subject: Some("SELECT count(*) FROM bookings".into()),
                 target: Some("Query 1".into()),
                 state: ToolState::QueryResult {
                     rows: 42,
@@ -402,7 +412,13 @@ mod tests {
             },
             "turn-1".into(),
         )
-        .with_detail("Query tab: Query 1\nResult:\n42 rows".into());
+        .with_detail("Query tab: Query 1\nResult:\n42 rows".into())
+        .with_structured(crate::assistant::transcripts::StoredToolDetail::SqlRun {
+            tab_id: None,
+            sql: "SELECT count(*) FROM bookings".into(),
+            statement_start: Some(0),
+            statement_end: Some(29),
+        });
         card.toggle_expanded();
         // The live reply has shown all of its streamed text.
         let mut reply =
@@ -416,6 +432,7 @@ mod tests {
             TranscriptEntry::tool(
                 ToolActivity {
                     kind: ToolKind::WebSearch,
+                    subject: Some("postgres generate_series".into()),
                     target: None,
                     state: ToolState::Done(Some("2 links".into())),
                 },
@@ -436,9 +453,17 @@ mod tests {
                 live.tool.as_ref().map(|tool| tool.kind),
                 loaded.tool.as_ref().map(|tool| tool.kind)
             );
+            assert_eq!(
+                live.tool.as_ref().and_then(|tool| tool.subject.as_deref()),
+                loaded
+                    .tool
+                    .as_ref()
+                    .and_then(|tool| tool.subject.as_deref())
+            );
             assert_eq!(live.label(), loaded.label());
             assert_eq!(live.text(), loaded.text());
             assert_eq!(live.detail, loaded.detail);
+            assert_eq!(live.structured, loaded.structured);
             // A loaded entry shows complete and collapsed.
             assert_eq!(loaded.shown_text(), loaded.text());
             assert!(!loaded.revealing() && !loaded.expanded());
@@ -450,6 +475,7 @@ mod tests {
         let running = TranscriptEntry::tool(
             ToolActivity {
                 kind: ToolKind::RunQuery,
+                subject: None,
                 target: None,
                 state: ToolState::Running("Executing".into()),
             },

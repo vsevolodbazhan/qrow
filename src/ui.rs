@@ -94,6 +94,8 @@ actions!(
         ToggleComment,
         RunAndExport,
         SendAssistantMessage,
+        ApproveAssistantQuery,
+        CancelAssistantApproval,
         NewTab,
         ImportSqlFile,
         SaveAsSqlFile,

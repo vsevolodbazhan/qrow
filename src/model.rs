@@ -422,7 +422,55 @@ impl Settings {
 pub enum AssistantExecutionMode {
     #[default]
     AskBeforeRunning,
+    AutoRunReadOnly,
     RunAutomatically,
+}
+
+impl AssistantExecutionMode {
+    pub const ALL: [Self; 3] = [
+        Self::AskBeforeRunning,
+        Self::AutoRunReadOnly,
+        Self::RunAutomatically,
+    ];
+
+    /// The full label shown in Settings and dropdown menus.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AskBeforeRunning => "Ask before running",
+            Self::AutoRunReadOnly => "Auto-run read-only SQL",
+            Self::RunAutomatically => "Run automatically",
+        }
+    }
+
+    /// The compact label shown on the composer mode button.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AskBeforeRunning => "Ask",
+            Self::AutoRunReadOnly => "Auto read-only",
+            Self::RunAutomatically => "Auto all",
+        }
+    }
+
+    /// The tooltip text for the composer mode button.
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::AskBeforeRunning => "Ask before running assistant SQL",
+            Self::AutoRunReadOnly => "Run read-only assistant SQL automatically",
+            Self::RunAutomatically => "Run assistant SQL automatically",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.label() == label)
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::AskBeforeRunning => 0,
+            Self::AutoRunReadOnly => 1,
+            Self::RunAutomatically => 2,
+        }
+    }
 }
 
 /// The command-line program that runs the assistant. Each conversation

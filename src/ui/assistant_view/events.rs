@@ -31,8 +31,31 @@ impl Qrow {
             WebSearchStatus::Failed(_) => ToolState::Failed,
         };
         let detail = web_search_detail(&query, &status);
+        let subject = single_line_preview(&query, 60);
+        let structured = crate::assistant::transcripts::StoredToolDetail::WebSearch {
+            query,
+            links: match &status {
+                WebSearchStatus::Completed(links) => links
+                    .iter()
+                    .map(|link| crate::assistant::transcripts::StoredWebLink {
+                        title: link.title.clone(),
+                        url: link.url.clone(),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            },
+            error: match &status {
+                WebSearchStatus::Failed(error) => Some(error.clone()),
+                _ => None,
+            },
+        };
         let run = self.thread_run_mut(&thread_id);
         run.web_search_turn = Some(turn_id.clone());
+        if let Some(pending) = &mut run.pending_query
+            && pending.call.turn_id == turn_id
+        {
+            pending.held_after_web_search = true;
+        }
         let card = if matches!(status, WebSearchStatus::Running) {
             run.web_searches.get(&id).copied()
         } else {
@@ -46,17 +69,23 @@ impl Qrow {
         match card.and_then(|card| entries.iter_mut().find(|entry| entry.id == card)) {
             Some(entry) => {
                 entry.detail = Some(detail);
+                entry.structured = Some(structured);
+                if let Some(tool) = &mut entry.tool {
+                    tool.subject = subject;
+                }
                 entry.set_tool_state(state);
             }
             None => {
                 let running = matches!(state, ToolState::Running(_));
                 let tool = ToolActivity {
                     kind: ToolKind::WebSearch,
+                    subject,
                     target: None,
                     state,
                 };
                 let entry = TranscriptEntry::tool(tool, turn_id)
                     .with_detail(detail)
+                    .with_structured(structured)
                     .appearing(cx.background_executor().now());
                 if running {
                     self.thread_run_mut(&thread_id)
@@ -785,6 +814,22 @@ impl Qrow {
             _ => {}
         }
     }
+}
+
+/// Collapses whitespace into a single-line bounded preview for inline tool subjects.
+pub(in crate::ui) fn single_line_preview(text: &str, max_chars: usize) -> Option<String> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= max_chars {
+        return Some(collapsed);
+    }
+    let prefix: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    Some(format!("{prefix}…"))
 }
 
 /// The search text and the links of a web search card.

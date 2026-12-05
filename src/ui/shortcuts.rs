@@ -787,7 +787,8 @@ fn base_commands() -> Vec<Command> {
     commands
 }
 
-/// Bindings that are not commands: Escape closes Activity and Settings.
+/// Bindings that are not commands: Escape closes Activity and Settings, and
+/// Escape / Secondary+Shift+Enter act on a pending assistant query approval.
 fn fixed_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new(
@@ -799,6 +800,12 @@ fn fixed_bindings() -> Vec<KeyBinding> {
             "escape",
             settings_window::CloseSettings,
             Some(settings_window::CONTEXT),
+        ),
+        KeyBinding::new("escape", CancelAssistantApproval, Some("AssistantPane")),
+        KeyBinding::new(
+            "secondary-shift-enter",
+            ApproveAssistantQuery,
+            Some("AssistantPane"),
         ),
     ]
 }

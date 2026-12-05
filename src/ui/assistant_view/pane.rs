@@ -503,7 +503,7 @@ impl AssistantPane {
             .map(|thread| qrow.conversation_harness(thread));
         let harness_name = qrow.settings.assistant.harness.name();
         let has_tiers = qrow.settings.assistant.harness == AssistantHarness::Codex;
-        let mode_is_run = qrow.displayed_mode() == AssistantExecutionMode::RunAutomatically;
+        let displayed_mode = qrow.displayed_mode();
         let model = qrow.assistant_state.snapshot.as_ref().and_then(|snapshot| {
             qrow.settings
                 .assistant
@@ -587,9 +587,9 @@ impl AssistantPane {
         let model_width = SELECTOR_CHROME + label_width(&model_label);
         let reasoning_width = SELECTOR_CHROME + label_width(&reasoning_label);
         let tier_width = SELECTOR_CHROME + label_width(&tier_label);
-        // Ask first and Send keep their labels; the selectors use the rest.
+        // The SQL mode selector and Send keep their labels; the selectors use the rest.
         let actions_width = 2. * COMPOSER_BUTTON_CHROME
-            + label_width(if mode_is_run { "Auto run" } else { "Ask first" })
+            + label_width(displayed_mode.short_label())
             + label_width("Send")
             + 8.;
         let model_options = qrow
@@ -669,6 +669,7 @@ impl AssistantPane {
         h_flex()
             .id("assistant-panel")
             .test_support()
+            .key_context("AssistantPane")
             .size_full()
             .min_w_0()
             .bg(cx.theme().sidebar)
@@ -846,18 +847,59 @@ impl AssistantPane {
                 |panel, pending| {
                     let tab = qrow.tabs.iter().find(|tab| tab.saved.id == pending.tab_id);
                     let tab_title = tab.map_or("Query tab", |tab| tab.saved.title.as_str());
-                    let connection = tab
+                    let profile = tab
                         .and_then(|tab| tab.saved.profile)
-                        .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id))
-                        .map_or("No connection", |profile| profile.name.as_str());
+                        .and_then(|id| qrow.profiles.iter().find(|profile| profile.id == id));
+                    let connection = profile.map_or("No connection", |profile| profile.name.as_str());
+                    let connection_read_only = profile.is_some_and(|profile| profile.read_only);
+                    let safety_note = if connection_read_only {
+                        "This connection is read-only."
+                    } else if pending.sql_read_only {
+                        "This statement looks read-only; functions with side effects cannot be checked."
+                    } else {
+                        "This statement may change data or schema."
+                    };
+                    let after_web_search = pending.held_after_web_search
+                        || shown.run.is_some_and(|run| {
+                            run.web_search_turn.as_deref() == Some(pending.call.turn_id.as_str())
+                        });
+                    let allow_mode = if after_web_search {
+                        None
+                    } else if pending.sql_read_only
+                        && displayed_mode == AssistantExecutionMode::AskBeforeRunning
+                    {
+                        Some((
+                            AssistantExecutionMode::AutoRunReadOnly,
+                            "Auto-run read-only",
+                        ))
+                    } else if displayed_mode != AssistantExecutionMode::RunAutomatically {
+                        Some((
+                            AssistantExecutionMode::RunAutomatically,
+                            "Allow in conversation",
+                        ))
+                    } else {
+                        None
+                    };
+                    let highlighted = sql_preview::highlighted_sql(
+                        &pending.sql,
+                        &cx.theme().highlight_theme,
+                    );
+                    let aria_sql = if pending.sql.len() > 4096 {
+                        let mut end = 4096;
+                        while !pending.sql.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!("{}…", &pending.sql[..end])
+                    } else {
+                        pending.sql.clone()
+                    };
                     panel.child(
                         v_flex()
                             .id("assistant-query-approval")
                             .test_support()
                             .role(Role::Alert)
                             .aria_label(format!(
-                                "Run in {tab_title} on {connection}? {}",
-                                pending.sql
+                                "Run in {tab_title} on {connection}? {aria_sql}"
                             ))
                             .p_3()
                             .gap_2()
@@ -871,13 +913,18 @@ impl AssistantPane {
                             .child(
                                 div()
                                     .id("assistant-approval-sql")
+                                    .test_support()
                                     .font_family(qrow.settings.editor_font_family.clone())
                                     .text_xs()
                                     .max_h_32()
                                     .overflow_y_scroll()
-                                    .child(pending.sql.clone()),
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(cx.theme().radius)
+                                    .bg(cx.theme().muted.opacity(0.4))
+                                    .child(highlighted),
                             )
-                            .when(pending.held_after_web_search, |card| {
+                            .when(after_web_search, |card| {
                                 card.child(
                                     div()
                                         .id("assistant-approval-web-search")
@@ -889,9 +936,11 @@ impl AssistantPane {
                             })
                             .child(
                                 div()
+                                    .id("assistant-approval-safety")
+                                    .test_support()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("Qrow cannot confirm that this SQL is read-only."),
+                                    .child(safety_note),
                             )
                             .child(
                                 h_flex()
@@ -901,6 +950,16 @@ impl AssistantPane {
                                             .primary()
                                             .small()
                                             .label("Run")
+                                            .map(|mut button| {
+                                                button.interactivity().tooltip(
+                                                    StatusTooltip::new("Run query", "")
+                                                        .for_action_in(
+                                                            &ApproveAssistantQuery,
+                                                            self.composer.focus_handle(cx),
+                                                        ),
+                                                );
+                                                button
+                                            })
                                             .on_click(on_qrow(&self.qrow, {
                                                 let thread = selected.to_owned();
                                                 move |this, _, window, cx| {
@@ -908,10 +967,38 @@ impl AssistantPane {
                                                 }
                                             })),
                                     )
+                                    .when_some(allow_mode, |row, (next_mode, label)| {
+                                        row.child(
+                                            Button::new("assistant-allow-conversation-mode")
+                                                .small()
+                                                .label(label)
+                                                .on_click(on_qrow(&self.qrow, {
+                                                    let thread = selected.to_owned();
+                                                    move |this, _, window, cx| {
+                                                        this.approve_and_allow_conversation_mode(
+                                                            &thread,
+                                                            next_mode,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    }
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("assistant-cancel-query")
                                             .small()
                                             .label("Cancel")
+                                            .map(|mut button| {
+                                                button.interactivity().tooltip(
+                                                    StatusTooltip::new("Cancel query", "")
+                                                        .for_action_in(
+                                                            &CancelAssistantApproval,
+                                                            self.composer.focus_handle(cx),
+                                                        ),
+                                                );
+                                                button
+                                            })
                                             .on_click(on_qrow(&self.qrow, {
                                                 let thread = selected.to_owned();
                                                 move |this, _, _, cx| {
@@ -1080,29 +1167,25 @@ impl AssistantPane {
                                     .child(
                                         Button::new("assistant-send-mode")
                                             .ghost().small()
-                                            .label(if mode_is_run { "Auto run" } else { "Ask first" })
-                                            .icon(AssetIconName::ChevronDown)
-                                            .accessibility_label(if mode_is_run { "SQL Mode: Auto run" } else { "SQL Mode: Ask first" })
-                                            .tooltip(if mode_is_run { "Run assistant SQL automatically" } else { "Ask before running assistant SQL" })
+                                            .label(displayed_mode.short_label())
+                                            .dropdown_caret(true)
+                                            .accessibility_label(format!("SQL Mode: {}", displayed_mode.short_label()))
+                                            .tooltip(displayed_mode.tooltip())
                                             .disabled(!controls_ready || first_message.is_some())
                                             .dropdown_menu({
-                                                let ask = std::rc::Rc::new(on_qrow(&self.qrow, |this, _: &ClickEvent, window, cx| {
-                                                    if this.displayed_mode() == AssistantExecutionMode::RunAutomatically {
-                                                        this.toggle_assistant_mode(window, cx);
-                                                    }
-                                                }));
-                                                let run = std::rc::Rc::new(on_qrow(&self.qrow, |this, _: &ClickEvent, window, cx| {
-                                                    if this.displayed_mode() == AssistantExecutionMode::AskBeforeRunning {
-                                                        this.toggle_assistant_mode(window, cx);
-                                                    }
-                                                }));
-                                                move |menu, _, _| menu
-                                                    .item(PopupMenuItem::new("Ask before running")
-                                                        .checked(!mode_is_run)
-                                                        .on_click({ let ask = ask.clone(); move |event, window, cx| ask(event, window, cx) }))
-                                                    .item(PopupMenuItem::new("Run automatically")
-                                                        .checked(mode_is_run)
-                                                        .on_click({ let run = run.clone(); move |event, window, cx| run(event, window, cx) }))
+                                                let qrow_handle = self.qrow.clone();
+                                                move |menu, _, _| {
+                                                    AssistantExecutionMode::ALL.into_iter().fold(menu, |menu, mode| {
+                                                        let qrow_handle = qrow_handle.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new(mode.label())
+                                                                .checked(displayed_mode == mode)
+                                                                .on_click(on_qrow(&qrow_handle, move |this, _: &ClickEvent, window, cx| {
+                                                                    this.set_assistant_mode(mode, window, cx);
+                                                                })),
+                                                        )
+                                                    })
+                                                }
                                             }),
                                     )
                                     .child(

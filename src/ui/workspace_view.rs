@@ -1316,6 +1316,32 @@ impl Qrow {
             .on_action(cx.listener(|this, _: &SendAssistantMessage, window, cx| {
                 this.send_assistant(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ApproveAssistantQuery, window, cx| {
+                if !this.dialog_open()
+                    && this.menu.is_none()
+                    && this.assistant_transcript_visible(window, cx)
+                    && let Some(thread) = this.displayed_thread()
+                    && this.shown_conversation().pending_approval.is_some()
+                {
+                    this.approve_assistant_query(&thread, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &CancelAssistantApproval, window, cx| {
+                    if !this.dialog_open()
+                        && this.menu.is_none()
+                        && this.assistant_transcript_visible(window, cx)
+                        && let Some(thread) = this.displayed_thread()
+                        && this.shown_conversation().pending_approval.is_some()
+                    {
+                        this.cancel_assistant_approval(&thread, cx);
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::open_about))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::increase_ui_scale))

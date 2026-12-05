@@ -146,6 +146,29 @@ impl ToolKind {
             Self::Other => AssetIconName::SquareTerminal,
         }
     }
+
+    /// Whether consecutive calls of this kind in the same turn collapse into
+    /// an exploration group row.
+    pub(super) fn is_exploration(self) -> bool {
+        matches!(
+            self,
+            Self::Workspace
+                | Self::ReadQuery
+                | Self::QueryStatus
+                | Self::ReadResults
+                | Self::FetchRows
+                | Self::ReadLogs
+                | Self::ListSchemas
+                | Self::SearchCatalog
+                | Self::ListRelations
+                | Self::DescribeRelation
+                | Self::SearchModels
+                | Self::DescribeModel
+                | Self::ReadLineage
+                | Self::ReadModelSql
+                | Self::WebSearch
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -191,6 +214,8 @@ impl ToolState {
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ToolActivity {
     pub kind: ToolKind,
+    /// A short inline subject shown beside the tool name, for example `core.orders`.
+    pub subject: Option<String>,
     /// The query tab the call used. The expanded card shows it.
     pub target: Option<String>,
     pub state: ToolState,
@@ -213,7 +238,7 @@ impl ToolActivity {
 
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct TranscriptEntry {
-    pub(super) id: Uuid,
+    pub(in crate::ui) id: Uuid,
     pub speaker: Speaker,
     /// Shared strings, so that each frame passes the text without a copy.
     /// A change replaces them.
@@ -230,6 +255,7 @@ pub(in crate::ui) struct TranscriptEntry {
     pub turn_id: Option<String>,
     pub tool: Option<ToolActivity>,
     pub detail: Option<String>,
+    pub structured: Option<crate::assistant::transcripts::StoredToolDetail>,
     expanded: bool,
     /// Counts the changes that can change the height of the entry.
     revision: u64,
@@ -248,6 +274,7 @@ impl TranscriptEntry {
             turn_id,
             tool: None,
             detail: None,
+            structured: None,
             expanded: false,
             revision: 0,
         };
@@ -432,6 +459,24 @@ impl TranscriptEntry {
         self
     }
 
+    pub fn with_structured(
+        mut self,
+        structured: crate::assistant::transcripts::StoredToolDetail,
+    ) -> Self {
+        self.structured = Some(structured);
+        self
+    }
+
+    pub fn is_exploration(&self) -> bool {
+        self.tool
+            .as_ref()
+            .is_some_and(|tool| tool.kind.is_exploration())
+    }
+
+    pub fn bump_revision(&mut self) {
+        self.revision += 1;
+    }
+
     /// Update a card without replacing its identity or appearance clock.
     pub fn update_tool(&mut self, tool: ToolActivity, detail: String) {
         let label = tool.label();
@@ -491,6 +536,13 @@ pub(in crate::ui) enum Row {
         id: Uuid,
         revision: u64,
     },
+    /// Two or more consecutive exploration tool calls in one turn.
+    ExplorationGroup {
+        anchor_id: Uuid,
+        count: usize,
+        expanded: bool,
+        revision: u64,
+    },
     /// The line that shows while Codex works on a reply.
     Working,
 }
@@ -500,9 +552,77 @@ impl Row {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Entry { id, .. }, Self::Entry { id: other, .. }) => id == other,
+            (
+                Self::ExplorationGroup { anchor_id, .. },
+                Self::ExplorationGroup {
+                    anchor_id: other, ..
+                },
+            ) => anchor_id == other,
             _ => self == other,
         }
     }
+}
+
+/// Short title for a grouped run of exploration tool calls.
+pub(super) fn exploration_group_title(entries: &[TranscriptEntry]) -> String {
+    let count = entries.len();
+    let all_catalog = entries.iter().all(|entry| {
+        entry.tool.as_ref().is_some_and(|tool| {
+            matches!(
+                tool.kind,
+                ToolKind::ListSchemas
+                    | ToolKind::SearchCatalog
+                    | ToolKind::ListRelations
+                    | ToolKind::DescribeRelation
+            )
+        })
+    });
+    let all_dbt = entries.iter().all(|entry| {
+        entry.tool.as_ref().is_some_and(|tool| {
+            matches!(
+                tool.kind,
+                ToolKind::SearchModels
+                    | ToolKind::DescribeModel
+                    | ToolKind::ReadLineage
+                    | ToolKind::ReadModelSql
+            )
+        })
+    });
+    let all_web = entries.iter().all(|entry| {
+        entry
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.kind == ToolKind::WebSearch)
+    });
+    if all_catalog {
+        format!("Explored catalog ({count})")
+    } else if all_dbt {
+        format!("Explored dbt ({count})")
+    } else if all_web {
+        format!("Searched the web ({count})")
+    } else {
+        format!("Explored {count} steps")
+    }
+}
+
+/// Up to three distinct inline subjects from a grouped run of exploration calls.
+pub(super) fn exploration_group_subjects(entries: &[TranscriptEntry]) -> Option<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    for entry in entries {
+        if let Some(subject) = entry
+            .tool
+            .as_ref()
+            .and_then(|tool| tool.subject.as_deref())
+            .filter(|subject| !subject.is_empty())
+            && !seen.contains(&subject)
+        {
+            seen.push(subject);
+            if seen.len() == 3 {
+                break;
+            }
+        }
+    }
+    (!seen.is_empty()).then(|| seen.join(", "))
 }
 
 /// The rows of a transcript, and the conversation or tab that they show.
@@ -560,7 +680,7 @@ pub(in crate::ui) fn row_change(old: &[Row], new: &[Row]) -> RowChange {
 pub(in crate::ui) fn rows_loaded_above(old: &[Row], change: &RowChange) -> i64 {
     if old[..change.replaced.start]
         .iter()
-        .any(|row| matches!(row, Row::Entry { .. }))
+        .any(|row| matches!(row, Row::Entry { .. } | Row::ExplorationGroup { .. }))
     {
         return 0;
     }
@@ -578,6 +698,7 @@ mod tests {
         let mut entry = TranscriptEntry::tool(
             ToolActivity {
                 kind: ToolKind::RunQuery,
+                subject: None,
                 target: None,
                 state: ToolState::Running("Preparing".into()),
             },
@@ -590,6 +711,7 @@ mod tests {
         entry.update_tool(
             ToolActivity {
                 kind: ToolKind::RunQuery,
+                subject: None,
                 target: Some("Query 1".into()),
                 state: ToolState::QueryResult {
                     rows: 1,
@@ -672,6 +794,7 @@ mod tests {
     fn tool_cards_keep_the_tool_name_and_show_the_state_separately() {
         let tool = |kind, state| ToolActivity {
             kind,
+            subject: None,
             target: Some("Clicks".into()),
             state,
         };

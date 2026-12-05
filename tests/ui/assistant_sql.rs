@@ -54,7 +54,7 @@ fn appended_sql_keeps_earlier_queries_and_titles_the_conversation(cx: &mut TestA
         assert_tooltip_header_center(window, cx, "status-tooltip-shortcut");
         assert_eq!(
             label(window, "assistant-send-mode").as_deref(),
-            Some("SQL Mode: Ask first")
+            Some("SQL Mode: Ask")
         );
         assert!(
             bounds_of(window, "assistant-send-mode").right()
@@ -96,9 +96,9 @@ fn run_mode_needs_confirmation_and_reconnect_replaces_send(cx: &mut TestAppConte
     app.click(cx, "confirm-conversation-auto-run");
     app.wait_until(
         cx,
-        "SQL Mode: Auto run",
+        "SQL Mode: Auto all",
         std::time::Duration::from_secs(10),
-        |window, _| label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto run"),
+        |window, _| label(window, "assistant-send-mode").as_deref() == Some("SQL Mode: Auto all"),
     );
 
     // Reconnect replaces Send and Cancel while Codex is disconnected.
@@ -455,5 +455,146 @@ fn assistant_pin_enforces_limit_and_still_renames_existing_pins(cx: &mut TestApp
     app.wait_idle(cx);
     app.update(cx, |window, _| {
         assert!(labelled(window, "KeptFirst, pinned").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn auto_run_read_only_mode_and_approval_shortcuts_work(cx: &mut TestAppContext) {
+    use crate::support::trino_protocol::{Reply, Server, done};
+    use qrow::model::AssistantExecutionMode;
+    use qrow::storage::Credentials;
+    use serde_json::json;
+
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "q1",
+                "columns": [{ "name": "v", "type": "integer" }],
+                "data": [[1]],
+                "stats": { "state": "FINISHED" }
+            })),
+            Reply::page(json!({
+                "id": "q2",
+                "columns": [{ "name": "v", "type": "integer" }],
+                "data": [[4242]],
+                "stats": { "state": "FINISHED" }
+            })),
+            Reply::page(json!({
+                "id": "q3",
+                "columns": [{ "name": "v", "type": "integer" }],
+                "data": [[3]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let (directory, codex) = FakeCodex::new();
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let mut tab = SavedTab::new(1, Some(server.profile.id));
+    tab.sql = "SELECT 1 AS v".into();
+    let workspace = codex.workspace(Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![tab],
+        ..Workspace::default()
+    });
+    let app = TestApp::launch_in(cx, directory, workspace, credentials);
+    app.open_assistant(cx);
+
+    // Ask-first shows read-only safety note and "Auto-run read-only" button.
+    // Pressing Escape cancels the pending approval without clicking Cancel.
+    app.send(cx, "Run selected SQL without range");
+    app.wait_approval(cx, "Run in Query 1 on Protocol test? SELECT 1 AS v");
+    app.update(cx, |window, _| {
+        assert!(present(
+            window,
+            &ElementId::Name("assistant-allow-conversation-mode".into())
+        ));
+    });
+    app.press(cx, "escape");
+    app.wait_gone(cx, "assistant-query-approval");
+    app.wait_idle(cx);
+
+    // Clicking "Auto-run read-only" escalates the conversation to AutoRunReadOnly
+    // and immediately runs the pending read-only query.
+    app.send(cx, "Run selected SQL without range");
+    app.wait_approval(cx, "Run in Query 1 on Protocol test? SELECT 1 AS v");
+    app.click(cx, "assistant-allow-conversation-mode");
+    app.wait_gone(cx, "assistant-query-approval");
+    app.wait_status(cx, "Complete");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "assistant-send-mode").as_deref(),
+            Some("SQL Mode: Auto read-only")
+        );
+    });
+    app.wait_until(
+        cx,
+        "the saved read-only auto mode",
+        std::time::Duration::from_secs(10),
+        |_, _| {
+            app.saved()
+                .assistant
+                .conversations
+                .first()
+                .is_some_and(|c| c.execution_mode == AssistantExecutionMode::AutoRunReadOnly)
+        },
+    );
+
+    // Another read-only query now runs automatically without an approval card
+    // and returns its distinct server result (4242) to the UI.
+    app.send(cx, "Run selected SQL without range");
+    app.wait_until(
+        cx,
+        "auto-run read-only query result 4242",
+        std::time::Duration::from_secs(10),
+        |window, _| {
+            crate::support::labels(window)
+                .iter()
+                .any(|label| label.contains("4242"))
+        },
+    );
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert!(approval(window).is_none());
+    });
+
+    // A write statement STILL waits for approval in AutoRunReadOnly mode, and
+    // Escape cancels it.
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-a");
+    app.type_sql(cx, "DELETE FROM items WHERE id = 1");
+    app.send(cx, "Run selected SQL without range");
+    app.wait_approval(
+        cx,
+        "Run in Query 1 on Protocol test? DELETE FROM items WHERE id = 1",
+    );
+    app.press(cx, "escape");
+    app.wait_gone(cx, "assistant-query-approval");
+    app.wait_idle(cx);
+
+    // Secondary+Shift+Enter approves a pending query even while a draft sits
+    // in the composer (without sending the draft), and completes the query.
+    app.click(cx, "sql-editor");
+    app.press(cx, "secondary-a");
+    app.type_sql(cx, "DELETE FROM items WHERE id = 2");
+    app.send(cx, "Run selected SQL without range");
+    app.wait_approval(
+        cx,
+        "Run in Query 1 on Protocol test? DELETE FROM items WHERE id = 2",
+    );
+    app.click(cx, "assistant-composer");
+    app.type_message(cx, "keep this draft");
+    app.press(cx, "secondary-shift-enter");
+    app.wait_gone(cx, "assistant-query-approval");
+    app.wait_status(cx, "Complete");
+    app.wait_idle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            crate::support::assistant::composer_text(window).as_deref(),
+            Some("keep this draft")
+        );
     });
 }

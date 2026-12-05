@@ -325,14 +325,15 @@ impl Qrow {
         }
         let mode = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(vec![
-                    "Ask before running".into(),
-                    "Run automatically".into(),
-                ]),
-                Some(IndexPath::default().row(usize::from(
-                    self.settings.assistant.default_execution_mode
-                        == AssistantExecutionMode::RunAutomatically,
-                ))),
+                SearchableVec::new(
+                    AssistantExecutionMode::ALL
+                        .map(|mode| mode.label().to_owned())
+                        .to_vec(),
+                ),
+                Some(
+                    IndexPath::default()
+                        .row(self.settings.assistant.default_execution_mode.index()),
+                ),
                 window,
                 cx,
             )
@@ -341,8 +342,10 @@ impl Qrow {
             &mode,
             window,
             |this, _, event: &SelectEvent<SearchableVec<String>>, window, cx| {
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.set_default_assistant_mode(value == "Run automatically", window, cx);
+                if let SelectEvent::Confirm(Some(value)) = event
+                    && let Some(mode) = AssistantExecutionMode::from_label(value)
+                {
+                    this.set_default_assistant_mode(mode, window, cx);
                 }
             },
         ));
@@ -753,13 +756,12 @@ impl Qrow {
 
     fn set_default_assistant_mode(
         &mut self,
-        automatic: bool,
+        mode: AssistantExecutionMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !automatic {
-            self.settings.assistant.default_execution_mode =
-                AssistantExecutionMode::AskBeforeRunning;
+        if mode != AssistantExecutionMode::RunAutomatically {
+            self.settings.assistant.default_execution_mode = mode;
             self.changed(cx);
             return;
         }
@@ -872,13 +874,7 @@ impl Qrow {
                 });
             }
         }
-        let selected_mode = if self.settings.assistant.default_execution_mode
-            == AssistantExecutionMode::RunAutomatically
-        {
-            "Run automatically"
-        } else {
-            "Ask before running"
-        };
+        let selected_mode = self.settings.assistant.default_execution_mode.label();
         if form
             .assistant_mode
             .read(cx)

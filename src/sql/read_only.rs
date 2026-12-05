@@ -9,6 +9,13 @@
 use super::{Kind, tokens_for};
 use crate::model::DatabaseType;
 
+/// Pure reading statements allowed for assistant auto-run in
+/// `AutoRunReadOnly` mode. Transaction control and session-mutating commands
+/// (`COMMIT`, `ROLLBACK`, `BEGIN`, `SET`, `RESET`, `USE`, etc.) are excluded.
+const AUTO_RUN_ALLOWED_FIRST: &[&str] = &[
+    "SELECT", "WITH", "VALUES", "TABLE", "FROM", "SHOW", "DESCRIBE", "DESC", "EXPLAIN",
+];
+
 /// Statements that only read data, or that change only session state.
 const ALLOWED_FIRST: &[&str] = &[
     "SELECT",
@@ -36,6 +43,10 @@ const ALLOWED_FIRST: &[&str] = &[
 /// Statements that show metadata. Their names can contain other keywords,
 /// for example `SHOW CREATE TABLE`.
 const METADATA_FIRST: &[&str] = &["SHOW", "DESCRIBE", "DESC", "USE"];
+
+/// Metadata statements allowed for assistant auto-run (`USE` is excluded
+/// because it mutates session state).
+const AUTO_RUN_METADATA_FIRST: &[&str] = &["SHOW", "DESCRIBE", "DESC"];
 
 /// Keywords that let an allowed statement change data, schema, or settings.
 const WRITE_KEYWORDS: &[&str] = &[
@@ -83,6 +94,22 @@ const TURN_OFF: &str = "Turn off Read-only in Connection Settings to run it.";
 /// Returns an error when a statement of `sql` can change data on a
 /// read-only connection.
 pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
+    check_with(sql, database_type, false)
+}
+
+/// Stricter check used for assistant `AutoRunReadOnly` mode on potentially
+/// writable connections. Rejects transaction control (`BEGIN`, `COMMIT`,
+/// `ROLLBACK`, `SAVEPOINT`, etc.), session mutations (`SET`, `RESET`, `USE`),
+/// and `EXPLAIN ANALYZE` in addition to write statements.
+///
+/// Functions with side effects called from `SELECT` cannot be proven safe by
+/// token inspection alone; database-enforced read-only guarantees require a
+/// read-only connection.
+pub fn check_auto_run(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
+    check_with(sql, database_type, true)
+}
+
+fn check_with(sql: &str, database_type: DatabaseType, strict_auto_run: bool) -> anyhow::Result<()> {
     // Spark replaces `${name}` before it reads the SQL, also in strings
     // and comments, so the text that this check reads is not the SQL that
     // runs.
@@ -98,10 +125,27 @@ pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
             !ambiguous(sql, previous.as_ref(), (&range, kind), database_type),
             "The connection is read-only. Qrow cannot confirm where a string or comment of this statement ends. {TURN_OFF}"
         );
+        if strict_auto_run
+            && database_type == DatabaseType::Postgres
+            && kind == Kind::String
+            && text.starts_with('\'')
+            && text.contains('\\')
+        {
+            let escaped_prefix = previous.as_ref().is_some_and(|(prev_range, prev_kind)| {
+                prev_range.end == range.start
+                    && *prev_kind == Kind::Plain
+                    && sql[prev_range.clone()].eq_ignore_ascii_case("e")
+            });
+            if !escaped_prefix {
+                anyhow::bail!(
+                    "Backslashes inside non-E Postgres string literals require approval because standard_conforming_strings may be off."
+                );
+            }
+        }
         previous = Some((range, kind));
         match kind {
             Kind::Separator => {
-                check_statement(&statement, database_type)?;
+                check_statement(&statement, database_type, strict_auto_run)?;
                 statement.clear();
             }
             Kind::Comment => {}
@@ -109,7 +153,7 @@ pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
             _ => statement.push((text, kind)),
         }
     }
-    check_statement(&statement, database_type)
+    check_statement(&statement, database_type, strict_auto_run)
 }
 
 /// Returns whether the server can split a token at another place than the
@@ -196,7 +240,11 @@ fn explained<'a, 'b>(mut tokens: &'b [(&'a str, Kind)]) -> &'b [(&'a str, Kind)]
     }
 }
 
-fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyhow::Result<()> {
+fn check_statement(
+    tokens: &[(&str, Kind)],
+    database_type: DatabaseType,
+    strict_auto_run: bool,
+) -> anyhow::Result<()> {
     let Some(first) = tokens.iter().position(|&(text, _)| text != "(") else {
         return Ok(());
     };
@@ -212,19 +260,50 @@ fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyh
         );
     }
     let keyword = text.to_ascii_uppercase();
+    let allowed_first = if strict_auto_run {
+        AUTO_RUN_ALLOWED_FIRST
+    } else {
+        ALLOWED_FIRST
+    };
     let starts_transaction =
         keyword != "START" || words.get(1).is_some_and(|word| word == "TRANSACTION");
-    if !ALLOWED_FIRST.contains(&keyword.as_str()) || !starts_transaction {
+    if !allowed_first.contains(&keyword.as_str()) || !starts_transaction {
         anyhow::bail!(
             "The connection is read-only. Qrow cannot confirm that {keyword} only reads data. {TURN_OFF}"
         );
     }
-    if METADATA_FIRST.contains(&keyword.as_str()) {
+    let metadata_first = if strict_auto_run {
+        AUTO_RUN_METADATA_FIRST
+    } else {
+        METADATA_FIRST
+    };
+    if metadata_first.contains(&keyword.as_str()) {
         return Ok(());
     }
     // `EXPLAIN ANALYZE` runs the statement that it explains.
     if keyword == "EXPLAIN" {
-        check_statement(explained(&tokens[first + 1..]), database_type)?;
+        let rest = &tokens[first + 1..];
+        let body = explained(rest);
+        if strict_auto_run {
+            let option_len = rest.len().saturating_sub(body.len());
+            let runs_statement = rest[..option_len].iter().any(|&(word, kind)| {
+                let name = if is_word(word, kind) {
+                    Some(word)
+                } else if matches!(kind, Kind::Identifier | Kind::String) {
+                    quoted_name(word)
+                } else {
+                    None
+                };
+                name.is_some_and(|name| {
+                    name.eq_ignore_ascii_case("ANALYZE") || name.eq_ignore_ascii_case("ANALYSE")
+                })
+            });
+            anyhow::ensure!(
+                !runs_statement,
+                "EXPLAIN ANALYZE executes its statement and requires approval."
+            );
+        }
+        check_statement(body, database_type, strict_auto_run)?;
     }
     // Escapes can spell any name, for example `U&"set\005fconfig"`.
     anyhow::ensure!(
@@ -272,6 +351,55 @@ fn check_statement(tokens: &[(&str, Kind)], database_type: DatabaseType) -> anyh
         anyhow::bail!(
             "The connection is read-only, and {word} can change data or settings. {TURN_OFF}"
         );
+    }
+    if database_type == DatabaseType::Kyuubi
+        && tokens.windows(2).any(|pair| {
+            is_word(pair[0].0, pair[0].1)
+                && pair[0].0.eq_ignore_ascii_case("USING")
+                && pair[1].1 == Kind::String
+        })
+        && words
+            .iter()
+            .any(|w| matches!(w.as_str(), "TRANSFORM" | "MAP" | "REDUCE"))
+    {
+        anyhow::bail!(
+            "The connection is read-only, and Spark script TRANSFORM/MAP/REDUCE USING can run external commands. {TURN_OFF}"
+        );
+    }
+    if strict_auto_run
+        && database_type == DatabaseType::Kyuubi
+        && tokens.windows(2).any(|pair| {
+            let (text, kind) = pair[0];
+            let followed_by_call = pair[1].0 == "(";
+            if !followed_by_call {
+                return false;
+            }
+            let name = if is_word(text, kind) {
+                Some(text)
+            } else if matches!(kind, Kind::Identifier | Kind::String) {
+                quoted_name(text)
+            } else {
+                None
+            };
+            name.is_some_and(|name| {
+                name.eq_ignore_ascii_case("REFLECT")
+                    || name.eq_ignore_ascii_case("TRY_REFLECT")
+                    || name.eq_ignore_ascii_case("JAVA_METHOD")
+                    || name.eq_ignore_ascii_case("IDENTIFIER")
+            })
+        })
+    {
+        anyhow::bail!("Spark reflect/java_method/IDENTIFIER calls require approval.");
+    }
+    if strict_auto_run
+        && (words
+            .windows(2)
+            .any(|pair| pair[0] == "FOR" && pair[1] == "SHARE")
+            || words
+                .windows(3)
+                .any(|triple| triple[0] == "FOR" && triple[1] == "KEY" && triple[2] == "SHARE"))
+    {
+        anyhow::bail!("Row-locking clauses (FOR SHARE / FOR KEY SHARE) require approval.");
     }
     Ok(())
 }
@@ -497,5 +625,95 @@ mod tests {
             "The connection is read-only, and DELETE can change data or settings. \
              Turn off Read-only in Connection Settings to run it."
         );
+    }
+
+    #[test]
+    fn auto_run_check_rejects_transaction_session_and_explain_analyze() {
+        for database_type in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            for sql in [
+                "SELECT 1",
+                "WITH x AS (SELECT 1) SELECT * FROM x",
+                "VALUES (1)",
+                "SHOW TABLES",
+                "DESCRIBE t",
+                "EXPLAIN SELECT 1",
+                "EXPLAIN (FORMAT JSON) SELECT 1",
+            ] {
+                assert!(
+                    check_auto_run(sql, database_type).is_ok(),
+                    "{database_type:?} should allow auto-run: {sql}"
+                );
+            }
+            for sql in [
+                "COMMIT",
+                "ROLLBACK",
+                "BEGIN",
+                "START TRANSACTION",
+                "END",
+                "ABORT",
+                "SAVEPOINT a",
+                "RELEASE a",
+                "SET search_path = public",
+                "RESET search_path",
+                "USE analytics",
+                "EXPLAIN ANALYZE SELECT 1",
+                "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1",
+                "EXPLAIN ANALYSE SELECT 1",
+                "DELETE FROM t",
+                "INSERT INTO t VALUES (1)",
+                "SELECT 1; COMMIT;",
+                "SELECT * FROM t FOR SHARE",
+                "SELECT * FROM t FOR KEY SHARE",
+                "EXPLAIN (\"analyze\" true) SELECT 1",
+                "EXPLAIN (\"ANALYSE\") SELECT 1",
+            ] {
+                assert!(
+                    check_auto_run(sql, database_type).is_err(),
+                    "{database_type:?} should reject auto-run: {sql}"
+                );
+            }
+        }
+        // F1: Postgres backslash inside non-E string literal (standard_conforming_strings=off risk).
+        assert!(
+            check_auto_run(
+                "SELECT 'x\\' -- '; DROP TABLE t; --'",
+                DatabaseType::Postgres
+            )
+            .is_err()
+        );
+        assert!(check_auto_run("SELECT E'it\\'s'", DatabaseType::Postgres).is_ok());
+        // F2: Spark TRANSFORM / MAP / REDUCE USING and reflect/java_method.
+        for sql in [
+            "SELECT TRANSFORM(a) USING 'sh -c id' AS (b) FROM t",
+            "FROM t MAP a USING 'cat'",
+            "FROM t REDUCE a USING 'cat'",
+        ] {
+            assert!(check(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
+            assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT reflect('java.lang.Runtime', 'getRuntime')",
+            "SELECT `reflect`('java.lang.Runtime', 'getRuntime')",
+            "SELECT \"reflect\"('java.lang.Runtime', 'getRuntime')",
+            "SELECT try_reflect('java.lang.Runtime', 'getRuntime')",
+            "SELECT java_method('java.lang.Runtime', 'getRuntime')",
+            "SELECT IDENTIFIER('ref' || 'lect')('java.lang.Runtime', 'getRuntime')",
+        ] {
+            assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_err(), "{sql}");
+        }
+        // JOIN ... USING (including with map()), array TRANSFORM(), and identifier aliases stay allowed.
+        for sql in [
+            "SELECT * FROM a JOIN b USING (id)",
+            "SELECT map('id', id) FROM a JOIN b USING (id)",
+            "SELECT TRANSFORM(arr, x -> x + 1) FROM t",
+            "SELECT 1 AS `identifier`, 'reflect' AS label",
+        ] {
+            assert!(check(sql, DatabaseType::Kyuubi).is_ok(), "{sql}");
+            assert!(check_auto_run(sql, DatabaseType::Kyuubi).is_ok(), "{sql}");
+        }
     }
 }

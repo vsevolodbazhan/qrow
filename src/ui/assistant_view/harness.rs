@@ -548,16 +548,20 @@ impl Qrow {
         cx.notify();
     }
 
-    pub(in crate::ui) fn toggle_assistant_mode(
+    pub(in crate::ui) fn set_assistant_mode(
         &mut self,
+        mode: AssistantExecutionMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(target) = self.mode_target() else {
             return;
         };
-        if self.displayed_mode() == AssistantExecutionMode::RunAutomatically {
-            self.set_mode(&target, AssistantExecutionMode::AskBeforeRunning, cx);
+        if self.displayed_mode() == mode {
+            return;
+        }
+        if mode != AssistantExecutionMode::RunAutomatically {
+            self.set_mode(&target, mode, cx);
             return;
         }
         let weak = cx.weak_entity();
@@ -574,6 +578,75 @@ impl Qrow {
                         .on_click(move |_, window, cx| {
                             let _ = confirm.update(cx, |this, cx| {
                                 this.set_mode(&target, AssistantExecutionMode::RunAutomatically, cx);
+                            });
+                            window.close_dialog(cx);
+                        })))
+        });
+    }
+
+    /// Switches `thread_id` to `mode` and runs its pending approval query.
+    /// Escalating to `RunAutomatically` confirms first; `AutoRunReadOnly`
+    /// applies and runs immediately.
+    pub(in crate::ui) fn approve_and_allow_conversation_mode(
+        &mut self,
+        thread_id: &str,
+        mode: AssistantExecutionMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending_call_id = self.thread_run(thread_id).and_then(|run| {
+            run.pending_query
+                .as_ref()
+                .filter(|pending| {
+                    !pending.approved
+                        && !pending.held_after_web_search
+                        && run.web_search_turn.as_deref() != Some(pending.call.turn_id.as_str())
+                })
+                .map(|pending| pending.call.call_id.clone())
+        });
+        let Some(expected_call_id) = pending_call_id else {
+            cx.notify();
+            return;
+        };
+        let target = ModeTarget::Thread(thread_id.to_owned());
+        if mode != AssistantExecutionMode::RunAutomatically {
+            self.set_mode(&target, mode, cx);
+            self.approve_assistant_query(thread_id, window, cx);
+            return;
+        }
+        let weak = cx.weak_entity();
+        let thread = thread_id.to_owned();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let confirm = weak.clone();
+            let target = target.clone();
+            let thread = thread.clone();
+            let expected_call_id = expected_call_id.clone();
+            alert.title("Run assistant queries automatically?")
+                .description("The assistant can run SQL that changes or deletes data and schema. Qrow cannot confirm that a statement is read-only.")
+                .footer(DialogFooter::new().justify_end()
+                    .child(Button::new("cancel-conversation-auto-run").label("Cancel")
+                        .on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("confirm-conversation-auto-run").with_variant(ButtonVariant::Danger)
+                        .label("Run automatically")
+                        .on_click(move |_, window, cx| {
+                            let _ = confirm.update(cx, |this, cx| {
+                                let still_valid = this.thread_run(&thread).is_some_and(|run| {
+                                    run.pending_query.as_ref().is_some_and(|pending| {
+                                        !pending.approved
+                                            && pending.call.call_id == expected_call_id
+                                            && !pending.held_after_web_search
+                                            && run.web_search_turn.as_deref()
+                                                != Some(pending.call.turn_id.as_str())
+                                    })
+                                });
+                                if still_valid {
+                                    this.set_mode(
+                                        &target,
+                                        AssistantExecutionMode::RunAutomatically,
+                                        cx,
+                                    );
+                                    this.approve_assistant_query(&thread, window, cx);
+                                }
                             });
                             window.close_dialog(cx);
                         })))

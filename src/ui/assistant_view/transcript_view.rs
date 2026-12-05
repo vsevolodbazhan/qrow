@@ -3,13 +3,13 @@ use super::*;
 use gpui_kit::base::{Easing, text::TextViewMotion};
 use gpui_kit::component::text::TextViewState;
 
-/// The selection order of the row at `index`, and one more for the text of
-/// a tool card in it. `shift` counts the rows that loaded above the first
-/// rows, so that a row keeps its order when older messages load. The orders
-/// start high, after the orders that other text in the window takes from the
-/// order in which it paints.
+/// The selection order of the row at `index`, with room for up to 1,023 child
+/// tool details inside an exploration group. `shift` counts the rows that
+/// loaded above the first rows, so that a row keeps its order when older
+/// messages load. The orders start high, after the orders that other text in
+/// the window takes from the order in which it paints.
 pub(super) fn selection_order(index: usize, shift: i64) -> u64 {
-    ((1_i64 << 40) + 2 * (index as i64 - shift)) as u64
+    ((1_i64 << 40) + 1024 * (index as i64 - shift)) as u64
 }
 
 /// The text views of the messages that the transcript draws.
@@ -86,6 +86,20 @@ pub(super) fn transcript_row(
                 .into_any_element()
         }
         Row::Working => working_entry(qrow, cx),
+        Row::ExplorationGroup {
+            anchor_id,
+            count,
+            expanded,
+            ..
+        } => {
+            let Some(entries) = shown.group_entries(anchor_id, count) else {
+                return div().into_any_element();
+            };
+            let thread = shown.thread.as_deref().unwrap_or("");
+            exploration_group_row(
+                qrow, handle, thread, order, anchor_id, expanded, entries, cx,
+            )
+        }
         Row::Entry { id, .. } => {
             // The rows before the entries hold at most the button.
             let offset = usize::from(
@@ -321,6 +335,163 @@ fn message_entry(
         .into_any_element()
 }
 
+/// A collapsed/expandable row grouping consecutive exploration tool calls in one turn.
+#[allow(clippy::too_many_arguments)]
+fn exploration_group_row(
+    qrow: &Qrow,
+    handle: &WeakEntity<Qrow>,
+    thread: &str,
+    order: u64,
+    anchor_id: Uuid,
+    expanded: bool,
+    entries: &[TranscriptEntry],
+    cx: &App,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let destructive = cx.theme().semantic_tokens().colors.destructive;
+    let title = exploration_group_title(entries);
+    let subjects = exploration_group_subjects(entries);
+    let running_step = entries.iter().rev().find_map(|entry| {
+        entry.tool.as_ref().and_then(|tool| match &tool.state {
+            ToolState::Running(step) => Some(step.clone()),
+            _ => None,
+        })
+    });
+    let failed_count = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .tool
+                .as_ref()
+                .is_some_and(|tool| tool.state == ToolState::Failed)
+        })
+        .count();
+    let cancelled_count = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .tool
+                .as_ref()
+                .is_some_and(|tool| tool.state == ToolState::Cancelled)
+        })
+        .count();
+    let has_subjects = subjects.is_some();
+    let accessible_label = match &subjects {
+        Some(subjects) => format!("{title}: {subjects}"),
+        None => title.clone(),
+    };
+    let summary = h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1p5()
+        .text_color(muted)
+        .map(|row| {
+            if running_step.is_some() {
+                row.child(Spinner::new().xsmall().color(muted))
+            } else if failed_count > 0 {
+                row.child(
+                    Icon::new(IconName::CircleX)
+                        .xsmall()
+                        .text_color(destructive),
+                )
+            } else {
+                row.child(Icon::new(AssetIconName::Search).xsmall())
+            }
+        })
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .child(title),
+        )
+        .when_some(subjects, |row, subjects| {
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate()
+                    .child(subjects),
+            )
+        })
+        .when(!has_subjects, |row| row.child(div().flex_1()))
+        .when_some(running_step, |row, step| {
+            row.child(div().flex_none().text_xs().child(step))
+        })
+        .when(failed_count > 0, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(destructive)
+                    .child(format!("{failed_count} failed")),
+            )
+        })
+        .when(failed_count == 0 && cancelled_count > 0, |row| {
+            let label = if cancelled_count == entries.len() {
+                "Cancelled".to_owned()
+            } else {
+                format!("{cancelled_count} cancelled")
+            };
+            row.child(div().flex_none().text_xs().child(label))
+        });
+    let header = Button::new(format!("assistant-explore-group-{anchor_id}"))
+        .ghost()
+        .small()
+        .w_full()
+        .h_auto()
+        .min_h_7()
+        .py_1()
+        .rounded(ButtonRounded::None)
+        .toggled(expanded)
+        .accessibility_label(accessible_label)
+        .child(
+            summary.child(
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(muted)
+                    .rotate(percentage(if expanded { 0.25 } else { 0. })),
+            ),
+        )
+        .on_click(on_qrow(handle, move |this, _, _, cx| {
+            if !this.assistant_state.expanded_groups.remove(&anchor_id) {
+                this.assistant_state.expanded_groups.insert(anchor_id);
+            }
+            cx.notify();
+        }));
+    Collapsible::new()
+        .open(expanded)
+        .flex_shrink_0()
+        .w_full()
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius_lg)
+        .overflow_hidden()
+        .child(header)
+        .content(
+            v_flex()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .p_1p5()
+                .gap_1p5()
+                .children(entries.iter().enumerate().filter_map(|(child_idx, entry)| {
+                    let tool = entry.tool.as_ref()?;
+                    let child_order = order + (child_idx as u64).min(1022);
+                    Some(tool_entry(
+                        qrow,
+                        handle,
+                        thread,
+                        child_order,
+                        entry,
+                        tool,
+                        cx,
+                    ))
+                })),
+        )
+        .into_any_element()
+}
+
 /// A collapsed card of a Qrow tool call. A card with details opens.
 fn tool_entry(
     qrow: &Qrow,
@@ -334,6 +505,8 @@ fn tool_entry(
     let muted = cx.theme().muted_foreground;
     let destructive = cx.theme().semantic_tokens().colors.destructive;
     let accessible_label = entry.label();
+    let subject = tool.subject.clone();
+    let has_subject = subject.is_some();
     let summary = h_flex()
         .flex_1()
         .min_w_0()
@@ -354,7 +527,24 @@ fn tool_entry(
                 .font_weight(FontWeight::MEDIUM)
                 .child(tool.kind.title()),
         )
-        .child(div().flex_1())
+        .when_some(subject, |row, subject| {
+            row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "assistant-tool-subject-{}",
+                        entry.id
+                    )))
+                    .test_support()
+                    .aria_label(subject.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .truncate()
+                    .child(subject),
+            )
+        })
+        .when(!has_subject, |row| row.child(div().flex_1()))
         .when_some(
             tool.state.label().map(|label| label.into_owned()),
             |row, state| {
@@ -389,7 +579,8 @@ fn tool_entry(
                     .child(format!("{:.2} s", elapsed.as_secs_f64())),
             )
         });
-    let header = if entry.detail.is_some() {
+    let has_content = entry.detail.is_some() || entry.structured.is_some();
+    let header = if has_content {
         let id = entry.id;
         let thread = thread.to_owned();
         Button::new(format!("assistant-tool-{id}"))
@@ -443,7 +634,10 @@ fn tool_entry(
         .rounded(cx.theme().radius_lg)
         .overflow_hidden()
         .child(header)
-        .when_some(entry.detail.as_ref(), |card, detail| {
+        .when(has_content, |card| {
+            let structured_view = entry.structured.as_ref().map(|structured| {
+                structured_tool_detail(qrow, handle, thread, entry.id, structured, cx)
+            });
             card.content(
                 v_flex()
                     .border_t_1()
@@ -463,25 +657,288 @@ fn tool_entry(
                                 .child(div().min_w_0().text_ellipsis().child(target)),
                         )
                     })
-                    .child(
-                        div()
-                            .id(format!("assistant-tool-detail-{}", entry.id))
-                            .test_support()
-                            .role(Role::Paragraph)
-                            .aria_label(detail.clone())
-                            .max_h_40()
-                            .overflow_y_scroll()
-                            .overflow_x_scroll()
-                            .px_2()
-                            .py_1p5()
-                            .font_family(qrow.settings.editor_font_family.clone())
-                            .text_xs()
-                            .child(
-                                SelectableText::new("detail", detail.clone())
-                                    .document_order(order + 1),
-                            ),
-                    ),
+                    .when_some(structured_view, |content, view| content.child(view))
+                    .when_some(entry.detail.as_ref(), |content, detail| {
+                        content.child(
+                            div()
+                                .id(format!("assistant-tool-detail-{}", entry.id))
+                                .test_support()
+                                .role(Role::Paragraph)
+                                .aria_label(detail.clone())
+                                .max_h_40()
+                                .overflow_y_scroll()
+                                .overflow_x_scroll()
+                                .px_2()
+                                .py_1p5()
+                                .font_family(qrow.settings.editor_font_family.clone())
+                                .text_xs()
+                                .child(
+                                    SelectableText::new("detail", detail.clone())
+                                        .document_order(order + 1),
+                                ),
+                        )
+                    }),
             )
         })
         .into_any_element()
+}
+
+/// Structured view rendered inside an expanded SQL edit, SQL run, or web search card.
+fn structured_tool_detail(
+    qrow: &Qrow,
+    handle: &WeakEntity<Qrow>,
+    thread: &str,
+    entry_id: Uuid,
+    structured: &crate::assistant::transcripts::StoredToolDetail,
+    cx: &App,
+) -> AnyElement {
+    use super::sql_preview::{DiffLineKind, compact_line_diff, highlighted_sql};
+    use crate::assistant::transcripts::StoredToolDetail;
+
+    let muted = cx.theme().muted_foreground;
+    let success = cx.theme().success;
+    let destructive = cx.theme().semantic_tokens().colors.destructive;
+    let accent = cx.theme().link;
+
+    match structured {
+        StoredToolDetail::SqlEdit {
+            tab_id,
+            before_sql,
+            after_sql,
+            statement_start,
+            statement_end,
+            reverted,
+        } => {
+            let diff_lines = compact_line_diff(before_sql, after_sql);
+            let range = statement_start.zip(*statement_end).map(|(s, e)| s..e);
+            let expected_sql = range
+                .as_ref()
+                .and_then(|r| after_sql.get(r.clone()))
+                .map(str::to_owned);
+            let jump_thread = thread.to_owned();
+            let revert_thread = thread.to_owned();
+            let saved_tab_id = *tab_id;
+            let current_tab_id = (!thread.is_empty())
+                .then(|| qrow.thread_tab_index(thread).map(|i| qrow.tabs[i].saved.id))
+                .flatten();
+            let can_jump = match saved_tab_id {
+                Some(id) => qrow.tabs.iter().any(|tab| tab.saved.id == id),
+                None => current_tab_id.is_some(),
+            };
+            let can_revert = !*reverted && saved_tab_id.is_some() && saved_tab_id == current_tab_id;
+            v_flex()
+                .id(format!("assistant-tool-structured-{entry_id}"))
+                .test_support()
+                .px_2()
+                .pt_1p5()
+                .gap_1p5()
+                .when(!diff_lines.is_empty(), |box_el| {
+                    box_el.child(
+                        v_flex()
+                            .id(format!("assistant-tool-diff-{entry_id}"))
+                            .test_support()
+                            .max_h_40()
+                            .overflow_y_scroll()
+                            .overflow_x_scroll()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().muted.opacity(0.35))
+                            .py_1()
+                            .font_family(qrow.settings.editor_font_family.clone())
+                            .text_xs()
+                            .children(diff_lines.into_iter().map(|line| {
+                                let (prefix, color, bg) = match line.kind {
+                                    DiffLineKind::Added => {
+                                        ("+", success, Some(success.opacity(0.12)))
+                                    }
+                                    DiffLineKind::Removed => {
+                                        ("-", destructive, Some(destructive.opacity(0.12)))
+                                    }
+                                    DiffLineKind::Context => (" ", cx.theme().foreground, None),
+                                    DiffLineKind::Omitted => (" ", muted, None),
+                                };
+                                let text = if line.kind == DiffLineKind::Omitted {
+                                    line.text
+                                } else {
+                                    format!("{prefix} {}", line.text)
+                                };
+                                div()
+                                    .px_2()
+                                    .when_some(bg, |row, bg| row.bg(bg))
+                                    .text_color(color)
+                                    .whitespace_nowrap()
+                                    .child(text)
+                            })),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Button::new(format!("assistant-tool-jump-{entry_id}"))
+                                .ghost()
+                                .small()
+                                .label("Jump to query")
+                                .disabled(!can_jump)
+                                .on_click(on_qrow(handle, move |this, _, window, cx| {
+                                    this.jump_to_assistant_sql(
+                                        &jump_thread,
+                                        saved_tab_id,
+                                        range.clone(),
+                                        expected_sql.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("assistant-tool-revert-{entry_id}"))
+                                .ghost()
+                                .small()
+                                .label(if *reverted { "Reverted" } else { "Revert edit" })
+                                .disabled(!can_revert)
+                                .on_click(on_qrow(handle, move |this, _, window, cx| {
+                                    this.revert_assistant_sql_edit(
+                                        &revert_thread,
+                                        entry_id,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
+        StoredToolDetail::SqlRun {
+            tab_id,
+            sql,
+            statement_start,
+            statement_end,
+        } => {
+            let highlighted = highlighted_sql(sql, &cx.theme().highlight_theme);
+            let range = statement_start.zip(*statement_end).map(|(s, e)| s..e);
+            let expected_sql = Some(sql.clone());
+            let jump_thread = thread.to_owned();
+            let saved_tab_id = *tab_id;
+            let can_jump = match saved_tab_id {
+                Some(id) => qrow.tabs.iter().any(|tab| tab.saved.id == id),
+                None => !thread.is_empty() && qrow.thread_tab_index(thread).is_some(),
+            };
+            v_flex()
+                .id(format!("assistant-tool-structured-{entry_id}"))
+                .test_support()
+                .px_2()
+                .pt_1p5()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id(format!("assistant-tool-sql-{entry_id}"))
+                        .test_support()
+                        .max_h_32()
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().muted.opacity(0.35))
+                        .font_family(qrow.settings.editor_font_family.clone())
+                        .text_xs()
+                        .child(highlighted),
+                )
+                .child(
+                    h_flex().gap_1p5().child(
+                        Button::new(format!("assistant-tool-jump-{entry_id}"))
+                            .ghost()
+                            .small()
+                            .label("Jump to query")
+                            .disabled(!can_jump)
+                            .on_click(on_qrow(handle, move |this, _, window, cx| {
+                                this.jump_to_assistant_sql(
+                                    &jump_thread,
+                                    saved_tab_id,
+                                    range.clone(),
+                                    expected_sql.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                )
+                .into_any_element()
+        }
+        StoredToolDetail::WebSearch {
+            query,
+            links,
+            error,
+        } => v_flex()
+            .id(format!("assistant-tool-structured-{entry_id}"))
+            .test_support()
+            .px_2()
+            .pt_1p5()
+            .gap_1()
+            .text_xs()
+            .when(!query.trim().is_empty(), |box_el| {
+                box_el.child(
+                    div()
+                        .text_color(muted)
+                        .child(format!("Query: {}", query.trim())),
+                )
+            })
+            .when_some(error.as_ref(), |box_el, error| {
+                box_el.child(div().text_color(destructive).child(error.clone()))
+            })
+            .children(links.iter().enumerate().map(|(index, link)| {
+                let raw_title = link.title.trim();
+                let url = link.url.trim().to_owned();
+                let title = if raw_title.is_empty() {
+                    url.clone()
+                } else {
+                    raw_title.to_owned()
+                };
+                let openable = is_openable_http_url(&url);
+                if openable {
+                    let open_url = url.clone();
+                    Button::new(format!("assistant-tool-link-{entry_id}-{index}"))
+                        .ghost()
+                        .xsmall()
+                        .w_full()
+                        .justify_start()
+                        .accessibility_label(format!("{title} ({url})"))
+                        .tooltip(url)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(accent)
+                                .child(title),
+                        )
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&open_url);
+                        })
+                        .into_any_element()
+                } else {
+                    let plain = if raw_title.is_empty() || raw_title == url {
+                        url
+                    } else {
+                        format!("{title} ({url})")
+                    };
+                    div()
+                        .text_color(muted)
+                        .truncate()
+                        .child(plain)
+                        .into_any_element()
+                }
+            }))
+            .into_any_element(),
+    }
+}
+
+/// Returns whether `url` is a valid `http` or `https` URL with a host and no
+/// control characters.
+fn is_openable_http_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    url::Url::parse(url)
+        .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
 }
