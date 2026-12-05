@@ -576,6 +576,13 @@ pub fn assert_sign_in_dot(window: &Window, sign_in: Uuid, expected: gpui_kit::Hs
             .bounds()
             .contains(&dot.bounds().center())
     );
+    // The dot shares the centerline of the last header action.
+    let lane = window.find("add-sign-in").bounds().center().x;
+    assert!(
+        (dot.bounds().center().x - lane).abs() <= gpui_kit::px(0.5),
+        "The sign-in dot {:?} must be under New sign-in at {lane:?}",
+        dot.bounds()
+    );
     assert_dot_in(window, dot.bounds(), Some(expected));
 }
 
