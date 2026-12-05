@@ -202,6 +202,8 @@ pub struct Results {
     /// The result row of the cell that the last right-click hit, or `None`
     /// for a column name of the transposed layout.
     menu_row: Option<usize>,
+    /// The result cell `(row, column)` that the last right-click hit, if any.
+    pub menu_cell: Option<(usize, usize)>,
     pub selection: Option<Selection>,
     drag: Option<Point<Pixels>>,
     drag_hitbox: Option<HitboxId>,
@@ -226,6 +228,7 @@ impl Default for Results {
             numeric: vec![],
             transposed: false,
             menu_row: None,
+            menu_cell: None,
             selection: None,
             drag: None,
             drag_hitbox: None,
@@ -1098,6 +1101,7 @@ impl TableDelegate for Results {
                     if cell.is_none() && data.transposed {
                         // A result column is not a result row.
                         data.menu_row = None;
+                        data.menu_cell = None;
                         if !data.line_selected(r) {
                             data.select_columns(r, false);
                         }
@@ -1110,6 +1114,7 @@ impl TableDelegate for Results {
                         None => data.page().start + r,
                     };
                     data.menu_row = Some(row);
+                    data.menu_cell = cell;
                     // A right-click inside the selection keeps it for the menu.
                     let inside = data.selection.is_some_and(|s| match cell {
                         Some((row, column)) => s.contains(row, column),
@@ -1189,13 +1194,13 @@ impl TableDelegate for Results {
         .map(|format| (format.label(), self.copy_as_options(format)));
         let export_profile = self.export_profile;
         let transposed = self.transposed;
-        let can_inspect = self.selection.is_some() && in_line;
+        let can_inspect = (self.menu_cell.is_some() || self.selection.is_some()) && in_line;
         let menu = menu.when(can_inspect, |menu| {
             menu.item(
                 PopupMenuItem::new("Inspect cell…")
                     .action(Box::new(super::InspectCell))
                     .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(super::InspectCell), cx);
+                        window.dispatch_action(Box::new(super::InspectMenuCell), cx);
                     }),
             )
             .separator()
@@ -1408,7 +1413,7 @@ fn start_drag(
                 }
                 if !state.focus_handle(cx).contains_focused(window, cx)
                     || window.has_active_dialog(cx)
-                    || window.has_active_sheet(cx)
+                    || window.has_modal_sheet(cx)
                     || !window.is_window_active()
                 {
                     state.delegate_mut().drag = None;

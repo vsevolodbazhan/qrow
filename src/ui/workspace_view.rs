@@ -1355,6 +1355,9 @@ impl Qrow {
             .on_action(cx.listener(|this, _: &InspectCell, window, cx| {
                 this.inspect_selected_cell(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &InspectMenuCell, window, cx| {
+                this.inspect_menu_cell(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
                     if window.has_active_sheet(cx) && !this.dialog_open() && this.menu.is_none() {

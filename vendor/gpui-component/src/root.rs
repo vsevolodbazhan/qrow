@@ -45,6 +45,7 @@ pub struct Root {
     pub(crate) native_menu_overlay: Entity<FallbackMenuOverlay>,
     touch_selection_overlay: Entity<WindowTouchSelectionOverlay>,
     sheet_size: Option<DefiniteLength>,
+    pub(crate) sheet_overlay: bool,
     window_shadow_size: Pixels,
     /// Render the Linux CSD `window_border` wrapper.
     bordered: bool,
@@ -113,6 +114,7 @@ impl Root {
             native_menu_overlay: cx.new(|_| FallbackMenuOverlay::new()),
             touch_selection_overlay: cx.new(|cx| WindowTouchSelectionOverlay::new(window, cx)),
             sheet_size: None,
+            sheet_overlay: false,
             window_shadow_size: window_border::SHADOW_SIZE,
             bordered: true,
             pending_focus_restore: None,
@@ -226,12 +228,18 @@ impl Root {
             sheet.selection_scope = active_sheet.selection_scope;
 
             let size = sheet.size;
+            let has_overlay = sheet.overlay;
 
             return Some(
                 div()
                     .relative()
                     .child(sheet)
-                    .on_prepaint(move |_, _, cx| root.update(cx, |r, _| r.sheet_size = Some(size))),
+                    .on_prepaint(move |_, _, cx| {
+                        root.update(cx, |r, _| {
+                            r.sheet_size = Some(size);
+                            r.sheet_overlay = has_overlay;
+                        })
+                    }),
             );
         }
 
@@ -443,6 +451,7 @@ impl Root {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let selection_scope = self.allocate_text_selection_scope();
+        self.sheet_overlay = true;
         self.active_sheet = Some(ActiveSheet {
             focus_handle,
             previous_focused_handle,
@@ -468,6 +477,7 @@ impl Root {
             window.focus(&previous_handle, cx);
         }
         self.active_sheet = None;
+        self.sheet_overlay = false;
         self.hide_tooltip(cx);
         gpui_base::TextSelection::clear(window, cx);
         cx.notify();

@@ -238,16 +238,84 @@ fn pretty_json(trimmed: &str, allow_scalar: bool) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    if !allow_scalar
-        && !matches!(
-            value,
-            serde_json::Value::Object(_) | serde_json::Value::Array(_)
-        )
-    {
+    // Validate strict RFC 8259 JSON without constructing a map that silently
+    // deduplicates duplicate object keys.
+    serde_json::from_str::<serde::de::IgnoredAny>(trimmed).ok()?;
+    let is_container = matches!(trimmed.as_bytes().first(), Some(b'{' | b'['));
+    if !allow_scalar && !is_container {
         return None;
     }
-    serde_json::to_string_pretty(&value).ok()
+    Some(format_valid_json(trimmed))
+}
+
+/// Format an already-validated JSON document while preserving exact key order,
+/// duplicate object keys, and exact numeric literals.
+fn format_valid_json(valid_json: &str) -> String {
+    let mut out = String::with_capacity(valid_json.len() + valid_json.len() / 4);
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = valid_json.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '{' | '[' => {
+                let closing = matching_close(ch);
+                let mut lookahead = chars.clone();
+                while matches!(lookahead.peek(), Some(' ' | '\t' | '\n' | '\r')) {
+                    lookahead.next();
+                }
+                if lookahead.peek() == Some(&closing) {
+                    out.push(ch);
+                    out.push(closing);
+                    for next in chars.by_ref() {
+                        if next == closing {
+                            break;
+                        }
+                    }
+                } else {
+                    depth += 1;
+                    out.push(ch);
+                    out.push('\n');
+                    push_indent(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                out.push('\n');
+                push_indent(&mut out, depth);
+                out.push(ch);
+            }
+            ',' => {
+                out.push(',');
+                out.push('\n');
+                push_indent(&mut out, depth);
+            }
+            ':' => {
+                out.push_str(": ");
+            }
+            ' ' | '\t' | '\n' | '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+
+    out
 }
 
 /// Detect Spark/Postgres/Trino nested literals when the column type is generic
@@ -271,6 +339,7 @@ fn looks_like_nested_literal(trimmed: &str) -> Option<NestedKind> {
     // outside quoted strings so `(hello world)` stays PlainText.
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut at_token_start = true;
     let mut has_separator = false;
     let mut chars = trimmed.chars().peekable();
     let _ = chars.next(); // outer open
@@ -284,12 +353,24 @@ fn looks_like_nested_literal(trimmed: &str) -> Option<NestedKind> {
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == q {
-                quote = None;
+                if q == '\'' && chars.peek() == Some(&'\'') {
+                    let _ = chars.next();
+                } else {
+                    quote = None;
+                    at_token_start = false;
+                }
             }
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
+            '"' => {
+                quote = Some(ch);
+                at_token_start = false;
+            }
+            '\'' if at_token_start => {
+                quote = Some(ch);
+                at_token_start = false;
+            }
             '=' | ',' | '{' | '[' => {
                 has_separator = true;
                 break;
@@ -298,7 +379,12 @@ fn looks_like_nested_literal(trimmed: &str) -> Option<NestedKind> {
                 has_separator = true;
                 break;
             }
-            _ => {}
+            c if c.is_whitespace() || matches!(c, '(' | ')') => {
+                at_token_start = true;
+            }
+            _ => {
+                at_token_start = false;
+            }
         }
     }
     has_separator.then_some(kind)
@@ -308,6 +394,7 @@ fn outer_delimiters_span_whole_value(trimmed: &str, open: char, close: char) -> 
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut at_token_start = true;
     let mut iter = trimmed.char_indices().peekable();
     while let Some((_, ch)) = iter.next() {
         if let Some(q) = quote {
@@ -316,23 +403,51 @@ fn outer_delimiters_span_whole_value(trimmed: &str, open: char, close: char) -> 
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == q {
-                quote = None;
+                if q == '\'' && matches!(iter.peek(), Some(&(_, '\''))) {
+                    let _ = iter.next();
+                } else {
+                    quote = None;
+                    at_token_start = false;
+                }
             }
             continue;
         }
         match ch {
-            '"' | '\'' => quote = Some(ch),
-            c if c == open => depth += 1,
+            '"' => {
+                quote = Some(ch);
+                at_token_start = false;
+            }
+            '\'' if at_token_start => {
+                quote = Some(ch);
+                at_token_start = false;
+            }
+            c if c == open => {
+                depth += 1;
+                at_token_start = true;
+            }
             c if c == close => {
                 if depth == 0 {
                     return false;
                 }
                 depth -= 1;
+                at_token_start = false;
                 if depth == 0 {
                     return iter.peek().is_none();
                 }
             }
-            _ => {}
+            ',' | '=' | '{' | '[' | '(' => {
+                at_token_start = true;
+            }
+            '-' if matches!(iter.peek(), Some(&(_, '>'))) => {
+                let _ = iter.next();
+                at_token_start = true;
+            }
+            c if c.is_whitespace() => {
+                at_token_start = true;
+            }
+            _ => {
+                at_token_start = false;
+            }
         }
     }
     false
@@ -354,6 +469,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
     let mut out = String::with_capacity(trimmed.len() + trimmed.len() / 4);
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut at_token_start = true;
     let mut chars = trimmed.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -364,14 +480,25 @@ pub fn pretty_nested(input: &str) -> Option<String> {
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == q {
-                quote = None;
+                if q == '\'' && chars.peek() == Some(&'\'') {
+                    out.push(chars.next().unwrap());
+                } else {
+                    quote = None;
+                    at_token_start = false;
+                }
             }
             continue;
         }
 
         match ch {
-            '"' | '\'' => {
+            '"' => {
                 quote = Some(ch);
+                at_token_start = false;
+                out.push(ch);
+            }
+            '\'' if at_token_start => {
+                quote = Some(ch);
+                at_token_start = false;
                 out.push(ch);
             }
             '{' | '[' | '(' => {
@@ -390,6 +517,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                             break;
                         }
                     }
+                    at_token_start = false;
                 } else {
                     if stack.len() >= MAX_NESTING_DEPTH {
                         return None;
@@ -399,6 +527,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                     out.push('\n');
                     push_indent(&mut out, stack.len());
                     skip_horizontal_ws(&mut chars);
+                    at_token_start = true;
                 }
             }
             '}' | ']' | ')' => {
@@ -410,6 +539,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                 out.push('\n');
                 push_indent(&mut out, stack.len());
                 out.push(ch);
+                at_token_start = false;
             }
             ',' if !stack.is_empty() => {
                 trim_trailing_horizontal_ws(&mut out);
@@ -417,14 +547,25 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                 out.push('\n');
                 push_indent(&mut out, stack.len());
                 skip_horizontal_ws(&mut chars);
+                at_token_start = true;
             }
-            '=' if !stack.is_empty() && !matches!(chars.peek(), Some('=')) => {
-                if !out.ends_with(' ') && !out.ends_with('\n') {
+            '=' if !stack.is_empty() => {
+                if matches!(chars.peek(), Some('=')) {
+                    // Preserve `==` (and runs such as base64 padding `abc==`) verbatim.
+                    out.push('=');
+                    while matches!(chars.peek(), Some('=')) {
+                        out.push(chars.next().unwrap());
+                    }
+                    at_token_start = false;
+                } else {
+                    if !out.ends_with(' ') && !out.ends_with('\n') {
+                        out.push(' ');
+                    }
+                    out.push('=');
                     out.push(' ');
+                    skip_horizontal_ws(&mut chars);
+                    at_token_start = true;
                 }
-                out.push('=');
-                out.push(' ');
-                skip_horizontal_ws(&mut chars);
             }
             '-' if !stack.is_empty() && chars.peek() == Some(&'>') => {
                 chars.next();
@@ -433,6 +574,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                 }
                 out.push_str("-> ");
                 skip_horizontal_ws(&mut chars);
+                at_token_start = true;
             }
             c if c == '\n' || c == '\r' => {
                 // Normalize embedded newlines outside quotes into spaces so
@@ -440,8 +582,16 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                 if !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }
+                at_token_start = true;
             }
-            _ => out.push(ch),
+            c if c.is_whitespace() => {
+                out.push(c);
+                at_token_start = true;
+            }
+            _ => {
+                out.push(ch);
+                at_token_start = false;
+            }
         }
     }
 
@@ -593,5 +743,28 @@ mod tests {
         assert_eq!(cell.char_len, 8);
         assert!(cell.byte_len > cell.char_len);
         assert_eq!(cell.raw_line_count, 1);
+    }
+
+    #[test]
+    fn json_preserves_duplicate_object_keys_and_empty_containers() {
+        let raw = r#"{"status":"pending","status":"done","empty":{},"arr":[]}"#;
+        let cell = FormattedCell::new(Some(raw), "JSON");
+        assert_eq!(cell.format, DetectedFormat::Json);
+        assert_eq!(
+            cell.formatted.as_deref().unwrap(),
+            "{\n  \"status\": \"pending\",\n  \"status\": \"done\",\n  \"empty\": {},\n  \"arr\": []\n}"
+        );
+    }
+
+    #[test]
+    fn nested_preserves_double_equals_and_mid_word_apostrophes() {
+        let raw =
+            "{token=abc==, name=O'Brien, note=don't, other=won't, quoted='a, b', esc='O''Brien'}";
+        let cell = FormattedCell::new(Some(raw), "STRING");
+        assert_eq!(cell.format, DetectedFormat::Nested(NestedKind::Nested));
+        assert_eq!(
+            cell.formatted.as_deref().unwrap(),
+            "{\n  token = abc==,\n  name = O'Brien,\n  note = don't,\n  other = won't,\n  quoted = 'a, b',\n  esc = 'O''Brien'\n}"
+        );
     }
 }

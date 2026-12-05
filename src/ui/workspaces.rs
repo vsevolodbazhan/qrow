@@ -1140,10 +1140,11 @@ impl Qrow {
             .store
             .as_ref()
             .map(storage::DataStore::active_local_directory);
-        if self.dbt_details.is_some() {
+        if self.dbt_details.is_some() || self.cell_inspector.is_some() {
             window.close_sheet(cx);
             self.dbt_details = None;
             self.dbt_details_origin = None;
+            self.cell_inspector = None;
         }
         self.message = new_saver.newer.as_ref().map(storage::NewerData::notice);
         self.saver = Some(new_saver);

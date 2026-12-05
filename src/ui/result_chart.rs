@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::chart_data::{
-    self, Aggregation, BinCount, ChartConfig, ChartDataset, ChartKind, ColumnRole, HistogramSeries,
-    LineSeries, ScatterPoint, ScatterSeries,
+    self, Aggregation, BinCount, ChartConfig, ChartDataset, ChartKind, ColumnRole, EmptyReason,
+    HistogramSeries, LineSeries, ScatterPoint, ScatterSeries,
 };
 use crate::model::Column;
 use gpui_kit::assets::IconName as AssetIconName;
@@ -20,17 +20,43 @@ use gpui_kit::component::{
         scale::{Scale, ScaleLinear},
         tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState},
     },
-    select::{SearchableVec, Select, SelectEvent, SelectState},
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Corners, ElementId, Entity, Hsla, IntoElement, Pixels, Point,
-    Render, Role, SharedString, Subscription, TestSupportExt as _, TextAlign, Window, div, fill,
-    point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, Context, Corners, Element, ElementId, Entity,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point, Render, Role,
+    SharedString, Subscription, TestSupportExt as _, TextAlign, Window, div, fill, point, px, size,
 };
 
 /// Sentinel label for the Bar chart Y picker when counting rows per category.
 const ROW_COUNT_LABEL: &str = "Row count";
+
+/// Unique identity for each option in the X and Y column pickers so duplicate
+/// SQL column names and columns literally named `"Row count"` never collide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnKey {
+    RowCount,
+    Column(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ColumnChoice {
+    key: ColumnKey,
+    label: SharedString,
+}
+
+impl SelectItem for ColumnChoice {
+    type Value = ColumnKey;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.key
+    }
+}
 
 /// Per-result-tab interactive chart view.
 pub(super) struct ResultChartView {
@@ -43,12 +69,19 @@ pub(super) struct ResultChartView {
     columns: Vec<Column>,
     roles: Vec<ColumnRole>,
     row_count: usize,
+    /// Last non-empty schema and config captured when a rerun clears the table,
+    /// so user settings survive until `Event::Columns` arrives.
+    preserved: Option<(Vec<Column>, ChartConfig)>,
+    /// True when `config` was auto-detected before any rows arrived (so ISO
+    /// temporal strings could not be sampled yet); cleared once rows arrive or
+    /// the user picks any chart control manually.
+    auto_detect_on_rows: bool,
     /// Indices into `columns` backing the current X and Y pickers.
     x_options: Vec<usize>,
     /// `None` entry at index 0 in Bar mode represents "Row count".
     y_options: Vec<Option<usize>>,
-    x_select: Entity<SelectState<SearchableVec<String>>>,
-    y_select: Entity<SelectState<SearchableVec<String>>>,
+    x_select: Entity<SelectState<SearchableVec<ColumnChoice>>>,
+    y_select: Entity<SelectState<SearchableVec<ColumnChoice>>>,
     agg_select: Entity<SelectState<SearchableVec<String>>>,
     bins_select: Entity<SelectState<SearchableVec<String>>>,
     _subscriptions: Vec<Subscription>,
@@ -69,14 +102,25 @@ impl ResultChartView {
             let dataset = chart_data::build_dataset(&columns, &data.rows, &config);
             (columns, roles, data.rows.len(), config, dataset)
         };
+        let auto_detect_on_rows = !columns.is_empty() && row_count == 0;
 
         let x_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                .searchable(true)
+            SelectState::new(
+                SearchableVec::new(Vec::<ColumnChoice>::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
         });
         let y_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                .searchable(true)
+            SelectState::new(
+                SearchableVec::new(Vec::<ColumnChoice>::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
         });
         let agg_items: Vec<String> = Aggregation::ALL
             .iter()
@@ -118,14 +162,13 @@ impl ResultChartView {
             cx.subscribe_in(
                 &x_select,
                 window,
-                |this, select, event: &SelectEvent<SearchableVec<String>>, window, cx| {
-                    if let SelectEvent::Confirm(_) = event
-                        && let Some(ix) = select.read(cx).selected_index(cx).map(|p| p.row)
-                        && let Some(&col) = this.x_options.get(ix)
+                |this, _, event: &SelectEvent<SearchableVec<ColumnChoice>>, _, cx| {
+                    if let SelectEvent::Confirm(Some(ColumnKey::Column(col))) = event
+                        && *col < this.columns.len()
                     {
-                        this.config.x_column = Some(col);
+                        this.auto_detect_on_rows = false;
+                        this.config.x_column = Some(*col);
                         this.rebuild_dataset(cx);
-                        let _ = window;
                         cx.notify();
                     }
                 },
@@ -133,11 +176,14 @@ impl ResultChartView {
             cx.subscribe_in(
                 &y_select,
                 window,
-                |this, select, event: &SelectEvent<SearchableVec<String>>, window, cx| {
-                    if let SelectEvent::Confirm(_) = event
-                        && let Some(ix) = select.read(cx).selected_index(cx).map(|p| p.row)
-                        && let Some(&col) = this.y_options.get(ix)
-                    {
+                |this, _, event: &SelectEvent<SearchableVec<ColumnChoice>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(key)) = event {
+                        let col = match *key {
+                            ColumnKey::RowCount => None,
+                            ColumnKey::Column(ix) if ix < this.columns.len() => Some(ix),
+                            ColumnKey::Column(_) => return,
+                        };
+                        this.auto_detect_on_rows = false;
                         this.config.y_column = col;
                         if col.is_none() {
                             this.config.aggregation = Aggregation::Count;
@@ -156,6 +202,7 @@ impl ResultChartView {
                         && let Some(ix) = select.read(cx).selected_index(cx).map(|p| p.row)
                         && let Some(&agg) = Aggregation::ALL.get(ix)
                     {
+                        this.auto_detect_on_rows = false;
                         this.config.aggregation = agg;
                         this.rebuild_dataset(cx);
                         cx.notify();
@@ -170,6 +217,7 @@ impl ResultChartView {
                         && let Some(ix) = select.read(cx).selected_index(cx).map(|p| p.row)
                         && let Some(&bins) = BinCount::CHOICES.get(ix)
                     {
+                        this.auto_detect_on_rows = false;
                         this.config.bins = bins;
                         this.rebuild_dataset(cx);
                         cx.notify();
@@ -186,6 +234,8 @@ impl ResultChartView {
             columns,
             roles,
             row_count,
+            preserved: None,
+            auto_detect_on_rows,
             x_options: Vec::new(),
             y_options: Vec::new(),
             x_select,
@@ -200,52 +250,92 @@ impl ResultChartView {
 
     /// Re-read the table when its schema or loaded row count changed.
     pub(super) fn sync_from_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (schema_changed, rows_changed) = {
+        let (columns_empty, schema_changed, rows_changed) = {
             let data = self.table.read(cx).delegate();
-            let schema_changed = data.columns != self.columns;
-            let rows_changed = data.rows.len() != self.row_count;
-            (schema_changed, rows_changed)
+            (
+                data.columns.is_empty(),
+                data.columns != self.columns,
+                data.rows.len() != self.row_count,
+            )
         };
         if !schema_changed && !rows_changed {
             return;
         }
-        let prev_x_name = self
-            .config
-            .x_column
-            .and_then(|c| self.columns.get(c))
-            .map(|c| c.name.clone());
-        let prev_y_name = self
-            .config
-            .y_column
-            .and_then(|c| self.columns.get(c))
-            .map(|c| c.name.clone());
 
+        // When a rerun clears the table, hold on to the last non-empty schema
+        // and config so user settings survive until `Event::Columns` arrives.
+        if columns_empty {
+            if !self.columns.is_empty() {
+                self.preserved = Some((std::mem::take(&mut self.columns), self.config.clone()));
+            }
+            self.roles.clear();
+            self.row_count = 0;
+            self.auto_detect_on_rows = false;
+            self.dataset = ChartDataset::Empty(EmptyReason::NoRows);
+            self.sync_pickers(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let mut pickers_need_sync = schema_changed;
         {
             let data = self.table.read(cx).delegate();
-            self.columns = data.columns.clone();
-            self.row_count = data.rows.len();
-            self.roles = chart_data::classify_columns(&self.columns, &data.rows);
+            let new_roles = chart_data::classify_columns(&data.columns, &data.rows);
             if schema_changed {
-                let mut reconciled = ChartConfig::auto_detect(&self.columns, &data.rows);
-                // Keep the user's chart kind and column names when the rerun
-                // query still returns the same column names.
-                if let Some(x_name) = prev_x_name
-                    && let Some(x_ix) = self.columns.iter().position(|c| c.name == x_name)
-                {
-                    reconciled.kind = self.config.kind;
-                    reconciled.x_column = Some(x_ix);
-                    reconciled.aggregation = self.config.aggregation;
-                    reconciled.bins = self.config.bins;
-                    reconciled.y_column = prev_y_name
-                        .as_deref()
-                        .and_then(|y| self.columns.iter().position(|c| c.name == y));
-                    reconciled.switch_kind(reconciled.kind, &self.columns, &data.rows);
+                let previous = if self.columns.is_empty() {
+                    self.preserved.take()
+                } else {
+                    Some((self.columns.clone(), self.config.clone()))
+                };
+                self.columns = data.columns.clone();
+                self.row_count = data.rows.len();
+                self.roles = new_roles;
+                if let Some((prev_cols, prev_cfg)) = previous {
+                    if prev_cols == self.columns {
+                        // Identical schema: preserve every setting and index.
+                        self.config = prev_cfg;
+                        self.auto_detect_on_rows = false;
+                    } else if let Some(x_name) = prev_cfg
+                        .x_column
+                        .and_then(|c| prev_cols.get(c))
+                        .map(|c| c.name.as_str())
+                        && let Some(x_ix) = self.columns.iter().position(|c| c.name == x_name)
+                    {
+                        let mut reconciled = ChartConfig::auto_detect(&self.columns, &data.rows);
+                        reconciled.kind = prev_cfg.kind;
+                        reconciled.x_column = Some(x_ix);
+                        reconciled.aggregation = prev_cfg.aggregation;
+                        reconciled.bins = prev_cfg.bins;
+                        reconciled.y_column = prev_cfg
+                            .y_column
+                            .and_then(|c| prev_cols.get(c))
+                            .and_then(|y| self.columns.iter().position(|c| c.name == y.name));
+                        reconciled.switch_kind(reconciled.kind, &self.columns, &data.rows);
+                        self.config = reconciled;
+                        self.auto_detect_on_rows = false;
+                    } else {
+                        self.config = ChartConfig::auto_detect(&self.columns, &data.rows);
+                        self.auto_detect_on_rows = data.rows.is_empty();
+                    }
+                } else {
+                    self.config = ChartConfig::auto_detect(&self.columns, &data.rows);
+                    self.auto_detect_on_rows = data.rows.is_empty();
                 }
-                self.config = reconciled;
+            } else {
+                let roles_changed = new_roles != self.roles;
+                self.row_count = data.rows.len();
+                self.roles = new_roles;
+                if self.auto_detect_on_rows && self.row_count > 0 {
+                    self.config = ChartConfig::auto_detect(&self.columns, &data.rows);
+                    self.auto_detect_on_rows = false;
+                    pickers_need_sync = true;
+                } else if roles_changed {
+                    pickers_need_sync = true;
+                }
             }
             self.dataset = chart_data::build_dataset(&self.columns, &data.rows, &self.config);
         }
-        if schema_changed {
+        if pickers_need_sync {
             self.sync_pickers(window, cx);
         }
         cx.notify();
@@ -260,6 +350,7 @@ impl ResultChartView {
         if self.config.kind == kind {
             return;
         }
+        self.auto_detect_on_rows = false;
         {
             let data = self.table.read(cx).delegate();
             self.config.switch_kind(kind, &self.columns, &data.rows);
@@ -272,6 +363,16 @@ impl ResultChartView {
     fn rebuild_dataset(&mut self, cx: &mut Context<Self>) {
         let data = self.table.read(cx).delegate();
         self.dataset = chart_data::build_dataset(&self.columns, &data.rows, &self.config);
+    }
+
+    fn column_choice_label(&self, ix: usize) -> SharedString {
+        let name = &self.columns[ix].name;
+        let duplicate = self.columns.iter().filter(|c| c.name == *name).count() > 1;
+        if duplicate {
+            SharedString::from(format!("{name} (#{})", ix + 1))
+        } else {
+            SharedString::from(name.clone())
+        }
     }
 
     fn sync_pickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,10 +389,13 @@ impl ResultChartView {
             ChartKind::Line | ChartKind::Bar => all_cols,
             ChartKind::Scatter | ChartKind::Histogram => numeric_cols.clone(),
         };
-        let x_labels: Vec<String> = self
+        let x_items: Vec<ColumnChoice> = self
             .x_options
             .iter()
-            .map(|&ix| self.columns[ix].name.clone())
+            .map(|&ix| ColumnChoice {
+                key: ColumnKey::Column(ix),
+                label: self.column_choice_label(ix),
+            })
             .collect();
         let x_selected = self
             .config
@@ -299,7 +403,7 @@ impl ResultChartView {
             .and_then(|c| self.x_options.iter().position(|&ix| ix == c))
             .map(|row| IndexPath::default().row(row));
         self.x_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(x_labels), window, cx);
+            state.set_items(SearchableVec::new(x_items), window, cx);
             state.set_selected_index(x_selected, window, cx);
         });
 
@@ -313,12 +417,24 @@ impl ResultChartView {
             }
             ChartKind::Histogram => Vec::new(),
         };
-        let y_labels: Vec<String> = self
+        let y_items: Vec<ColumnChoice> = self
             .y_options
             .iter()
             .map(|opt| match opt {
-                Some(ix) => self.columns[*ix].name.clone(),
-                None => ROW_COUNT_LABEL.to_owned(),
+                Some(ix) => {
+                    let mut label = self.column_choice_label(*ix);
+                    if self.config.kind == ChartKind::Bar && label.as_ref() == ROW_COUNT_LABEL {
+                        label = SharedString::from(format!("{ROW_COUNT_LABEL} (column)"));
+                    }
+                    ColumnChoice {
+                        key: ColumnKey::Column(*ix),
+                        label,
+                    }
+                }
+                None => ColumnChoice {
+                    key: ColumnKey::RowCount,
+                    label: SharedString::from(ROW_COUNT_LABEL),
+                },
             })
             .collect();
         let y_selected = self
@@ -327,7 +443,7 @@ impl ResultChartView {
             .position(|opt| *opt == self.config.y_column)
             .map(|row| IndexPath::default().row(row));
         self.y_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(y_labels), window, cx);
+            state.set_items(SearchableVec::new(y_items), window, cx);
             state.set_selected_index(y_selected, window, cx);
         });
 
@@ -352,6 +468,14 @@ impl ResultChartView {
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        ChartControlsBar {
+            frame: div().w_full().h_10().flex_shrink_0().into_any_element(),
+            full: self.controls_row(true, cx),
+            compact: self.controls_row(false, cx),
+        }
+    }
+
+    fn controls_row(&self, include_summary: bool, cx: &mut Context<Self>) -> AnyElement {
         let kind = self.config.kind;
         let show_y = matches!(kind, ChartKind::Line | ChartKind::Bar | ChartKind::Scatter);
         let show_agg = match &self.dataset {
@@ -361,6 +485,24 @@ impl ResultChartView {
         };
         let show_bins = kind == ChartKind::Histogram;
         let summary = self.dataset.summary();
+
+        let x_picker = Select::new(&self.x_select)
+            .id("chart-x-select")
+            .small()
+            .focus_ring(false)
+            .title_prefix(if kind == ChartKind::Histogram {
+                "Column: "
+            } else {
+                "X: "
+            })
+            .placeholder("Column")
+            .disabled(self.x_options.is_empty())
+            .menu_width(px(220.))
+            .accessibility_label(if kind == ChartKind::Histogram {
+                "Histogram column"
+            } else {
+                "X axis column"
+            });
 
         h_flex()
             .id("result-chart-controls")
@@ -400,78 +542,89 @@ impl ResultChartView {
                     })),
             )
             .child(div().w(px(1.)).h_4().flex_shrink_0().bg(cx.theme().border))
-            .child(
-                Select::new(&self.x_select)
-                    .id("chart-x-select")
+            .child(if include_summary {
+                div().w_40().flex_shrink_0().child(x_picker.w_full())
+            } else {
+                div()
+                    .flex_1()
+                    .min_w(px(56.))
+                    .max_w(px(160.))
+                    .child(x_picker.w_full())
+            })
+            .when(show_y, |bar| {
+                let y_picker = Select::new(&self.y_select)
+                    .id("chart-y-select")
                     .small()
                     .focus_ring(false)
-                    .title_prefix(if kind == ChartKind::Histogram {
-                        "Column: "
-                    } else {
-                        "X: "
-                    })
+                    .title_prefix("Y: ")
                     .placeholder("Column")
-                    .disabled(self.x_options.is_empty())
-                    .w_40()
+                    .disabled(self.y_options.is_empty())
                     .menu_width(px(220.))
-                    .accessibility_label(if kind == ChartKind::Histogram {
-                        "Histogram column"
-                    } else {
-                        "X axis column"
-                    }),
-            )
-            .when(show_y, |bar| {
-                bar.child(
-                    Select::new(&self.y_select)
-                        .id("chart-y-select")
-                        .small()
-                        .focus_ring(false)
-                        .title_prefix("Y: ")
-                        .placeholder("Column")
-                        .disabled(self.y_options.is_empty())
-                        .w_40()
-                        .menu_width(px(220.))
-                        .accessibility_label("Y axis column"),
-                )
+                    .accessibility_label("Y axis column");
+                bar.child(if include_summary {
+                    div().w_40().flex_shrink_0().child(y_picker.w_full())
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w(px(56.))
+                        .max_w(px(160.))
+                        .child(y_picker.w_full())
+                })
             })
             .when(show_agg, |bar| {
-                bar.child(
-                    Select::new(&self.agg_select)
-                        .id("chart-agg-select")
-                        .small()
-                        .focus_ring(false)
-                        .w(rems(7.))
-                        .menu_width(px(140.))
-                        .accessibility_label("Aggregation"),
-                )
+                let agg_picker = Select::new(&self.agg_select)
+                    .id("chart-agg-select")
+                    .small()
+                    .focus_ring(false)
+                    .menu_width(px(140.))
+                    .accessibility_label("Aggregation");
+                bar.child(if include_summary {
+                    div().w(rems(7.)).flex_shrink_0().child(agg_picker.w_full())
+                } else {
+                    div()
+                        .flex_shrink_1()
+                        .min_w(px(54.))
+                        .w(rems(6.5))
+                        .max_w(rems(7.))
+                        .child(agg_picker.w_full())
+                })
             })
             .when(show_bins, |bar| {
-                bar.child(
-                    Select::new(&self.bins_select)
-                        .id("chart-bins-select")
-                        .small()
-                        .focus_ring(false)
+                let bins_picker = Select::new(&self.bins_select)
+                    .id("chart-bins-select")
+                    .small()
+                    .focus_ring(false)
+                    .menu_width(px(140.))
+                    .accessibility_label("Bin count");
+                bar.child(if include_summary {
+                    div()
                         .w(rems(7.))
-                        .menu_width(px(140.))
-                        .accessibility_label("Bin count"),
-                )
+                        .flex_shrink_0()
+                        .child(bins_picker.w_full())
+                } else {
+                    div()
+                        .flex_shrink_1()
+                        .min_w(px(54.))
+                        .w(rems(6.5))
+                        .max_w(rems(7.))
+                        .child(bins_picker.w_full())
+                })
             })
-            .child(div().flex_1().min_w_0())
-            .when(!summary.is_empty(), |bar| {
-                bar.child(
+            .when(include_summary && !summary.is_empty(), |bar| {
+                bar.child(div().flex_1().min_w_0()).child(
                     div()
                         .id("result-chart-summary")
                         .test_support()
                         .role(Role::Label)
-                        .flex_shrink_1()
-                        .min_w_0()
-                        .truncate()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .aria_label(summary.clone())
                         .child(summary),
                 )
             })
+            .into_any_element()
     }
 
     fn render_canvas(&self, cx: &App) -> AnyElement {
@@ -598,7 +751,7 @@ impl ResultChartView {
     }
 
     fn render_histogram(&self, series: &HistogramSeries, cx: &App) -> AnyElement {
-        let tick_margin = label_tick_margin(series.bins.len(), 8);
+        let tick_margin = label_tick_margin(series.bins.len(), 6);
         let bar_color = cx.theme().chart_2;
         let chart = BarChart::new(series.bins.clone())
             .id(("result-histogram-chart", self.result_id))
@@ -647,6 +800,90 @@ impl Render for ResultChartView {
                     .p_4()
                     .child(self.render_canvas(cx)),
             )
+    }
+}
+
+/// Chooses between the full chart controls bar (fixed-width pickers + summary)
+/// and a compact bar (flex-shrinking pickers without summary) using real
+/// measured intrinsic width so controls never clip at narrow pane widths.
+struct ChartControlsBar {
+    frame: AnyElement,
+    full: AnyElement,
+    compact: AnyElement,
+}
+
+impl IntoElement for ChartControlsBar {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for ChartControlsBar {
+    type RequestLayoutState = ();
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.frame.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let intrinsic = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let show_full = self.full.layout_as_root(intrinsic, window, cx).width <= bounds.size.width;
+        let row = if show_full {
+            &mut self.full
+        } else {
+            &mut self.compact
+        };
+        row.layout_as_root(
+            size(
+                AvailableSpace::Definite(bounds.size.width),
+                AvailableSpace::Definite(bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+        row.prepaint_at(bounds.origin, window, cx);
+        show_full
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        show_full: &mut bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let row = if *show_full {
+            &mut self.full
+        } else {
+            &mut self.compact
+        };
+        row.paint(window, cx);
     }
 }
 

@@ -5,8 +5,8 @@ use crate::support::trino_protocol::{Reply, Server, done};
 use crate::support::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    ClipboardItem, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    TestAppContext,
+    ClipboardItem, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, TestAppContext,
 };
 use qrow::{
     model::{SavedTab, Workspace},
@@ -87,8 +87,12 @@ fn cell_inspector_opens_from_toolbar_syncs_selection_and_steps_rows(cx: &mut Tes
     app.click(cx, "inspect-cell");
     app.wait_for(cx, "cell-inspector");
 
-    app.update(cx, |window, _| {
+    app.update(cx, |window, cx| {
         assert!(window.try_find("cell-inspector-content").is_some());
+        assert!(
+            gpui_kit::base::active_focus_trap(window, cx).is_none(),
+            "non-modal Cell Value Inspector must not trap keyboard focus"
+        );
         assert_eq!(
             label(window, "cell-inspector-format").as_deref(),
             Some("Text")
@@ -264,4 +268,185 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
     // Click empty string cell (row 1, col 2) -> empty string state.
     click_cell(&app, cx, 1, 2);
     app.wait_for(cx, "cell-inspector-empty-string");
+}
+
+#[gpui_kit::test]
+fn cell_inspector_allows_drag_selection_and_right_clicks_exact_cell_inside_selection(
+    cx: &mut TestAppContext,
+) {
+    let app = demo(cx);
+
+    // Open inspector on row 0, col 1.
+    click_cell(&app, cx, 0, 1);
+    app.click(cx, "inspect-cell");
+    app.wait_for(cx, "cell-inspector");
+
+    // Drag across (1, 1) -> (2, 2) while the non-modal inspector stays open,
+    // advancing time past the 16ms drag-scroll timer tick so a modal check
+    // would cancel the drag if broken.
+    let (start_pos, end_pos) = app.update(cx, |window, _| {
+        let start = find_in(window, ("row", 1usize), ("cell", 1usize))
+            .unwrap()
+            .bounds()
+            .center();
+        let end = find_in(window, ("row", 2usize), ("cell", 2usize))
+            .unwrap()
+            .bounds()
+            .center();
+        (start, end)
+    });
+    app.update(cx, |window, cx| {
+        window.activate_window();
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: start_pos,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        assert!(
+            window.captured_hitbox().is_some(),
+            "result drag must capture pointer while non-modal inspector is open"
+        );
+        window.render_frame(cx);
+    });
+    // Advance past two 16ms timer ticks before moving pointer.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(40));
+    cx.run_until_parked();
+    app.update(cx, |window, cx| {
+        assert!(
+            window.captured_hitbox().is_some(),
+            "non-modal inspector must not cancel an active grid drag on timer ticks"
+        );
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: end_pos,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: end_pos,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+    app.settle(cx);
+
+    // Copy the dragged 2x2 range to verify drag selection succeeded.
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.press(cx, "secondary-c");
+    app.settle(cx);
+    let range_copy = copied(cx).unwrap();
+    assert!(
+        range_copy.contains("LHR → JFK") && range_copy.contains("HEL → ARN"),
+        "expected 2x2 drag range while inspector is open, got: {range_copy:?}"
+    );
+
+    // Right-clicking (1, 1) inside the 2x2 selection (whose focus is (2, 2))
+    // must inspect (1, 1) ("LHR → JFK"), not (2, 2).
+    app.update(cx, |window, cx| {
+        let element = find_in(window, ("row", 1usize), ("cell", 1usize)).unwrap();
+        pointer_click(window, &element, MouseButton::Right, cx);
+    });
+    app.wait_for(cx, "popup-menu");
+    app.choose(cx, "popup-menu", "Inspect cell…");
+    app.settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.click(cx, "cell-inspector-copy");
+    app.settle(cx);
+    assert_eq!(copied(cx).as_deref(), Some("LHR → JFK"));
+}
+
+#[gpui_kit::test]
+fn cell_inspector_handles_tree_escape_tab_switch_and_workspace_switch(cx: &mut TestAppContext) {
+    let page = || {
+        Reply::page(json!({
+            "id": "q-lifecycle",
+            "columns": [{ "name": "city", "type": "varchar" }],
+            "data": [["Bangkok"], ["Helsinki"]],
+            "stats": { "state": "FINISHED" }
+        }))
+    };
+    let server = Server::new(false, vec![done(), page(), done(), page()]);
+    let profile_id = server.profile.id;
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(profile_id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![
+            SavedTab {
+                sql: "SELECT city FROM hubs".into(),
+                ..SavedTab::new(1, Some(profile_id))
+            },
+            SavedTab {
+                sql: "SELECT city FROM hubs".into(),
+                ..SavedTab::new(2, Some(profile_id))
+            },
+        ],
+        ..Workspace::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    qrow::storage::WorkspaceFile::acquire(dir.path().join("workspace.json"))
+        .unwrap()
+        .save(&workspace)
+        .unwrap();
+    let app = TestApp::launch_store(cx, dir, credentials);
+    app.click(cx, "run");
+    app.wait_until(cx, "tab 1 rows", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+
+    // Inspect a cell, then focus the catalog tree and press Escape.
+    double_click_cell(&app, cx, 0, 1);
+    app.wait_for(cx, "cell-inspector");
+    app.click(cx, connection_row(profile_id));
+    app.settle(cx);
+    app.press(cx, "escape");
+    app.wait_gone(cx, "cell-inspector");
+
+    // Re-open inspector, then switch to Query 2 (without selection) -> inspector
+    // syncs to "Cell unavailable" rather than leaking tab 1's cell.
+    double_click_cell(&app, cx, 0, 1);
+    app.wait_for(cx, "cell-inspector");
+    app.click_labelled(cx, "Query 2");
+    app.wait_for(cx, "cell-inspector-empty");
+
+    // Switch back to Query 1 (still has cell (0, 1) selected) -> restores value.
+    app.click_labelled(cx, "Query 1");
+    app.wait_for(cx, "cell-inspector-content");
+
+    // Closing Query 1 updates the inspector to "Cell unavailable".
+    app.press(cx, "secondary-w");
+    app.wait_for(cx, "cell-inspector-empty");
+
+    // Run a query on the remaining tab, inspect a cell, then switch workspace ->
+    // inspector closes completely.
+    app.click(cx, "run");
+    app.wait_until(cx, "tab 2 rows", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+    double_click_cell(&app, cx, 0, 1);
+    app.wait_for(cx, "cell-inspector-content");
+    app.click(cx, connection_row(profile_id));
+    app.settle(cx);
+    app.dispatch(cx, qrow::ui::NewWorkspace);
+    app.wait_for(cx, "workspace-name-input");
+    app.fill(cx, "workspace-name-input", "Second");
+    app.click(cx, "submit-workspace-name");
+    app.wait_gone(cx, "cell-inspector");
 }

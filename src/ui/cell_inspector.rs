@@ -20,7 +20,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Context, Entity, HighlightStyle, IntoElement, ListAlignment, ListState,
-    Render, Role, SharedString, Subscription, TestSupportExt as _, Window, div, list, px,
+    Render, Role, ScrollHandle, SharedString, Subscription, TestSupportExt as _, Window, div, list,
+    point, px, rems,
 };
 use std::{ops::Range, sync::Arc};
 use uuid::Uuid;
@@ -78,11 +79,18 @@ struct HighlightedContent {
     _selection_changes: Vec<Subscription>,
     highlighter: Option<SyntaxHighlighter>,
     theme: Option<Arc<HighlightTheme>>,
+    longest_line: SharedString,
 }
 
 impl HighlightedContent {
     fn new(text: &str, json_highlight: bool, cx: &mut Context<CellInspectorView>) -> Self {
         let normalized = text.replace("\r\n", "\n");
+        let longest_line: SharedString = normalized
+            .split('\n')
+            .max_by_key(|line| line.len())
+            .unwrap_or_default()
+            .to_owned()
+            .into();
         let highlighter = if json_highlight && normalized.len() <= MAX_HIGHLIGHT_BYTES {
             let mut hl = SyntaxHighlighter::new("json");
             hl.update(None, &Rope::from_str(&normalized), None);
@@ -123,6 +131,7 @@ impl HighlightedContent {
             _selection_changes: selection_changes,
             highlighter,
             theme: None,
+            longest_line,
         }
     }
 
@@ -158,14 +167,25 @@ pub(super) struct CellInspectorView {
     code_font: SharedString,
     content: Option<HighlightedContent>,
     list: ListState,
+    h_scroll: ScrollHandle,
+    max_line_width: Option<Pixels>,
     rem_size: Option<Pixels>,
+    /// Last observed table selection `(tab_id, result_id, selection)` so
+    /// inspecting a right-clicked cell inside a multi-cell/row selection stays
+    /// on that cell until the user changes selection in the table.
+    last_selection: Option<(Uuid, u64, results::Selection)>,
     /// Incremented whenever displayed content changes so `SelectableText` gets
     /// fresh IDs and does not reuse stale layout state.
     generation: u64,
 }
 
 impl CellInspectorView {
-    fn new(snapshot: CellSnapshot, code_font: SharedString, cx: &mut Context<Self>) -> Self {
+    fn new(
+        snapshot: CellSnapshot,
+        code_font: SharedString,
+        last_selection: Option<(Uuid, u64, results::Selection)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mode = if snapshot.formatted.has_formatted() {
             DisplayMode::Formatted
         } else {
@@ -180,7 +200,10 @@ impl CellInspectorView {
             code_font,
             content: None,
             list,
+            h_scroll: ScrollHandle::new(),
+            max_line_width: None,
             rem_size: None,
+            last_selection,
             generation: 0,
         };
         view.rebuild_content(cx);
@@ -219,6 +242,7 @@ impl CellInspectorView {
     fn set_code_font(&mut self, font: SharedString, cx: &mut Context<Self>) {
         if self.code_font != font {
             self.code_font = font;
+            self.max_line_width = None;
             self.list.remeasure();
             cx.notify();
         }
@@ -235,6 +259,7 @@ impl CellInspectorView {
 
     fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
         self.wrap = !self.wrap;
+        self.h_scroll.set_offset(point(px(0.), px(0.)));
         self.list.remeasure();
         cx.notify();
     }
@@ -264,6 +289,8 @@ impl CellInspectorView {
 
     fn rebuild_content(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.wrapping_add(1);
+        self.max_line_width = None;
+        self.h_scroll.set_offset(point(px(0.), px(0.)));
         let Some(snapshot) = self.snapshot.as_ref() else {
             self.content = None;
             self.list.reset(0);
@@ -341,7 +368,7 @@ impl CellInspectorView {
             .font_family(self.code_font.clone())
             .text_xs()
             .text_color(cx.theme().foreground)
-            .when(!self.wrap, |el| el.whitespace_nowrap().overflow_x_scroll())
+            .when(!self.wrap, |el| el.whitespace_nowrap())
             .child(selectable)
             .into_any_element()
     }
@@ -355,6 +382,7 @@ impl Render for CellInspectorView {
             .replace(rem_size)
             .is_some_and(|old| old != rem_size)
         {
+            self.max_line_width = None;
             self.list.remeasure();
         }
 
@@ -442,18 +470,63 @@ impl Render for CellInspectorView {
                 )
                 .into_any_element()
         } else {
+            let content_width = if !self.wrap {
+                Some(*self.max_line_width.get_or_insert_with(|| {
+                    let longest = self
+                        .content
+                        .as_ref()
+                        .map(|c| c.longest_line.clone())
+                        .unwrap_or_default();
+                    if longest.is_empty() {
+                        return px(0.);
+                    }
+                    let font_size = rems(0.75).to_pixels(rem_size);
+                    let mut style = window.text_style();
+                    style.font_family = self.code_font.clone();
+                    let measured = if longest.len() <= 2048 {
+                        let run = style.to_run(longest.len());
+                        window
+                            .text_system()
+                            .shape_line(longest, font_size, &[run], None)
+                            .width
+                    } else {
+                        let sample: SharedString = "0".repeat(64).into();
+                        let run = style.to_run(sample.len());
+                        let sample_width = window
+                            .text_system()
+                            .shape_line(sample, font_size, &[run], None)
+                            .width;
+                        let char_count = longest.chars().count() as f32;
+                        sample_width * (char_count / 64.0) * 1.05
+                    };
+                    measured + px(40.)
+                }))
+            } else {
+                None
+            };
             let rows = list(
                 self.list.clone(),
                 cx.processor(|this, position, _, cx| {
                     div()
                         .w_full()
                         .min_w_0()
-                        .pr_3()
+                        .when(this.wrap, |el| el.pr_3())
                         .child(this.render_chunk(position, cx))
                         .into_any_element()
                 }),
             )
             .size_full();
+            let scroller = if let Some(width) = content_width {
+                div()
+                    .id("cell-inspector-hscroll")
+                    .size_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.h_scroll)
+                    .child(div().min_w_full().w(width).h_full().child(rows))
+                    .into_any_element()
+            } else {
+                rows.into_any_element()
+            };
             div()
                 .id("cell-inspector-content")
                 .test_support()
@@ -467,8 +540,9 @@ impl Render for CellInspectorView {
                 .border_color(cx.theme().border)
                 .bg(cx.theme().secondary.opacity(0.35))
                 .overflow_hidden()
-                .child(rows)
+                .child(scroller)
                 .vertical_scrollbar(&self.list)
+                .when(!self.wrap, |el| el.horizontal_scrollbar(&self.h_scroll))
                 .into_any_element()
         };
 
@@ -613,6 +687,32 @@ impl Qrow {
         self.open_cell_inspector(target, window, cx);
     }
 
+    /// Open the Cell Value Inspector for the cell hit by the table context menu,
+    /// falling back to the focused cell when the menu was opened on a row gutter.
+    pub(super) fn inspect_menu_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notify_unavailable("inspect_cell", window, cx) {
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        let result = tab.shown_result();
+        let coords = result.table.update(cx, |state, _| {
+            let data = state.delegate_mut();
+            data.menu_cell
+                .take()
+                .or_else(|| data.selection.map(|s| s.focus))
+        });
+        let Some((row, column)) = coords else {
+            return;
+        };
+        let target = CellTarget {
+            tab_id: tab.saved.id,
+            result_id: result.id,
+            row,
+            column,
+        };
+        self.open_cell_inspector(target, window, cx);
+    }
+
     /// Open (or update) the Cell Value Inspector sheet for `target`.
     pub(super) fn open_cell_inspector(
         &mut self,
@@ -623,16 +723,18 @@ impl Qrow {
         let Some(snapshot) = self.cell_snapshot(target, cx) else {
             return;
         };
+        let active_selection = self.active_table_selection(cx);
         let code_font: SharedString = self.settings.editor_font_family.clone().into();
         if let Some(view) = self.cell_inspector.clone() {
             view.update(cx, |view, cx| {
+                view.last_selection = active_selection;
                 view.set_code_font(code_font, cx);
                 view.set_snapshot(Some(snapshot), cx);
             });
             cx.notify();
             return;
         }
-        let view = cx.new(|cx| CellInspectorView::new(snapshot, code_font, cx));
+        let view = cx.new(|cx| CellInspectorView::new(snapshot, code_font, active_selection, cx));
         self.cell_inspector = Some(view.clone());
         // Opening the cell inspector replaces any open dbt details sheet so
         // sheet state stays unambiguous.
@@ -805,12 +907,30 @@ impl Qrow {
             results::scroll_to_cell(state, (target.row, target.column), cx);
             cx.notify();
         });
+        let active_selection = self.active_table_selection(cx);
         if let Some(snapshot) = self.cell_snapshot(target, cx)
             && let Some(view) = self.cell_inspector.clone()
         {
-            view.update(cx, |view, cx| view.set_snapshot(Some(snapshot), cx));
+            view.update(cx, |view, cx| {
+                view.last_selection = active_selection;
+                view.set_snapshot(Some(snapshot), cx);
+            });
         }
         cx.notify();
+    }
+
+    fn active_table_selection(&self, cx: &App) -> Option<(Uuid, u64, results::Selection)> {
+        let tab = self.tabs.get(self.active)?;
+        let result = tab.shown_result();
+        if tab.panel.selected != Panel::Results || result.chart_open {
+            return None;
+        }
+        result
+            .table
+            .read(cx)
+            .delegate()
+            .selection
+            .map(|sel| (tab.saved.id, result.id, sel))
     }
 
     /// Keep an open Cell Value Inspector synchronized with the active result
@@ -822,29 +942,38 @@ impl Qrow {
         let code_font: SharedString = self.settings.editor_font_family.clone().into();
         let tab = &self.tabs[self.active];
         let result = tab.shown_result();
-        let selection_target = if tab.panel.selected == Panel::Results && !result.chart_open {
-            result
-                .table
-                .read(cx)
-                .delegate()
-                .selection
-                .map(|s| CellTarget {
-                    tab_id: tab.saved.id,
-                    result_id: result.id,
-                    row: s.focus.0,
-                    column: s.focus.1,
-                })
-        } else {
-            None
+        let active_tab_id = tab.saved.id;
+        let active_result_id = result.id;
+        let active_selection = self.active_table_selection(cx);
+        let (last_selection, current_target) = {
+            let inspector = view.read(cx);
+            (
+                inspector.last_selection,
+                inspector.snapshot.as_ref().map(|s| s.target),
+            )
         };
-        let target = selection_target.or_else(|| {
-            view.read(cx)
-                .snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.target)
-        });
+        let target = if active_selection != last_selection {
+            if let Some((tab_id, result_id, sel)) = active_selection {
+                Some(CellTarget {
+                    tab_id,
+                    result_id,
+                    row: sel.focus.0,
+                    column: sel.focus.1,
+                })
+            } else {
+                // Keep inspecting the existing cell only when it belongs to the
+                // active tab and result (e.g. toggling Chart or Logs on the same
+                // result); switching to a different tab without a selection
+                // shows the unavailable state.
+                current_target
+                    .filter(|t| t.tab_id == active_tab_id && t.result_id == active_result_id)
+            }
+        } else {
+            current_target.filter(|t| t.tab_id == active_tab_id && t.result_id == active_result_id)
+        };
         let snapshot = target.and_then(|target| self.cell_snapshot(target, cx));
         view.update(cx, |view, cx| {
+            view.last_selection = active_selection;
             view.set_code_font(code_font, cx);
             view.set_snapshot(snapshot, cx);
         });
@@ -882,28 +1011,49 @@ impl Qrow {
     }
 }
 
-/// Split `text` into byte ranges of at most [`CHUNK_LINES`] lines and
-/// [`MAX_CHUNK_BYTES`] bytes on valid UTF-8 boundaries.
+/// Split `text` into byte ranges on newline boundaries only (never mid-line)
+/// so virtualized chunks preserve exact lines and cross-chunk keyboard copy
+/// never inserts spurious newlines.
 fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut lines = 0;
+    let mut last_newline: Option<usize> = None;
+
     for (position, ch) in text.char_indices() {
-        if ch == '\n' {
-            lines += 1;
-            if lines == CHUNK_LINES || position.saturating_sub(start) >= MAX_CHUNK_BYTES {
-                ranges.push(start..position);
-                start = position + 1;
-                lines = 0;
-            }
-        } else if position.saturating_sub(start) >= MAX_CHUNK_BYTES {
-            ranges.push(start..position);
-            start = position;
+        if ch != '\n' {
+            continue;
+        }
+        if lines > 0
+            && position.saturating_sub(start) > MAX_CHUNK_BYTES
+            && let Some(prev_nl) = last_newline
+        {
+            ranges.push(start..prev_nl);
+            start = prev_nl + 1;
             lines = 0;
+        }
+        lines += 1;
+        last_newline = Some(position);
+        if lines == CHUNK_LINES || position.saturating_sub(start) >= MAX_CHUNK_BYTES {
+            ranges.push(start..position);
+            start = position + 1;
+            lines = 0;
+            last_newline = None;
         }
     }
     if start < text.len() {
-        ranges.push(start..text.len());
+        if lines > 0
+            && text.len().saturating_sub(start) > MAX_CHUNK_BYTES
+            && let Some(prev_nl) = last_newline
+        {
+            ranges.push(start..prev_nl);
+            start = prev_nl + 1;
+        }
+        if start < text.len() {
+            ranges.push(start..text.len());
+        }
+    } else if start == text.len() && !ranges.is_empty() && text.ends_with('\n') {
+        ranges.push(text.len()..text.len());
     }
     ranges
 }
@@ -920,4 +1070,44 @@ fn relative_highlights(
             (start < end).then(|| (start - range.start..end - range.start, style))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_CHUNK_BYTES, chunk_ranges};
+
+    #[test]
+    fn chunk_ranges_never_split_mid_line_and_round_trip() {
+        let long_line = "x".repeat(MAX_CHUNK_BYTES * 2 + 17);
+        let ranges = chunk_ranges(&long_line);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&long_line[ranges[0].clone()], long_line);
+
+        let mixed = format!("head\n{long_line}\ntail");
+        let mixed_ranges = chunk_ranges(&mixed);
+        let joined: String = mixed_ranges
+            .iter()
+            .map(|r| &mixed[r.clone()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(joined, mixed);
+        assert!(
+            mixed_ranges
+                .iter()
+                .any(|r| &mixed[r.clone()] == long_line.as_str())
+        );
+
+        let many_lines = (0..65)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let many_ranges = chunk_ranges(&many_lines);
+        assert_eq!(many_ranges.len(), 3);
+        let rejoined: String = many_ranges
+            .iter()
+            .map(|r| &many_lines[r.clone()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rejoined, many_lines);
+    }
 }

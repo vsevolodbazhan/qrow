@@ -3,8 +3,8 @@
 //! and graceful empty states.
 use crate::support::trino_protocol::{Reply, Server, done};
 use crate::support::*;
-use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt;
+use gpui_kit::{TestAppContext, px, size};
 use qrow::{
     model::{SavedTab, Workspace},
     storage::Credentials,
@@ -149,4 +149,218 @@ fn result_chart_handles_categorical_only_results_and_empty_chart_states(cx: &mut
     // Switching back to Bar restores the chart.
     app.click(cx, "chart-kind-bar");
     app.wait_for(cx, "result-chart-bar");
+}
+
+#[gpui_kit::test]
+fn result_chart_preserves_settings_on_rerun_and_detects_iso_temporal_strings(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            // Run 1: ISO date strings + numeric column -> should auto-detect Line.
+            Reply::page(json!({
+                "id": "q-rerun-1",
+                "columns": [
+                    { "name": "day", "type": "varchar" },
+                    { "name": "fare", "type": "double" }
+                ],
+                "data": [
+                    ["2026-01-01", 100.0],
+                    ["2026-01-02", 200.0],
+                    ["2026-01-03", 300.0]
+                ],
+                "stats": { "state": "FINISHED" }
+            })),
+            // Run 2 (same schema): must preserve user's Histogram + 30 bins choice.
+            Reply::page(json!({
+                "id": "q-rerun-2",
+                "columns": [
+                    { "name": "day", "type": "varchar" },
+                    { "name": "fare", "type": "double" }
+                ],
+                "data": [
+                    ["2026-01-01", 120.0],
+                    ["2026-01-02", 240.0],
+                    ["2026-01-03", 360.0],
+                    ["2026-01-04", 480.0]
+                ],
+                "stats": { "state": "FINISHED" }
+            })),
+            // Run 3 (different schema with ISO date strings): Event::Columns arrives
+            // before rows; once rows arrive, auto-detection must pick Line.
+            Reply::page(json!({
+                "id": "q-rerun-3",
+                "columns": [
+                    { "name": "event_day", "type": "varchar" },
+                    { "name": "metric", "type": "double" }
+                ],
+                "data": [
+                    ["2026-02-01", 10.0],
+                    ["2026-02-02", 20.0]
+                ],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![SavedTab {
+            sql: "SELECT day, fare FROM trips".into(),
+            ..SavedTab::new(1, Some(server.profile.id))
+        }],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_with(cx, workspace, credentials);
+
+    // Run 1 -> open chart -> ISO date string column auto-detects Line.
+    app.click(cx, "run");
+    app.wait_until(cx, "run 1 rows", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-line");
+
+    // Customize to Histogram with 30 bins.
+    app.click(cx, "chart-kind-histogram");
+    app.wait_for(cx, "result-chart-histogram");
+    app.select(cx, "chart-bins-select", "30 bins");
+    app.wait_until(
+        cx,
+        "30 bins summary",
+        Duration::from_secs(5),
+        |window, _| {
+            label(window, "result-chart-summary")
+                .unwrap_or_default()
+                .contains("30 bins")
+        },
+    );
+
+    // Run 2 (same schema): Histogram and 30 bins must survive clear() -> Columns -> Rows.
+    app.click(cx, "run");
+    app.wait_until(
+        cx,
+        "run 2 histogram preserved",
+        Duration::from_secs(10),
+        |window, _| {
+            window.try_find("result-chart-histogram").is_some()
+                && label(window, "result-chart-summary")
+                    .unwrap_or_default()
+                    .contains("4 values · 30 bins")
+        },
+    );
+
+    // Run 3 (new schema with ISO date strings): auto-detection runs once rows arrive -> Line.
+    app.click(cx, "run");
+    app.wait_for(cx, "result-chart-line");
+}
+
+fn select_prefixed(app: &TestApp, cx: &mut TestAppContext, id: &str, query: &str, expected: &str) {
+    app.update(cx, |window, cx| {
+        window.within(id.to_owned()).click("input", cx);
+    });
+    app.settle(cx);
+    app.update(cx, |window, cx| window.input(query, cx));
+    app.settle(cx);
+    app.press(cx, "enter");
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            value(window, id.to_owned()).as_deref(),
+            Some(expected),
+            "expected {id} to show {expected:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn result_chart_handles_duplicate_column_names_row_count_and_narrow_overflow(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "q-dup",
+                "columns": [
+                    { "name": "grp", "type": "varchar" },
+                    { "name": "grp", "type": "varchar" },
+                    { "name": "Row count", "type": "double" }
+                ],
+                "data": [
+                    ["east", "alpha", 10.0],
+                    ["west", "beta", 25.0]
+                ],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![SavedTab {
+            sql: "SELECT grp, grp, row_count AS \"Row count\" FROM stats".into(),
+            ..SavedTab::new(1, Some(server.profile.id))
+        }],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.click(cx, "run");
+    app.wait_until(
+        cx,
+        "duplicate schema rows",
+        Duration::from_secs(10),
+        |window, _| cell(window, 0, 1).is_some(),
+    );
+
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-bar");
+
+    // Duplicate column names are disambiguated in X picker and selectable independently.
+    select_prefixed(&app, cx, "chart-x-select", "grp (#2)", "X: grp (#2)");
+    // Synthetic "Row count" hides the aggregation picker; the SQL column named
+    // "Row count" keeps it visible.
+    select_prefixed(&app, cx, "chart-y-select", "Row count", "Y: Row count");
+    app.wait_gone(cx, "chart-agg-select");
+    select_prefixed(
+        &app,
+        cx,
+        "chart-y-select",
+        "Row count (column)",
+        "Y: Row count (column)",
+    );
+    app.wait_for(cx, "chart-agg-select");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("result-chart-bar").is_some());
+    });
+
+    // Narrow window: chart controls hide summary cleanly while keeping X/Y/Agg inside bounds.
+    cx.simulate_window_resize(app.window, size(px(620.), px(650.)));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        let bar = window.find("result-chart-controls").bounds();
+        let x_sel = window.find("chart-x-select").bounds();
+        let y_sel = window.find("chart-y-select").bounds();
+        let agg_sel = window.find("chart-agg-select").bounds();
+        assert!(x_sel.right() <= bar.right() + px(1.));
+        assert!(y_sel.right() <= bar.right() + px(1.));
+        assert!(agg_sel.right() <= bar.right() + px(1.));
+        assert!(window.try_find("result-chart-summary").is_none());
+    });
+
+    // Switch back to table view at a very narrow width -> overflow menu exposes actions.
+    app.click(cx, "toggle-chart");
+    app.wait_gone(cx, "result-chart-view");
+    cx.simulate_window_resize(app.window, size(px(460.), px(650.)));
+    app.settle(cx);
+    app.wait_for(cx, "result-more-actions");
+    app.click(cx, "result-more-actions");
+    app.wait_for(cx, "popup-menu");
+    app.choose(cx, "popup-menu", "Show chart");
+    app.wait_for(cx, "result-chart-view");
 }

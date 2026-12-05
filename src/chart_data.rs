@@ -3,7 +3,7 @@
 
 use crate::export::Rows;
 use crate::model::Column;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Maximum plotted points in a line chart before uniform downsampling applies.
 pub const MAX_LINE_POINTS: usize = 500;
@@ -461,10 +461,7 @@ pub struct ScatterSeries {
 #[derive(Clone, Debug)]
 pub struct HistogramBin {
     pub label: String,
-    pub range_label: String,
     pub count: usize,
-    pub lo: f64,
-    pub hi: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -710,9 +707,17 @@ fn build_line(
         .into_iter()
         .filter_map(|key| {
             let acc = groups.get(&key)?;
+            // When every X value is unique, plot the raw Y value directly so
+            // switching from a Count-aggregated Bar chart does not silently
+            // plot a flat line of `1` while the aggregation picker is hidden.
+            let value = if had_duplicates {
+                acc.finish(config.aggregation)
+            } else {
+                acc.sum
+            };
             Some(LinePoint {
                 label: shorten_label(&key),
-                value: acc.finish(config.aggregation),
+                value,
             })
         })
         .collect();
@@ -724,6 +729,10 @@ fn build_line(
     } else {
         None
     };
+
+    // ScalePoint::tick matches by label string, so disambiguate shortened
+    // labels (e.g. microsecond timestamps sharing a 24-character prefix).
+    disambiguate_labels(points.iter_mut().map(|p| &mut p.label));
 
     // GPUI Kit's LineChart chains 0.0 into its Y ScaleLinear domain, so mirror
     // that exact range for our left Y-axis labels.
@@ -751,22 +760,41 @@ fn build_line(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CategoryKey {
+    Null,
+    Empty,
+    Value(String),
+}
+
+impl CategoryKey {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Null => "NULL".to_owned(),
+            Self::Empty => "(empty)".to_owned(),
+            Self::Value(s) if s.trim().is_empty() => "(whitespace)".to_owned(),
+            Self::Value(s) => shorten_label(s),
+        }
+    }
+}
+
 fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartDataset {
     let Some(x_col) = config.x_column.filter(|&c| c < columns.len()) else {
         return ChartDataset::Empty(EmptyReason::NoPlottableValues);
     };
     let y_col = config.y_column.filter(|&c| c < columns.len());
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, Accumulator> = HashMap::new();
+    let mut order: Vec<CategoryKey> = Vec::new();
+    let mut groups: HashMap<CategoryKey, Accumulator> = HashMap::new();
     let mut null_rows = 0usize;
 
     for row_ix in 0..rows.len() {
         let Some(row) = rows.get(row_ix) else {
             continue;
         };
-        let label = match row.get(x_col).and_then(|c| c.as_deref()) {
-            Some(s) if !s.trim().is_empty() => s.trim().to_owned(),
-            _ => "NULL".to_owned(),
+        let key = match row.get(x_col).and_then(|c| c.as_deref()) {
+            None => CategoryKey::Null,
+            Some("") => CategoryKey::Empty,
+            Some(s) => CategoryKey::Value(s.to_owned()),
         };
         let val = match y_col {
             Some(col) if config.aggregation != Aggregation::Count => {
@@ -792,11 +820,11 @@ fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartData
             }
             None => 1.0,
         };
-        match groups.get_mut(&label) {
+        match groups.get_mut(&key) {
             Some(acc) => acc.push(val),
             None => {
-                order.push(label.clone());
-                groups.insert(label, Accumulator::new(val));
+                order.push(key.clone());
+                groups.insert(key, Accumulator::new(val));
             }
         }
     }
@@ -814,10 +842,10 @@ fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartData
 
     let mut bars: Vec<BarDatum> = order
         .into_iter()
-        .filter_map(|label| {
-            let acc = groups.get(&label)?;
+        .filter_map(|key| {
+            let acc = groups.get(&key)?;
             Some(BarDatum {
-                label: shorten_label(&label),
+                label: key.display_label(),
                 value: acc.finish(agg),
             })
         })
@@ -974,13 +1002,9 @@ fn build_histogram(
 
     let valid_rows = values.len();
     let bins = if (max - min).abs() < f64::EPSILON {
-        let label = format_compact_number(min);
         vec![HistogramBin {
-            label: label.clone(),
-            range_label: label,
+            label: format_compact_number(min),
             count: valid_rows,
-            lo: min,
-            hi: max,
         }]
     } else {
         let bin_count = match config.bins {
@@ -1001,15 +1025,14 @@ fn build_histogram(
                 } else {
                     min + width * (i + 1) as f64
                 };
-                let label = format_compact_number(lo);
-                let range_label =
-                    format!("{} – {}", format_exact_number(lo), format_exact_number(hi));
+                let label = format!(
+                    "{}–{}",
+                    format_compact_number(lo),
+                    format_compact_number(hi)
+                );
                 HistogramBin {
                     label,
-                    range_label,
                     count: counts[i],
-                    lo,
-                    hi,
                 }
             })
             .collect()
@@ -1075,13 +1098,22 @@ fn shorten_label(label: &str) -> String {
 }
 
 fn disambiguate_labels<'a>(labels: impl Iterator<Item = &'a mut String>) {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for label in labels {
-        let count = seen.entry(label.clone()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            label.push_str(&format!(" ({})", *count));
+        let base = label.clone();
+        if used.insert(base.clone()) {
+            counts.entry(base).or_insert(1);
+            continue;
         }
+        let mut n = counts.get(&base).copied().unwrap_or(1) + 1;
+        let mut candidate = format!("{base} ({n})");
+        while !used.insert(candidate.clone()) {
+            n += 1;
+            candidate = format!("{base} ({n})");
+        }
+        counts.insert(base, n);
+        *label = candidate;
     }
 }
 
@@ -1328,5 +1360,75 @@ mod tests {
         assert_eq!(format_compact_number(12_500.0), "12.5k");
         assert_eq!(format_compact_number(2_000_000.0), "2M");
         assert_eq!(format_compact_number(-1_500_000_000.0), "-1.5B");
+    }
+
+    #[test]
+    fn line_disambiguates_long_timestamps_and_plots_raw_values_without_duplicates() {
+        let columns = cols(&[("ts", "TIMESTAMP"), ("val", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("2026-12-05 10:00:00.123401"), Some("42")],
+            vec![Some("2026-12-05 10:00:00.123499"), Some("99")],
+        ]);
+        let mut cfg = ChartConfig::auto_detect(&columns, &rows);
+        // Simulate switching from a Count-aggregated Bar chart to a unique-X Line chart.
+        cfg.aggregation = Aggregation::Count;
+        let ChartDataset::Line(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected line");
+        };
+        assert!(!series.aggregated);
+        assert_eq!(series.y_label, "val");
+        assert_eq!(series.points.len(), 2);
+        assert_ne!(series.points[0].label, series.points[1].label);
+        assert_eq!(series.points[0].value, 42.0);
+        assert_eq!(series.points[1].value, 99.0);
+    }
+
+    #[test]
+    fn bar_separates_null_empty_whitespace_and_literal_null_categories() {
+        let columns = cols(&[("k", "STRING")]);
+        let rows = make_rows(vec![
+            vec![None],
+            vec![Some("")],
+            vec![Some("   ")],
+            vec![Some("NULL")],
+            vec![Some("A")],
+            vec![Some(" A")],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected bar");
+        };
+        assert_eq!(series.bars.len(), 6);
+        let labels: HashSet<&str> = series.bars.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels.len(), 6);
+        assert!(labels.contains("NULL"));
+        assert!(labels.contains("(empty)"));
+        assert!(labels.contains("(whitespace)"));
+        assert!(labels.contains("NULL (2)"));
+    }
+
+    #[test]
+    fn histogram_bin_labels_include_range() {
+        let columns = cols(&[("v", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("0")],
+            vec![Some("50")],
+            vec![Some("100")],
+            vec![Some("150")],
+            vec![Some("200")],
+        ]);
+        let cfg = ChartConfig {
+            kind: ChartKind::Histogram,
+            x_column: Some(0),
+            y_column: None,
+            aggregation: Aggregation::Count,
+            bins: BinCount::Fixed(10),
+        };
+        let ChartDataset::Histogram(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(series.bins.len(), 10);
+        assert_eq!(series.bins[0].label, "0–20");
+        assert_eq!(series.bins[9].label, "180–200");
     }
 }

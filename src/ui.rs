@@ -113,6 +113,7 @@ actions!(
         TransposeResult,
         ToggleChart,
         InspectCell,
+        InspectMenuCell,
         ToggleActivity,
         OpenAbout,
         OpenSettings,
@@ -3003,6 +3004,7 @@ impl Qrow {
                 .update(cx, |view, _| view.return_focus_to(focus));
         }
         self.show_tab_conversation(window, cx);
+        self.sync_cell_inspector(cx);
         self.changed(cx);
     }
     fn active_profile(&self) -> Option<Uuid> {

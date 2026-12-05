@@ -50,7 +50,7 @@ pub struct Sheet {
     footer: Option<AnyElement>,
     style: StyleRefinement,
     children: Vec<AnyElement>,
-    overlay: bool,
+    pub(crate) overlay: bool,
     overlay_closable: bool,
     margin_bottom: Pixels,
 }
