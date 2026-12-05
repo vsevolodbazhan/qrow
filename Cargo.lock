@@ -5553,7 +5553,7 @@ dependencies = [
 
 [[package]]
 name = "qrow"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -5610,18 +5610,18 @@ dependencies = [
 
 [[package]]
 name = "qrow-build-info"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "qrow-test-support"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "qrow-thrift"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "thrift",
 ]
