@@ -1041,13 +1041,14 @@ impl Qrow {
             .iter()
             .copied()
             .find(|action| *action == SignInAction::Cancel);
+        // The slot ends at the edge of the list, like the status slots of the
+        // Connections tree, so the dot is under the last header action.
         let slot = div()
             .flex_shrink_0()
-            .min_w(slot_width)
+            .w(slot_width)
             .flex()
             .items_center()
-            .justify_center()
-            .pr_1();
+            .justify_center();
         let indicator = if account.working {
             slot.child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
         } else if account.attention {
@@ -1083,6 +1084,7 @@ impl Qrow {
             .flex_1()
             .min_w_0()
             .px_2()
+            .when(primary.is_none(), |el| el.pr_0())
             .accessibility_label(accessibility_label)
             .child(
                 h_flex()
