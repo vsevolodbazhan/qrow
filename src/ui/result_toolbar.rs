@@ -12,6 +12,7 @@ pub(super) struct ResultSummary {
     loaded: usize,
     columns: usize,
     elapsed: Option<String>,
+    chart_open: bool,
 }
 
 impl ResultSummary {
@@ -34,31 +35,37 @@ impl ResultSummary {
             elapsed: result
                 .elapsed
                 .map(|elapsed| format!("{:.2} s", elapsed.as_secs_f64())),
+            chart_open: result.chart_open,
         }
     }
 
-    fn tags(&self, range_only: bool, cx: &App) -> impl IntoElement {
+    fn tags(&self, compact: bool, cx: &App) -> impl IntoElement {
+        let loaded_label = format!("{} loaded", crate::logs::group_digits(self.loaded));
         h_flex()
             .id("result-count")
             .test_support()
             .flex_shrink_0()
             .gap_2()
-            .child(Self::tag(
-                "result-range",
-                &self.range,
-                &self.range,
-                VISIBLE_ROWS,
-                cx,
-            ))
-            .when(!range_only, |row| {
+            .when(!self.chart_open, |row| {
+                row.child(Self::tag(
+                    "result-range",
+                    &self.range,
+                    &self.range,
+                    VISIBLE_ROWS,
+                    cx,
+                ))
+            })
+            .when(!compact || self.chart_open, |row| {
                 row.child(Self::tag(
                     "result-loaded",
-                    &format!("{} loaded", crate::logs::group_digits(self.loaded)),
-                    &format!("{} loaded", crate::logs::group_digits(self.loaded)),
+                    &loaded_label,
+                    &loaded_label,
                     LOADED_ROWS,
                     cx,
                 ))
-                .child(Self::tag(
+            })
+            .when(!compact, |row| {
+                row.child(Self::tag(
                     "result-columns",
                     &self.columns_label(),
                     &self.columns_label(),
@@ -124,13 +131,16 @@ impl ResultSummary {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Result Details"),
             )
+            .when(!self.chart_open, |column| {
+                column.child(Self::detail(
+                    "result-detail-range",
+                    VISIBLE_ROWS,
+                    self.range.strip_prefix("Rows ").unwrap_or("0").to_owned(),
+                    cx,
+                ))
+            })
             .children(
                 [
-                    (
-                        "result-detail-range",
-                        VISIBLE_ROWS,
-                        self.range.strip_prefix("Rows ").unwrap_or("0").to_owned(),
-                    ),
                     (
                         "result-detail-loaded",
                         LOADED_ROWS,

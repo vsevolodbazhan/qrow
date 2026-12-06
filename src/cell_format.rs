@@ -148,11 +148,11 @@ impl FormattedCell {
             TypeHint::Json | TypeHint::Other => looks_like_nested_literal(trimmed),
         };
         if let Some(kind) = nested_kind {
-            let allow_equals_kv = matches!(
+            let allow_kv = matches!(
                 kind,
                 NestedKind::Struct | NestedKind::Map | NestedKind::Nested
             );
-            if let Some(pretty) = pretty_nested_inner(trimmed, allow_equals_kv) {
+            if let Some(pretty) = pretty_nested_inner(trimmed, allow_kv) {
                 return Self {
                     format: DetectedFormat::Nested(kind),
                     raw: raw.to_owned(),
@@ -480,7 +480,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
     pretty_nested_inner(input, true)
 }
 
-fn pretty_nested_inner(input: &str, allow_equals_kv: bool) -> Option<String> {
+fn pretty_nested_inner(input: &str, allow_kv: bool) -> Option<String> {
     let trimmed = input.trim();
     let first = trimmed.chars().next()?;
     if !matches!(first, '{' | '[' | '(') {
@@ -578,7 +578,7 @@ fn pretty_nested_inner(input: &str, allow_equals_kv: bool) -> Option<String> {
                 }
                 at_token_start = true;
             }
-            '=' if allow_equals_kv
+            '=' if allow_kv
                 && stack
                     .last()
                     .is_some_and(|&(open, _, has_kv)| open == '{' && !has_kv) =>
@@ -605,9 +605,10 @@ fn pretty_nested_inner(input: &str, allow_equals_kv: bool) -> Option<String> {
                     at_token_start = false;
                 }
             }
-            '-' if stack
-                .last()
-                .is_some_and(|&(open, _, has_kv)| open == '{' && !has_kv)
+            '-' if allow_kv
+                && stack
+                    .last()
+                    .is_some_and(|&(open, _, has_kv)| open == '{' && !has_kv)
                 && chars.peek() == Some(&'>') =>
             {
                 chars.next();
@@ -856,6 +857,16 @@ mod tests {
         assert_eq!(
             pg_oid_array.formatted.as_deref().unwrap(),
             "{\n  a=b,\n  c\n}"
+        );
+
+        let pg_arrow_array = FormattedCell::new(Some("{a->b,c}"), "_text");
+        assert_eq!(
+            pg_arrow_array.format,
+            DetectedFormat::Nested(NestedKind::Array)
+        );
+        assert_eq!(
+            pg_arrow_array.formatted.as_deref().unwrap(),
+            "{\n  a->b,\n  c\n}"
         );
 
         let untyped_url = FormattedCell::new(Some("{https://x?a=b,https://y?c=d}"), "STRING");

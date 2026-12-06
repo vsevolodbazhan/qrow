@@ -487,11 +487,14 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
             label(window, "result-chart-summary").as_deref(),
             Some("2 values · 1 bin")
         );
+        // Chart mode hides the table page range and shows the loaded row count.
+        assert!(window.try_find("result-range").is_none());
+        assert_eq!(label(window, "result-loaded").as_deref(), Some("2 loaded"));
     });
 
     // Pin Result 1 (Chart open), run Result 2 (Table view), focus Result 2's
     // table, then step with NextResultTab -> Result 1's chart receives focus
-    // and stepping again returns to Result 2's table.
+    // directly, and toggling between Table and Chart preserves keyboard focus.
     app.click(cx, "pin-result");
     app.settle(cx);
     app.click(cx, "run");
@@ -503,8 +506,17 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
     app.settle(cx);
     app.dispatch(cx, qrow::ui::NextResultTab);
     app.wait_for(cx, "result-chart-view");
-    // Because Chart received focus (not the hidden table), dispatching
-    // NextResultTab again from the focused Chart returns to Result 2's table.
+    app.update(cx, |window, _| {
+        assert_eq!(window.find("result-chart-view").focused(), Some(true));
+    });
+    // Toggling from a focused Chart to Table and back to Chart preserves focus.
+    app.dispatch(cx, qrow::ui::ToggleChart);
+    app.wait_gone(cx, "result-chart-view");
+    app.dispatch(cx, qrow::ui::ToggleChart);
+    app.wait_for(cx, "result-chart-view");
+    app.update(cx, |window, _| {
+        assert_eq!(window.find("result-chart-view").focused(), Some(true));
+    });
     app.dispatch(cx, qrow::ui::NextResultTab);
     app.wait_gone(cx, "result-chart-view");
 }

@@ -83,10 +83,13 @@ Qrow changes these files:
   Value Inspector end above the status bar. When `Sheet::overlay(false)` is set,
   `Sheet` omits its full-window `.occlude()` backdrop so pointer clicks reach
   the workspace behind a non-modal side sheet (for example selecting another
-  cell while the Cell Value Inspector is open). `WindowExt::has_modal_sheet`
-  reports whether an active sheet has an overlay so background drag selection
-  keeps working while a non-modal sheet is open. Qrow's `cell_inspector` UI
-  tests verify live cell selection and drag selection behind the open sheet.
+  cell while the Cell Value Inspector is open). `Sheet::close_label` sets the
+  accessibility label and tooltip of the sheet's close button (defaulting to
+  `"Close"` so every sheet close button has an accessible name).
+  `WindowExt::has_modal_sheet` reports whether an active sheet has an overlay
+  so background drag selection keeps working while a non-modal sheet is open.
+  Qrow's `cell_inspector` UI tests verify live cell selection, drag selection
+  behind the open sheet, and accessible close button labeling.
 - `src/table/state.rs`: when the rows overflow the body, each row and the
   header end with room for the vertical scrollbar after their cells, so it
   covers no text, while row backgrounds, stripes, the selection tint, and

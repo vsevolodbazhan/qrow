@@ -357,6 +357,7 @@ impl CellInspectorView {
             "cell-inspector-chunk-{}-{position}",
             self.generation
         ));
+        let accessible = accessible_chunk_text(&text);
         let selectable = SelectableText::with_handle(id, selection, text)
             .when_some(highlights, |el, styles| {
                 el.highlights(styles.iter().cloned())
@@ -365,6 +366,9 @@ impl CellInspectorView {
 
         div()
             .id(("cell-inspector-row", position))
+            .test_support()
+            .role(Role::Label)
+            .aria_label(accessible)
             .w_full()
             .min_w_0()
             .px_3()
@@ -395,6 +399,10 @@ impl Render for CellInspectorView {
             return v_flex()
                 .id("cell-inspector-empty")
                 .test_support()
+                .role(Role::Label)
+                .aria_label(
+                    "Cell unavailable. Select a cell in the result table to inspect its value.",
+                )
                 .size_full()
                 .items_center()
                 .justify_center()
@@ -434,6 +442,8 @@ impl Render for CellInspectorView {
             v_flex()
                 .id("cell-inspector-null")
                 .test_support()
+                .role(Role::Label)
+                .aria_label("NULL. This cell has no value.")
                 .flex_1()
                 .items_center()
                 .justify_center()
@@ -456,6 +466,8 @@ impl Render for CellInspectorView {
             v_flex()
                 .id("cell-inspector-empty-string")
                 .test_support()
+                .role(Role::Label)
+                .aria_label("Empty string. This cell contains zero characters.")
                 .flex_1()
                 .items_center()
                 .justify_center()
@@ -595,6 +607,8 @@ impl Render for CellInspectorView {
                             div()
                                 .id("cell-inspector-size")
                                 .test_support()
+                                .role(Role::Label)
+                                .aria_label(size_summary.clone())
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
@@ -649,6 +663,8 @@ impl Render for CellInspectorView {
                     div()
                         .id("cell-inspector-size-notice")
                         .test_support()
+                        .role(Role::Label)
+                        .aria_label("Showing raw text because the value is larger than 1 MB.")
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child("Showing raw text because the value is larger than 1 MB."),
@@ -663,6 +679,9 @@ impl Qrow {
     /// Open the Cell Value Inspector for the currently focused cell of the
     /// active result table.
     pub(super) fn inspect_selected_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
         if self.notify_unavailable("inspect_cell", window, cx) {
             return;
         }
@@ -683,6 +702,9 @@ impl Qrow {
     /// Open the Cell Value Inspector for the cell hit by the table context menu,
     /// falling back to the focused cell when the menu was opened on a row gutter.
     pub(super) fn inspect_menu_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            return;
+        }
         if self.notify_unavailable("inspect_cell", window, cx) {
             return;
         }
@@ -776,15 +798,18 @@ impl Qrow {
                     ))
                 })
                 .when_some(row_info, |bar, (row, _)| {
+                    let row_label = format!("Row {}", crate::logs::group_digits(row + 1));
                     bar.child(
                         div()
                             .id("cell-inspector-row-label")
                             .test_support()
+                            .role(Role::Label)
+                            .aria_label(row_label.clone())
                             .flex_shrink_0()
                             .text_xs()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("Row {}", crate::logs::group_digits(row + 1))),
+                            .child(row_label),
                     )
                 })
                 .child(div().flex_1().min_w_0())
@@ -833,6 +858,7 @@ impl Qrow {
                 )
                 .margin_bottom(status_bar)
                 .overlay(false)
+                .close_label("Close cell inspector")
                 .title(title_bar)
                 .child(view.clone())
                 .on_close(move |_, window, cx| {
@@ -1065,6 +1091,8 @@ fn truncated_header_text(
     let tooltip_text = text.clone();
     div()
         .id(id)
+        .role(Role::Label)
+        .aria_label(text.clone())
         .min_w(min_width)
         .when_some(max_width, |el, w| el.max_w(w))
         .flex_shrink_1()
@@ -1103,6 +1131,19 @@ fn truncated_header_text(
                 }),
         )
         .test_support()
+}
+
+/// Bound accessible chunk text so a huge single-line cell does not bloat
+/// accessibility queries while keeping normal cell text verbatim.
+fn accessible_chunk_text(text: &str) -> SharedString {
+    const MAX_ACCESSIBLE_CHARS: usize = 4_096;
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(MAX_ACCESSIBLE_CHARS).collect();
+    if chars.next().is_some() {
+        SharedString::from(format!("{prefix}…"))
+    } else {
+        SharedString::from(prefix)
+    }
 }
 
 /// Conservative monospace column estimate for selecting candidate widest lines

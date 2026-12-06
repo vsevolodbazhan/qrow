@@ -1098,9 +1098,10 @@ pub struct Qrow {
     dbt_details_origin: Option<SharedString>,
     /// The open Cell Value Inspector sheet, if any.
     cell_inspector: Option<Entity<cell_inspector::CellInspectorView>>,
-    /// Whether the active result table had a cell selection in the last update,
-    /// so the toolbar only redraws when selection presence actually changes.
-    last_result_has_selection: bool,
+    /// Last rendered result table and whether it had a cell selection, so
+    /// selection changes notify the cached results toolbar even after switching
+    /// query tabs or pinned result tabs.
+    last_result_selection: std::cell::Cell<Option<(EntityId, bool)>>,
     /// The open Command Palette / Quick Jump modal, if any.
     palette: Option<Entity<palette::PaletteView>>,
     /// The height of the status bar in the last frame. Side sheets end
@@ -1497,7 +1498,7 @@ impl Qrow {
             dbt_details: None,
             dbt_details_origin: None,
             cell_inspector: None,
-            last_result_has_selection: false,
+            last_result_selection: std::cell::Cell::new(None),
             palette: None,
             status_bar_height: Default::default(),
             workspace_body_size: Default::default(),
@@ -1734,9 +1735,12 @@ impl Qrow {
         if shown.table != table {
             return;
         }
-        let has_selection = table.read(cx).delegate().selection.is_some();
-        if has_selection != self.last_result_has_selection {
-            self.last_result_has_selection = has_selection;
+        let key = Some((
+            table.entity_id(),
+            table.read(cx).delegate().selection.is_some(),
+        ));
+        if key != self.last_result_selection.get() {
+            self.last_result_selection.set(key);
             self.results_view.update(cx, |_, cx| cx.notify());
         }
         if self.cell_inspector.is_some() {

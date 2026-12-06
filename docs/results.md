@@ -154,6 +154,7 @@ Limitations:
 
 - Charts plot only downloaded rows in the result preview. They do not run SQL
   or fetch remaining pages from the server.
+- **Line** charts space points equally. Gaps in time are not shown to scale.
 - **Line** charts downsample to at most 500 points. **Bar** charts show at most
   the top 30 categories (largest by absolute value). **Scatter** plots sample at
   most 4,000 points. The summary at the right of the controls bar (or the info
@@ -165,7 +166,9 @@ Limitations:
 
 Each page contains up to 1,000 rows. **Next page** fetches another page when needed.
 The bar above the table shows neutral tags for the visible row range,
-downloaded row count, column count, and query duration. **Loaded** counts the
+downloaded row count, column count, and query duration. In Chart view, the bar
+hides the table page range and page buttons and shows the downloaded row count,
+column count, and query duration. **Loaded** counts the
 rows in the preview. It does not give the total number of rows on the server.
 The tag tooltips use the same names as the rows in **Result Details**:
 **Visible Rows**, **Loaded Rows**, **Columns**, and **Query Duration**.

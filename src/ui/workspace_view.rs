@@ -600,6 +600,7 @@ impl Qrow {
             self.notify_unavailable("transpose_result", window, cx);
             return;
         }
+        let focused = self.results_focused(window, cx);
         let transposed = !data.transposed;
         results::set_transposed(&table, transposed, cx);
         let tab = &mut self.tabs[self.active];
@@ -610,6 +611,9 @@ impl Qrow {
         }
         self.restore_results(cx);
         self.tabs[self.active].panel.user_select(Panel::Results);
+        if focused {
+            self.focus_shown_result(window, cx);
+        }
         self.sync_cell_inspector(cx);
         cx.notify();
     }
@@ -626,6 +630,7 @@ impl Qrow {
             self.notify_unavailable("toggle_chart", window, cx);
             return;
         }
+        let focused = self.results_focused(window, cx);
         let result_id = result.id;
         let table = result.table.clone();
         let next_open = !result.chart_open;
@@ -639,6 +644,9 @@ impl Qrow {
         self.tabs[self.active].shown_result_mut().chart_open = next_open;
         self.restore_results(cx);
         self.tabs[self.active].panel.user_select(Panel::Results);
+        if focused {
+            self.focus_shown_result(window, cx);
+        }
         self.sync_cell_inspector(cx);
         cx.notify();
     }
@@ -726,9 +734,14 @@ impl Qrow {
     pub(super) fn results_content(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let result = self.tabs[self.active].shown_result();
         let table = &result.table;
-        // Without a result set the toolbar has nothing to count, export,
-        // or pin.
-        let has_result = !table.read(cx).delegate().columns.is_empty();
+        // Record the rendered table + selection presence so `on_result_table_changed`
+        // detects selection changes even across tab or pinned-result switches.
+        let (has_result, has_selection) = {
+            let data = table.read(cx).delegate();
+            (!data.columns.is_empty(), data.selection.is_some())
+        };
+        self.last_result_selection
+            .set(Some((table.entity_id(), has_selection)));
         let body = if has_result
             && result.chart_open
             && let Some(chart) = result.chart.clone()

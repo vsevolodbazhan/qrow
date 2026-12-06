@@ -697,7 +697,19 @@ fn build_line(
 
     // Sort chronologically for temporal columns or numerically for numeric X.
     match x_role {
-        ColumnRole::Temporal => order.sort(),
+        ColumnRole::Temporal => {
+            let mut keyed: Vec<(Option<i128>, String)> = order
+                .into_iter()
+                .map(|s| (parse_temporal_sort_key(&s), s))
+                .collect();
+            keyed.sort_by(|(ka, sa), (kb, sb)| match (ka, kb) {
+                (Some(a), Some(b)) => a.cmp(b).then_with(|| sa.cmp(sb)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => sa.cmp(sb),
+            });
+            order = keyed.into_iter().map(|(_, s)| s).collect();
+        }
         ColumnRole::Numeric => order.sort_by(|a, b| {
             let fa = parse_finite_f64(a);
             let fb = parse_finite_f64(b);
@@ -1017,7 +1029,7 @@ fn build_histogram(
     }
 
     let valid_rows = values.len();
-    let bins = if (max - min).abs() < f64::EPSILON {
+    let bins = if min == max {
         vec![HistogramBin {
             label: format_compact_number(min),
             count: valid_rows,
@@ -1027,20 +1039,49 @@ fn build_histogram(
             BinCount::Auto => ((valid_rows as f64).log2().ceil() as usize + 1).clamp(5, 24),
             BinCount::Fixed(n) => n.clamp(2, 60),
         };
-        let width = (max - min) / bin_count as f64;
+        let n = bin_count as f64;
+        // Compute `width = (max - min) / n` as `max / n - min / n` so extreme
+        // spans such as `[-1e308, 1e308]` stay finite.
+        let span = max - min;
+        let width = if span.is_finite() {
+            span / n
+        } else {
+            max / n - min / n
+        };
         let mut counts = vec![0usize; bin_count];
         for v in &values {
-            let ix = (((*v - min) / width).floor() as usize).min(bin_count - 1);
+            let ix = if !width.is_finite() || width <= 0.0 {
+                if *v == max { bin_count - 1 } else { 0 }
+            } else {
+                let pos = if span.is_finite() {
+                    (*v - min) / width
+                } else {
+                    ((*v / n) - (min / n)) / (width / n)
+                };
+                if pos.is_finite() && pos >= 0.0 {
+                    (pos.floor() as usize).min(bin_count - 1)
+                } else {
+                    0
+                }
+            };
             counts[ix] += 1;
         }
+        let bound = |i: usize| {
+            if i == 0 {
+                min
+            } else if i == bin_count {
+                max
+            } else if span.is_finite() {
+                min + width * i as f64
+            } else {
+                let t = i as f64 / n;
+                min * (1.0 - t) + max * t
+            }
+        };
         (0..bin_count)
             .map(|i| {
-                let lo = min + width * i as f64;
-                let hi = if i + 1 == bin_count {
-                    max
-                } else {
-                    min + width * (i + 1) as f64
-                };
+                let lo = bound(i);
+                let hi = bound(i + 1);
                 let label = format!(
                     "{}–{}",
                     format_bin_bound(lo, width),
@@ -1070,17 +1111,26 @@ fn build_histogram(
 }
 
 fn pad_domain(min: f64, max: f64) -> (f64, f64) {
-    let span = max - min;
-    if span.abs() < f64::EPSILON {
-        let delta = if min.abs() > 1.0 {
-            min.abs() * 0.1
+    if min == max {
+        let delta = if min == 0.0 { 1.0 } else { min.abs() * 0.1 };
+        let lo = min - delta;
+        let hi = max + delta;
+        if lo.is_finite() && hi.is_finite() {
+            (lo, hi)
         } else {
-            1.0
-        };
-        (min - delta, max + delta)
+            (min, max)
+        }
     } else {
-        let pad = span * 0.05;
-        (min - pad, max + pad)
+        let span = max - min;
+        if span.is_finite() {
+            let pad = span * 0.05;
+            let lo = min - pad;
+            let hi = max + pad;
+            if lo.is_finite() && hi.is_finite() {
+                return (lo, hi);
+            }
+        }
+        (min, max)
     }
 }
 
@@ -1134,13 +1184,30 @@ fn disambiguate_labels<'a>(labels: impl Iterator<Item = &'a mut String>) {
 }
 
 /// Format a histogram bin endpoint with enough precision to distinguish
-/// adjacent bins separated by `step` (e.g. `1000–1000.025` or
-/// `1,000,000–1,005,000` instead of colliding on `1000–1000` or `1M–1M`).
+/// adjacent bins separated by `step` (e.g. `1000–1000.025`,
+/// `1–1.0000001`, `1,000,000–1,005,000`, or `1e-18–1.2e-18`).
 fn format_bin_bound(v: f64, step: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_owned();
+    }
     if !step.is_finite() || step <= 0.0 {
         return format_exact_number(v);
     }
     let abs = v.abs();
+    let scientific_for_step = || {
+        let v_exp = abs.log10().floor();
+        let step_exp = step.log10().floor();
+        let sig_decimals = ((v_exp - step_exp).max(0.0) as usize + 1).clamp(2, 15);
+        format_scientific(v, sig_decimals)
+    };
+    // Very large or very small scales use scientific notation sized from the
+    // ratio of endpoint magnitude to bin width.
+    if abs >= 1e12 || step >= 1e12 || (abs < 1e-4 && step < 1e-4) {
+        return scientific_for_step();
+    }
     if step >= 1.0 {
         if abs >= 10_000.0 {
             let (unit, suffix) = if abs >= 1_000_000_000.0 {
@@ -1162,17 +1229,16 @@ fn format_bin_bound(v: f64, step: f64) -> String {
         }
         return trim_trailing_zeros(format!("{v:.1}"));
     }
-    // For very small intervals where 6 fixed decimals would collapse distinct
-    // bounds to `0`, switch to compact scientific notation.
-    if step < 1e-6 {
-        return format_scientific(v, 3);
-    }
-    // For fractional bin widths, pick enough decimal places to resolve `step`
-    // (including its second significant digit, e.g. `0.025` -> 3 decimals).
+    // For fractional bin widths on ordinary-magnitude endpoints, pick enough
+    // fixed decimal places to resolve `step` (switching to scientific notation
+    // only when more than 12 fixed decimals would be required).
     let base_decimals = (-step.log10()).ceil().max(1.0) as usize;
+    if base_decimals > 12 {
+        return scientific_for_step();
+    }
     let scaled = step * 10_f64.powi(base_decimals as i32);
     let extra = usize::from((scaled - scaled.round()).abs() > 1e-6);
-    let decimals = (base_decimals + extra).clamp(1, 6);
+    let decimals = (base_decimals + extra).clamp(1, 12);
     trim_trailing_zeros(format!("{v:.decimals$}"))
 }
 
@@ -1192,11 +1258,14 @@ fn format_scientific(v: f64, decimals: usize) -> String {
 
 /// Compact axis tick label (`1.2M`, `42.5k`, `128`, `0.04`, `2e-18`).
 pub fn format_compact_number(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
     let abs = v.abs();
     if abs == 0.0 {
         return "0".to_owned();
     }
-    if abs < 1e-3 {
+    if !(1e-3..1e15).contains(&abs) {
         return format_scientific(v, 2);
     }
     if abs >= 1_000_000_000.0 {
@@ -1216,10 +1285,17 @@ pub fn format_compact_number(v: f64) -> String {
 
 /// Readable number for tooltips and bin ranges.
 pub fn format_exact_number(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
     if v == 0.0 {
         return "0".to_owned();
     }
-    if v.fract().abs() < 1e-9 && v.abs() < 1e15 {
+    let abs = v.abs();
+    if !(1e-4..1e15).contains(&abs) {
+        return format_scientific(v, 4);
+    }
+    if v.fract().abs() < 1e-9 {
         let rounded = v.round() as i64;
         if rounded < 0 {
             format!(
@@ -1232,6 +1308,134 @@ pub fn format_exact_number(v: f64) -> String {
     } else {
         trim_trailing_zeros(format!("{:.4}", v))
     }
+}
+
+/// Parse a temporal cell string into a chronological nanosecond key (`i128`)
+/// so Line charts sort instants accurately across DST overlaps, mixed time
+/// zones, and BC dates while keeping the original server text as the label.
+fn parse_temporal_sort_key(text: &str) -> Option<i128> {
+    use chrono::{Datelike as _, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _};
+
+    let mut s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let is_bc = if let Some(stripped) = s.strip_suffix(" BC") {
+        s = stripped.trim_end();
+        true
+    } else if let Some(stripped) = s.strip_suffix(" bc") {
+        s = stripped.trim_end();
+        true
+    } else {
+        false
+    };
+
+    let apply_era = |date: NaiveDate| -> Option<NaiveDate> {
+        if !is_bc {
+            return Some(date);
+        }
+        let year = 1i32.checked_sub(date.year())?;
+        NaiveDate::from_ymd_opt(year, date.month(), date.day())
+    };
+
+    if let Some((day_str, rest)) = s.split_once([' ', 'T'])
+        && let Ok(raw_date) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d")
+        && let Some(date) = apply_era(raw_date)
+    {
+        let zone_at = rest
+            .char_indices()
+            .find_map(|(ix, ch)| {
+                (matches!(ch, '+' | '-' | 'Z' | 'z' | ' ') && ix >= 5).then_some(ix)
+            })
+            .unwrap_or(rest.len());
+        let (clock, zone) = rest.split_at(zone_at);
+        if let Ok(time) = NaiveTime::parse_from_str(clock, "%H:%M:%S%.f")
+            .or_else(|_| NaiveTime::parse_from_str(clock, "%H:%M"))
+        {
+            let local = NaiveDateTime::new(date, time);
+            let zone = zone.trim();
+            let utc = if zone.is_empty()
+                || zone.eq_ignore_ascii_case("Z")
+                || zone.eq_ignore_ascii_case("UTC")
+            {
+                local.and_utc()
+            } else if zone.starts_with(['+', '-']) {
+                let off = parse_fixed_offset(zone)?;
+                off.from_local_datetime(&local).single()?.to_utc()
+            } else if let Ok(tz) = zone.parse::<chrono_tz::Tz>() {
+                tz.from_local_datetime(&local).earliest()?.to_utc()
+            } else {
+                return None;
+            };
+            return Some(
+                i128::from(utc.timestamp()) * 1_000_000_000
+                    + i128::from(utc.timestamp_subsec_nanos()),
+            );
+        }
+    }
+
+    if let Ok(raw_date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(date) = apply_era(raw_date)
+    {
+        let utc = date.and_hms_opt(0, 0, 0)?.and_utc();
+        return Some(i128::from(utc.timestamp()) * 1_000_000_000);
+    }
+
+    let zone_at = s
+        .char_indices()
+        .find_map(|(ix, ch)| (matches!(ch, '+' | '-' | 'Z' | 'z') && ix >= 5).then_some(ix))
+        .unwrap_or(s.len());
+    let (clock, zone) = s.split_at(zone_at);
+    if let Ok(time) = NaiveTime::parse_from_str(clock.trim(), "%H:%M:%S%.f")
+        .or_else(|_| NaiveTime::parse_from_str(clock.trim(), "%H:%M"))
+    {
+        let base = NaiveDate::from_ymd_opt(1970, 1, 1)?.and_time(time);
+        let zone = zone.trim();
+        let utc = if zone.is_empty() || zone.eq_ignore_ascii_case("Z") {
+            base.and_utc()
+        } else if zone.starts_with(['+', '-']) {
+            let off = parse_fixed_offset(zone)?;
+            off.from_local_datetime(&base).single()?.to_utc()
+        } else {
+            return None;
+        };
+        return Some(
+            i128::from(utc.timestamp()) * 1_000_000_000 + i128::from(utc.timestamp_subsec_nanos()),
+        );
+    }
+
+    None
+}
+
+fn parse_fixed_offset(text: &str) -> Option<chrono::FixedOffset> {
+    let sign = if text.starts_with('-') {
+        -1
+    } else if text.starts_with('+') {
+        1
+    } else {
+        return None;
+    };
+    let rest = &text[1..];
+    let (hour, minute, second) = if rest.contains(':') {
+        let mut parts = rest.split(':');
+        let h: i32 = parts.next()?.parse().ok()?;
+        let m: i32 = parts.next().map_or(Ok(0), str::parse).ok()?;
+        let s: i32 = parts.next().map_or(Ok(0), str::parse).ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (h, m, s)
+    } else if rest.len() == 2 {
+        (rest.parse().ok()?, 0, 0)
+    } else if rest.len() == 4 {
+        (rest[..2].parse().ok()?, rest[2..4].parse().ok()?, 0)
+    } else {
+        return None;
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    chrono::FixedOffset::east_opt(sign * (hour * 3600 + minute * 60 + second))
 }
 
 fn trim_decimal(s: String, suffix: char) -> String {
@@ -1591,5 +1795,109 @@ mod tests {
         assert_eq!(tiny.bins[9].label, "2e-7–2.1e-7");
         let tiny_labels: HashSet<&str> = tiny.bins.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(tiny_labels.len(), 10);
+
+        // Sub-epsilon distinct range: 1e-18..2e-18 must NOT collapse into 1 bin.
+        let femto_rows = make_rows(vec![vec![Some("1e-18")], vec![Some("2e-18")]]);
+        let ChartDataset::Histogram(femto) = build_dataset(&columns, &femto_rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(femto.bins.len(), 10);
+        assert_eq!(femto.bins[0].count, 1);
+        assert_eq!(femto.bins[9].count, 1);
+        assert_eq!(femto.bins[0].label, "1e-18–1.1e-18");
+        assert_eq!(femto.bins[9].label, "1.9e-18–2e-18");
+
+        // Tight range around 1.0: 1.0..1.000001 with 10 bins must NOT collide as `1e0–1e0`.
+        let unit_tight = make_rows(vec![vec![Some("1.0")], vec![Some("1.000001")]]);
+        let ChartDataset::Histogram(unit) = build_dataset(&columns, &unit_tight, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(unit.bins[0].label, "1–1.0000001");
+        assert_eq!(unit.bins[9].label, "1.0000009–1.000001");
+        assert!(!unit.bins.iter().any(|b| b.label.contains("(2)")));
+
+        // Extreme span: -1e308..1e308 must stay finite and bin endpoints cleanly.
+        let extreme_rows = make_rows(vec![vec![Some("-1e308")], vec![Some("1e308")]]);
+        let ChartDataset::Histogram(extreme) = build_dataset(&columns, &extreme_rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(extreme.bins.len(), 10);
+        assert_eq!(extreme.bins[0].count, 1);
+        assert_eq!(extreme.bins[9].count, 1);
+        assert!(
+            !extreme
+                .bins
+                .iter()
+                .any(|b| b.label.contains("NaN") || b.label.contains("inf"))
+        );
+    }
+
+    #[test]
+    fn scatter_preserves_tiny_distinct_domains_and_exact_tooltip_values() {
+        let columns = cols(&[("x", "DOUBLE"), ("y", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("1e-18"), Some("2e-18")],
+            vec![Some("2e-18"), Some("3e-18")],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Scatter(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected scatter");
+        };
+        assert!(series.x_min > 0.0 && series.x_max < 1e-17);
+        assert!(series.y_min > 0.0 && series.y_max < 1e-17);
+        assert_eq!(format_exact_number(1e-18), "1e-18");
+        assert_eq!(format_exact_number(0.00003), "3e-5");
+        assert_eq!(format_exact_number(-1e-5), "-1e-5");
+        assert_eq!(format_exact_number(-0.0), "0");
+    }
+
+    #[test]
+    fn line_chart_sorts_temporal_instants_chronologically_across_dst_zones_and_bc() {
+        let columns = cols(&[("ts", "TIMESTAMPTZ"), ("v", "DOUBLE")]);
+        // Berlin DST fall-back overlap: 02:45+02 (00:45Z) precedes 02:15+01 (01:15Z).
+        let rows = make_rows(vec![
+            vec![Some("2026-10-25 02:15:00+01"), Some("20")],
+            vec![Some("2026-10-25 02:45:00+02"), Some("10")],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let ChartDataset::Line(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected line");
+        };
+        let labels: Vec<&str> = series.points.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["2026-10-25 02:45:00+02", "2026-10-25 02:15:00+01"]
+        );
+
+        // Mixed time zones: +05 is earlier in UTC than Z.
+        let tz_rows = make_rows(vec![
+            vec![Some("2026-01-01 01:00:00Z"), Some("2")],
+            vec![Some("2026-01-01 05:00:00+05"), Some("1")],
+        ]);
+        let ChartDataset::Line(tz_series) = build_dataset(&columns, &tz_rows, &cfg) else {
+            panic!("expected line");
+        };
+        let tz_labels: Vec<&str> = tz_series.points.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(
+            tz_labels,
+            vec!["2026-01-01 05:00:00+05", "2026-01-01 01:00:00Z"]
+        );
+
+        // BC dates sort earlier than later BC dates and AD dates.
+        let date_cols = cols(&[("d", "DATE"), ("v", "DOUBLE")]);
+        let bc_rows = make_rows(vec![
+            vec![Some("0050-01-01"), Some("3")],
+            vec![Some("0050-01-01 BC"), Some("2")],
+            vec![Some("0100-01-01 BC"), Some("1")],
+        ]);
+        let bc_cfg = ChartConfig::auto_detect(&date_cols, &bc_rows);
+        let ChartDataset::Line(bc_series) = build_dataset(&date_cols, &bc_rows, &bc_cfg) else {
+            panic!("expected line");
+        };
+        let bc_labels: Vec<&str> = bc_series.points.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(
+            bc_labels,
+            vec!["0100-01-01 BC", "0050-01-01 BC", "0050-01-01"]
+        );
     }
 }

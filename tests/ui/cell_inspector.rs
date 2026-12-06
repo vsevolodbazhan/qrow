@@ -511,10 +511,14 @@ fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_sw
         assert!(close_btn.right() <= sheet.right() + gpui_kit::px(1.));
     });
 
-    // Run Result 2 (which has no selection yet), then step result tabs via
-    // keyboard action (NextResultTab) and verify the inspector syncs.
+    // Run Result 2 (which has no selection yet), wait for its rows to land,
+    // then step result tabs via keyboard action (NextResultTab) and verify the
+    // inspector syncs.
     app.click(cx, "run");
     app.wait_for(cx, "result-tab-2");
+    app.wait_until(cx, "result 2 rows", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).as_deref() == Some("second-result")
+    });
     app.wait_for(cx, "cell-inspector-empty");
 
     // Step back to Result 1 via keyboard NextResultTab -> restores Result 1's selected cell.
@@ -566,9 +570,27 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
         cell(window, 1, 1).as_deref() == Some("row-1")
     });
 
-    // Open inspector on row 0, verify content, and step to row 1 from the second page.
+    // Open inspector on row 0, verify accessible labels and content, then step
+    // to row 1 from the second page.
     double_click_cell(&app, cx, 0, 1);
     app.wait_for(cx, "cell-inspector-content");
+    app.update(cx, |window, _| {
+        assert_eq!(window.find("cell-inspector-title").label(), Some("body"));
+        assert_eq!(
+            window.find("cell-inspector-row-label").label(),
+            Some("Row 1")
+        );
+        assert_eq!(
+            window.within("sheet-content").find("close").label(),
+            Some("Close cell inspector")
+        );
+        assert!(
+            window
+                .find(("cell-inspector-row", 0usize))
+                .label()
+                .is_some_and(|text| text.starts_with("row-0\n"))
+        );
+    });
     cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
     app.click(cx, "cell-inspector-copy");
     app.settle(cx);
@@ -576,8 +598,30 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
 
     app.click(cx, "cell-inspector-next-row");
     app.settle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            window.find("cell-inspector-row-label").label(),
+            Some("Row 2")
+        );
+        assert_eq!(
+            window.find(("cell-inspector-row", 0usize)).label(),
+            Some("row-1")
+        );
+    });
     cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
     app.click(cx, "cell-inspector-copy");
     app.settle(cx);
     assert_eq!(copied(cx).as_deref(), Some("row-1"));
+
+    // Close inspector, open a modal dialog, and verify InspectCell is ignored
+    // while the dialog is open.
+    app.click_labelled(cx, "Close cell inspector");
+    app.wait_gone(cx, "cell-inspector");
+    app.click(cx, "export-results");
+    app.wait_for(cx, "export-save");
+    app.dispatch(cx, qrow::ui::InspectCell);
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("cell-inspector").is_none());
+    });
 }
