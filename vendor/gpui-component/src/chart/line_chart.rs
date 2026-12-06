@@ -155,15 +155,17 @@ where
         let height = bounds.size.height.as_f32() - axis_gap;
 
         let x = ScalePoint::new(self.data.iter().map(|v| x_fn(v)).collect(), vec![0., width]);
-        // Y scale, ensure start from 0.
-        let y = ScaleLinear::new(
-            self.data
-                .iter()
-                .map(|v| y_fn(v))
-                .chain(Some(Y::zero()))
-                .collect(),
-            vec![height, 10.],
-        );
+        // Y scale, ensure start from 0 and keep a non-zero span for all-zero series.
+        let mut y_domain: Vec<Y> = self
+            .data
+            .iter()
+            .map(|v| y_fn(v))
+            .chain(Some(Y::zero()))
+            .collect();
+        if y_domain.iter().all(|v| v.is_zero()) {
+            y_domain.push(Y::one());
+        }
+        let y = ScaleLinear::new(y_domain, vec![height, 10.]);
 
         Some((x, y))
     }

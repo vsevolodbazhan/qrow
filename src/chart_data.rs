@@ -201,6 +201,7 @@ impl ChartConfig {
 
         match kind {
             ChartKind::Line => {
+                let had_no_y = self.y_column.is_none();
                 if self.x_column.is_none_or(|c| c >= columns.len()) {
                     self.x_column = roles
                         .iter()
@@ -213,6 +214,11 @@ impl ChartConfig {
                         .copied()
                         .find(|&c| Some(c) != self.x_column)
                         .or_else(|| numerics.first().copied());
+                }
+                // Switching from Bar (Row count) or Histogram where Y was None
+                // resets the implicit Count aggregation back to Sum.
+                if had_no_y && self.y_column.is_some() && self.aggregation == Aggregation::Count {
+                    self.aggregation = Aggregation::Sum;
                 }
             }
             ChartKind::Bar => {
@@ -707,17 +713,9 @@ fn build_line(
         .into_iter()
         .filter_map(|key| {
             let acc = groups.get(&key)?;
-            // When every X value is unique, plot the raw Y value directly so
-            // switching from a Count-aggregated Bar chart does not silently
-            // plot a flat line of `1` while the aggregation picker is hidden.
-            let value = if had_duplicates {
-                acc.finish(config.aggregation)
-            } else {
-                acc.sum
-            };
             Some(LinePoint {
                 label: shorten_label(&key),
-                value,
+                value: acc.finish(config.aggregation),
             })
         })
         .collect();
@@ -734,15 +732,20 @@ fn build_line(
     // labels (e.g. microsecond timestamps sharing a 24-character prefix).
     disambiguate_labels(points.iter_mut().map(|p| &mut p.label));
 
-    // GPUI Kit's LineChart chains 0.0 into its Y ScaleLinear domain, so mirror
-    // that exact range for our left Y-axis labels.
+    // GPUI Kit's LineChart chains 0.0 into its Y ScaleLinear domain (and adds
+    // 1.0 when every value is 0), so mirror that exact range for our left
+    // Y-axis labels.
     let (mut y_min, mut y_max) = (0.0_f64, 0.0_f64);
     for p in &points {
         y_min = y_min.min(p.value);
         y_max = y_max.max(p.value);
     }
+    if (y_max - y_min).abs() < f64::EPSILON {
+        y_max = y_min + 1.0;
+    }
 
-    let y_label = if had_duplicates {
+    let show_agg_label = had_duplicates || config.aggregation == Aggregation::Count;
+    let y_label = if show_agg_label {
         format!("{} ({})", columns[y_col].name, config.aggregation.label())
     } else {
         columns[y_col].name.clone()
@@ -768,11 +771,18 @@ enum CategoryKey {
 }
 
 impl CategoryKey {
-    fn display_label(&self) -> String {
+    fn display_label(&self, has_sql_null: bool, has_empty: bool, has_whitespace: bool) -> String {
         match self {
             Self::Null => "NULL".to_owned(),
             Self::Empty => "(empty)".to_owned(),
             Self::Value(s) if s.trim().is_empty() => "(whitespace)".to_owned(),
+            Self::Value(s)
+                if (has_sql_null && s == "NULL")
+                    || (has_empty && s == "(empty)")
+                    || (has_whitespace && s == "(whitespace)") =>
+            {
+                format!("\"{s}\"")
+            }
             Self::Value(s) => shorten_label(s),
         }
     }
@@ -840,12 +850,18 @@ fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartData
         config.aggregation
     };
 
+    let has_sql_null = groups.contains_key(&CategoryKey::Null);
+    let has_empty = groups.contains_key(&CategoryKey::Empty);
+    let has_whitespace = groups
+        .keys()
+        .any(|k| matches!(k, CategoryKey::Value(s) if s.trim().is_empty()));
+
     let mut bars: Vec<BarDatum> = order
         .into_iter()
         .filter_map(|key| {
             let acc = groups.get(&key)?;
             Some(BarDatum {
-                label: key.display_label(),
+                label: key.display_label(has_sql_null, has_empty, has_whitespace),
                 value: acc.finish(agg),
             })
         })
@@ -1027,8 +1043,8 @@ fn build_histogram(
                 };
                 let label = format!(
                     "{}–{}",
-                    format_compact_number(lo),
-                    format_compact_number(hi)
+                    format_bin_bound(lo, width),
+                    format_bin_bound(hi, width)
                 );
                 HistogramBin {
                     label,
@@ -1115,6 +1131,44 @@ fn disambiguate_labels<'a>(labels: impl Iterator<Item = &'a mut String>) {
         counts.insert(base, n);
         *label = candidate;
     }
+}
+
+/// Format a histogram bin endpoint with enough precision to distinguish
+/// adjacent bins separated by `step` (e.g. `1000–1000.025` or
+/// `1,000,000–1,005,000` instead of colliding on `1000–1000` or `1M–1M`).
+fn format_bin_bound(v: f64, step: f64) -> String {
+    if !step.is_finite() || step <= 0.0 {
+        return format_exact_number(v);
+    }
+    let abs = v.abs();
+    if step >= 1.0 {
+        if abs >= 10_000.0 {
+            let (unit, suffix) = if abs >= 1_000_000_000.0 {
+                (1_000_000_000.0, 'B')
+            } else if abs >= 1_000_000.0 {
+                (1_000_000.0, 'M')
+            } else {
+                (1_000.0, 'k')
+            };
+            // Use compact notation only when a 1-decimal suffix step separates
+            // adjacent bins cleanly.
+            if step >= unit * 0.1 {
+                return trim_decimal(format!("{:.1}{suffix}", v / unit), suffix);
+            }
+            return format_exact_number(v);
+        }
+        if step.fract().abs() < 1e-9 && v.fract().abs() < 1e-9 {
+            return format!("{:.0}", v);
+        }
+        return trim_trailing_zeros(format!("{v:.1}"));
+    }
+    // For fractional bin widths, pick enough decimal places to resolve `step`
+    // (including its second significant digit, e.g. `0.025` -> 3 decimals).
+    let base_decimals = (-step.log10()).ceil().max(1.0) as usize;
+    let scaled = step * 10_f64.powi(base_decimals as i32);
+    let extra = usize::from((scaled - scaled.round()).abs() > 1e-6);
+    let decimals = (base_decimals + extra).clamp(1, 6);
+    trim_trailing_zeros(format!("{v:.decimals$}"))
 }
 
 /// Compact axis tick label (`1.2M`, `42.5k`, `128`, `0.04`).
@@ -1363,16 +1417,23 @@ mod tests {
     }
 
     #[test]
-    fn line_disambiguates_long_timestamps_and_plots_raw_values_without_duplicates() {
+    fn line_disambiguates_long_timestamps_and_handles_count_and_all_zero_consistently() {
         let columns = cols(&[("ts", "TIMESTAMP"), ("val", "DOUBLE")]);
         let rows = make_rows(vec![
             vec![Some("2026-12-05 10:00:00.123401"), Some("42")],
             vec![Some("2026-12-05 10:00:00.123499"), Some("99")],
         ]);
-        let mut cfg = ChartConfig::auto_detect(&columns, &rows);
-        // Simulate switching from a Count-aggregated Bar chart to a unique-X Line chart.
-        cfg.aggregation = Aggregation::Count;
-        let ChartDataset::Line(series) = build_dataset(&columns, &rows, &cfg) else {
+        // Switching from Bar (Row count) to Line resets implicit Count to Sum.
+        let mut switched = ChartConfig {
+            kind: ChartKind::Bar,
+            x_column: Some(0),
+            y_column: None,
+            aggregation: Aggregation::Count,
+            bins: BinCount::Auto,
+        };
+        switched.switch_kind(ChartKind::Line, &columns, &rows);
+        assert_eq!(switched.aggregation, Aggregation::Sum);
+        let ChartDataset::Line(series) = build_dataset(&columns, &rows, &switched) else {
             panic!("expected line");
         };
         assert!(!series.aggregated);
@@ -1381,35 +1442,72 @@ mod tests {
         assert_ne!(series.points[0].label, series.points[1].label);
         assert_eq!(series.points[0].value, 42.0);
         assert_eq!(series.points[1].value, 99.0);
-    }
 
-    #[test]
-    fn bar_separates_null_empty_whitespace_and_literal_null_categories() {
-        let columns = cols(&[("k", "STRING")]);
-        let rows = make_rows(vec![
-            vec![None],
-            vec![Some("")],
-            vec![Some("   ")],
-            vec![Some("NULL")],
-            vec![Some("A")],
-            vec![Some(" A")],
-        ]);
-        let cfg = ChartConfig::auto_detect(&columns, &rows);
-        let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
-            panic!("expected bar");
+        // Explicitly choosing Count on a Line chart stays Count even on unique X.
+        let mut explicit_count = switched;
+        explicit_count.aggregation = Aggregation::Count;
+        let ChartDataset::Line(count_series) = build_dataset(&columns, &rows, &explicit_count)
+        else {
+            panic!("expected line");
         };
-        assert_eq!(series.bars.len(), 6);
-        let labels: HashSet<&str> = series.bars.iter().map(|b| b.label.as_str()).collect();
-        assert_eq!(labels.len(), 6);
-        assert!(labels.contains("NULL"));
-        assert!(labels.contains("(empty)"));
-        assert!(labels.contains("(whitespace)"));
-        assert!(labels.contains("NULL (2)"));
+        assert_eq!(count_series.y_label, "val (Count)");
+        assert_eq!(count_series.points[0].value, 1.0);
+        assert_eq!(count_series.points[1].value, 1.0);
+
+        // All-zero Line series gets a non-zero [0, 1] Y range so points render.
+        let zero_rows = make_rows(vec![
+            vec![Some("2026-12-05 10:00:00"), Some("0")],
+            vec![Some("2026-12-05 10:01:00"), Some("0")],
+        ]);
+        let zero_cfg = ChartConfig::auto_detect(&columns, &zero_rows);
+        let ChartDataset::Line(zero_series) = build_dataset(&columns, &zero_rows, &zero_cfg) else {
+            panic!("expected line");
+        };
+        assert_eq!(zero_series.y_min, 0.0);
+        assert_eq!(zero_series.y_max, 1.0);
     }
 
     #[test]
-    fn histogram_bin_labels_include_range() {
+    fn bar_separates_null_empty_whitespace_and_literal_null_in_both_orders() {
+        let columns = cols(&[("k", "STRING")]);
+        for data in [
+            vec![
+                vec![None],
+                vec![Some("")],
+                vec![Some("   ")],
+                vec![Some("NULL")],
+                vec![Some("A")],
+                vec![Some(" A")],
+            ],
+            // Literal "NULL" appearing before SQL NULL must still keep SQL NULL as `NULL`.
+            vec![
+                vec![Some("NULL")],
+                vec![None],
+                vec![Some("(empty)")],
+                vec![Some("")],
+                vec![Some("   ")],
+                vec![Some("A")],
+            ],
+        ] {
+            let rows = make_rows(data);
+            let cfg = ChartConfig::auto_detect(&columns, &rows);
+            let ChartDataset::Bar(series) = build_dataset(&columns, &rows, &cfg) else {
+                panic!("expected bar");
+            };
+            assert_eq!(series.bars.len(), 6);
+            let labels: HashSet<&str> = series.bars.iter().map(|b| b.label.as_str()).collect();
+            assert_eq!(labels.len(), 6);
+            assert!(labels.contains("NULL"));
+            assert!(labels.contains("\"NULL\""));
+            assert!(labels.contains("(empty)"));
+            assert!(labels.contains("(whitespace)"));
+        }
+    }
+
+    #[test]
+    fn histogram_bin_labels_distinguish_tight_and_large_intervals() {
         let columns = cols(&[("v", "DOUBLE")]);
+        // Standard integer range
         let rows = make_rows(vec![
             vec![Some("0")],
             vec![Some("50")],
@@ -1430,5 +1528,24 @@ mod tests {
         assert_eq!(series.bins.len(), 10);
         assert_eq!(series.bins[0].label, "0–20");
         assert_eq!(series.bins[9].label, "180–200");
+
+        // Tight fractional range: 1000..1000.25 with 10 bins (step 0.025)
+        let tight_rows = make_rows(vec![vec![Some("1000")], vec![Some("1000.25")]]);
+        let ChartDataset::Histogram(tight) = build_dataset(&columns, &tight_rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(tight.bins[0].label, "1000–1000.025");
+        assert_eq!(tight.bins[1].label, "1000.025–1000.05");
+        assert_eq!(tight.bins[9].label, "1000.225–1000.25");
+        let tight_labels: HashSet<&str> = tight.bins.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(tight_labels.len(), 10);
+
+        // Large ID range: 1_000_000..1_050_000 with 10 bins (step 5,000)
+        let id_rows = make_rows(vec![vec![Some("1000000")], vec![Some("1050000")]]);
+        let ChartDataset::Histogram(ids) = build_dataset(&columns, &id_rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(ids.bins[0].label, "1,000,000–1,005,000");
+        assert_eq!(ids.bins[9].label, "1,045,000–1,050,000");
     }
 }

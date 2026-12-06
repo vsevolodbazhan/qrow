@@ -79,18 +79,15 @@ struct HighlightedContent {
     _selection_changes: Vec<Subscription>,
     highlighter: Option<SyntaxHighlighter>,
     theme: Option<Arc<HighlightTheme>>,
-    longest_line: SharedString,
+    /// Candidate widest lines (max conservative display columns and max char
+    /// count) shaped in `render` to size the shared horizontal scroll range.
+    width_candidates: Vec<SharedString>,
 }
 
 impl HighlightedContent {
     fn new(text: &str, json_highlight: bool, cx: &mut Context<CellInspectorView>) -> Self {
         let normalized = text.replace("\r\n", "\n");
-        let longest_line: SharedString = normalized
-            .split('\n')
-            .max_by_key(|line| line.len())
-            .unwrap_or_default()
-            .to_owned()
-            .into();
+        let width_candidates = widest_line_candidates(&normalized);
         let highlighter = if json_highlight && normalized.len() <= MAX_HIGHLIGHT_BYTES {
             let mut hl = SyntaxHighlighter::new("json");
             hl.update(None, &Rope::from_str(&normalized), None);
@@ -131,7 +128,7 @@ impl HighlightedContent {
             _selection_changes: selection_changes,
             highlighter,
             theme: None,
-            longest_line,
+            width_candidates,
         }
     }
 
@@ -472,33 +469,21 @@ impl Render for CellInspectorView {
         } else {
             let content_width = if !self.wrap {
                 Some(*self.max_line_width.get_or_insert_with(|| {
-                    let longest = self
+                    let candidates = self
                         .content
                         .as_ref()
-                        .map(|c| c.longest_line.clone())
+                        .map(|c| c.width_candidates.clone())
                         .unwrap_or_default();
-                    if longest.is_empty() {
+                    if candidates.is_empty() {
                         return px(0.);
                     }
                     let font_size = rems(0.75).to_pixels(rem_size);
                     let mut style = window.text_style();
                     style.font_family = self.code_font.clone();
-                    let measured = if longest.len() <= 2048 {
-                        let run = style.to_run(longest.len());
-                        window
-                            .text_system()
-                            .shape_line(longest, font_size, &[run], None)
-                            .width
-                    } else {
-                        let sample: SharedString = "0".repeat(64).into();
-                        let run = style.to_run(sample.len());
-                        let sample_width = window
-                            .text_system()
-                            .shape_line(sample, font_size, &[run], None)
-                            .width;
-                        let char_count = longest.chars().count() as f32;
-                        sample_width * (char_count / 64.0) * 1.05
-                    };
+                    let measured = candidates
+                        .iter()
+                        .map(|line| measure_line_width(line, font_size, &style, window))
+                        .fold(px(0.), Pixels::max);
                     measured + px(40.)
                 }))
             } else {
@@ -760,6 +745,7 @@ impl Qrow {
             let title_bar = h_flex()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_2()
                 .pr_1()
@@ -768,18 +754,26 @@ impl Qrow {
                         .id("cell-inspector-title")
                         .test_support()
                         .truncate()
-                        .min_w_0()
+                        .min_w(px(48.))
+                        .flex_shrink_1()
                         .child(column_name),
                 )
                 .when_some(data_type, |bar, data_type| {
+                    let full_type = data_type.clone();
                     bar.child(
                         div()
                             .id("cell-inspector-type")
                             .test_support()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .max_w(px(160.))
+                            .truncate()
                             .text_xs()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(cx.theme().muted_foreground)
+                            .tooltip(move |window, cx| {
+                                StatusTooltip::new(full_type.clone(), "").build(None, window, cx)
+                            })
                             .child(data_type),
                     )
                 })
@@ -1058,6 +1052,91 @@ fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+/// Conservative monospace column estimate for selecting candidate widest lines
+/// without shaping every line in a large payload.
+fn estimated_columns(line: &str) -> usize {
+    line.chars()
+        .map(|ch| match ch {
+            '\t' => 4,
+            // Treat CJK, Hangul, fullwidth forms, and emoji as double-width.
+            c if c >= '\u{1100}' => 2,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Return up to two candidate widest lines (max display columns and max char
+/// count) so mixed-script payloads (e.g. Cyrillic + long ASCII, or CJK) never
+/// clip the widest unwrapped line.
+fn widest_line_candidates(text: &str) -> Vec<SharedString> {
+    let mut best_cols: Option<(&str, usize)> = None;
+    let mut best_chars: Option<(&str, usize)> = None;
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let cols = estimated_columns(line);
+        if best_cols.is_none_or(|(_, b)| cols > b) {
+            best_cols = Some((line, cols));
+        }
+        let chars = line.chars().count();
+        if best_chars.is_none_or(|(_, b)| chars > b) {
+            best_chars = Some((line, chars));
+        }
+    }
+    let mut out = Vec::new();
+    if let Some((line, _)) = best_cols {
+        out.push(SharedString::from(line.to_owned()));
+    }
+    if let Some((line, _)) = best_chars
+        && best_cols.is_none_or(|(other, _)| other != line)
+    {
+        out.push(SharedString::from(line.to_owned()));
+    }
+    out
+}
+
+/// Shape `line` directly up to 16 KB; for huge single-line blobs, shape real
+/// prefix and suffix slices from `line` itself and scale by total columns so
+/// wide CJK/emoji lines keep their full scroll width.
+fn measure_line_width(
+    line: &SharedString,
+    font_size: Pixels,
+    style: &gpui_kit::TextStyle,
+    window: &Window,
+) -> Pixels {
+    const DIRECT_SHAPE_LIMIT: usize = 16 * 1024;
+    if line.len() <= DIRECT_SHAPE_LIMIT {
+        let run = style.to_run(line.len());
+        return window
+            .text_system()
+            .shape_line(line.clone(), font_size, &[run], None)
+            .width;
+    }
+    let total_cols = estimated_columns(line.as_ref()).max(1) as f32;
+    let prefix: String = line.chars().take(512).collect();
+    let suffix: String = line
+        .chars()
+        .rev()
+        .take(512)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let sample_rate = |slice: String| -> Pixels {
+        let cols = estimated_columns(&slice).max(1) as f32;
+        let shared: SharedString = slice.into();
+        let run = style.to_run(shared.len());
+        let width = window
+            .text_system()
+            .shape_line(shared, font_size, &[run], None)
+            .width;
+        width / cols
+    };
+    let max_col_width = sample_rate(prefix).max(sample_rate(suffix));
+    max_col_width * total_cols * 1.05
+}
+
 fn relative_highlights(
     styles: Vec<(Range<usize>, HighlightStyle)>,
     range: &Range<usize>,
@@ -1074,7 +1153,29 @@ fn relative_highlights(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CHUNK_BYTES, chunk_ranges};
+    use super::{MAX_CHUNK_BYTES, chunk_ranges, widest_line_candidates};
+
+    #[test]
+    fn widest_line_candidates_handles_mixed_scripts_and_cjk() {
+        let cyrillic = "П".repeat(160); // 320 bytes, 160 cols
+        let ascii = "a".repeat(300); // 300 bytes, 300 cols
+        let text = format!("{cyrillic}\n{ascii}");
+        let candidates = widest_line_candidates(&text);
+        assert!(
+            candidates.iter().any(|c| c.as_ref() == ascii.as_str()),
+            "wider ASCII line must be included even when Cyrillic line has more bytes"
+        );
+
+        let cjk = "漢".repeat(200); // 400 display cols
+        let mixed = format!("{ascii}\n{cjk}");
+        let mixed_candidates = widest_line_candidates(&mixed);
+        assert!(mixed_candidates.iter().any(|c| c.as_ref() == cjk.as_str()));
+        assert!(
+            mixed_candidates
+                .iter()
+                .any(|c| c.as_ref() == ascii.as_str())
+        );
+    }
 
     #[test]
     fn chunk_ranges_never_split_mid_line_and_round_trip() {

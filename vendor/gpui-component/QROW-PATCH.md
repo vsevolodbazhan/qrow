@@ -243,3 +243,7 @@ with the other GPUI crates as one set.
   dialog and its overlay. A zero-length animation would divide by zero, so the
   animation keeps its length and the dialog ignores its progress. Qrow's
   palette fades out with `fade` before it closes.
+- `src/chart/line_chart.rs`: `LineChart::scales` adds `1` to the Y domain when
+  every plotted value is `0` so `ScaleLinear::tick` does not return `None` for
+  a `[0, 0]` domain and all-zero series still render their baseline line, dots,
+  and hover tooltips.

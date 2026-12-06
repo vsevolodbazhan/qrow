@@ -450,3 +450,79 @@ fn cell_inspector_handles_tree_escape_tab_switch_and_workspace_switch(cx: &mut T
     app.click(cx, "submit-workspace-name");
     app.wait_gone(cx, "cell-inspector");
 }
+
+#[gpui_kit::test]
+fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_switch(
+    cx: &mut TestAppContext,
+) {
+    let long_type = "STRUCT<id:BIGINT,user:STRUCT<first_name:STRING,last_name:STRING,email:STRING,preferences:MAP<STRING,ARRAY<STRING>>>,tags:ARRAY<STRING>,created_at:TIMESTAMP>";
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "q-long-type-1",
+                "columns": [{ "name": "event_payload", "type": long_type }],
+                "data": [["{id=1, tags=[a, b]}"]],
+                "stats": { "state": "FINISHED" }
+            })),
+            Reply::page(json!({
+                "id": "q-long-type-2",
+                "columns": [{ "name": "other", "type": "varchar" }],
+                "data": [["second-result"]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![SavedTab {
+            sql: "SELECT event_payload FROM events".into(),
+            ..SavedTab::new(1, Some(server.profile.id))
+        }],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.click(cx, "run");
+    app.wait_until(cx, "result 1", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+
+    // Pin Result 1 before opening the right-side inspector sheet (which covers
+    // the right side of the result toolbar), then inspect the long STRUCT<...>
+    // column and verify the header stays inside the sheet.
+    app.click(cx, "pin-result");
+    app.settle(cx);
+    double_click_cell(&app, cx, 0, 1);
+    app.wait_for(cx, "cell-inspector");
+    app.update(cx, |window, _| {
+        let sheet = window.find("sheet-content").bounds();
+        let title = window.find("cell-inspector-title").bounds();
+        let dtype = window.find("cell-inspector-type").bounds();
+        let row_lbl = window.find("cell-inspector-row-label").bounds();
+        let next_btn = window.find("cell-inspector-next-row").bounds();
+        let close_btn = window.within("sheet-content").find("close").bounds();
+        assert!(title.size.width > gpui_kit::px(20.));
+        assert!(dtype.right() <= row_lbl.left() + gpui_kit::px(1.));
+        assert!(row_lbl.right() <= next_btn.left() + gpui_kit::px(1.));
+        assert!(next_btn.right() <= close_btn.left() + gpui_kit::px(1.));
+        assert!(close_btn.right() <= sheet.right() + gpui_kit::px(1.));
+    });
+
+    // Run Result 2 (which has no selection yet), then step result tabs via
+    // keyboard action (NextResultTab) and verify the inspector syncs.
+    app.click(cx, "run");
+    app.wait_for(cx, "result-tab-2");
+    app.wait_for(cx, "cell-inspector-empty");
+
+    // Step back to Result 1 via keyboard NextResultTab -> restores Result 1's selected cell.
+    app.click(cx, connection_row(server.profile.id));
+    app.settle(cx);
+    app.dispatch(cx, qrow::ui::NextResultTab);
+    app.wait_for(cx, "cell-inspector-content");
+    // Step again to Result 2 -> returns to unavailable state.
+    app.dispatch(cx, qrow::ui::NextResultTab);
+    app.wait_for(cx, "cell-inspector-empty");
+}

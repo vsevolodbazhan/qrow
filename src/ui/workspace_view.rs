@@ -604,8 +604,13 @@ impl Qrow {
         results::set_transposed(&table, transposed, cx);
         let tab = &mut self.tabs[self.active];
         tab.shown_result_mut().chart_open = false;
+        let hidden_chart = tab.shown_result().chart.clone();
+        if let Some(chart) = hidden_chart {
+            chart.update(cx, |view, cx| view.set_visible(false, window, cx));
+        }
         self.restore_results(cx);
         self.tabs[self.active].panel.user_select(Panel::Results);
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 
@@ -628,6 +633,8 @@ impl Qrow {
             let chart =
                 cx.new(|cx| result_chart::ResultChartView::new(result_id, table, window, cx));
             self.tabs[self.active].shown_result_mut().chart = Some(chart);
+        } else if let Some(chart) = result.chart.clone() {
+            chart.update(cx, |view, cx| view.set_visible(next_open, window, cx));
         }
         self.tabs[self.active].shown_result_mut().chart_open = next_open;
         self.restore_results(cx);

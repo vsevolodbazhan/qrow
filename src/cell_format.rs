@@ -14,8 +14,12 @@ pub const MAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
 /// Indentation added at each nesting level when pretty-printing nested values.
 const INDENT: &str = "  ";
 
-/// Maximum nesting depth indented by the structured fallback formatter.
+/// Maximum nesting depth indented by the JSON and nested formatters.
 const MAX_NESTING_DEPTH: usize = 64;
+
+/// Maximum formatted output byte length before falling back to raw text so
+/// deeply indented payloads cannot allocate excessive memory.
+const MAX_FORMATTED_BYTES: usize = 4 * 1024 * 1024;
 
 /// The structural kind detected for a cell value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,18 +147,22 @@ impl FormattedCell {
             TypeHint::Nested(kind) => Some(kind),
             TypeHint::Json | TypeHint::Other => looks_like_nested_literal(trimmed),
         };
-        if let Some(kind) = nested_kind
-            && let Some(pretty) = pretty_nested(trimmed)
-        {
-            return Self {
-                format: DetectedFormat::Nested(kind),
-                raw: raw.to_owned(),
-                formatted: Some(pretty),
-                formatting_skipped_for_size: false,
-                byte_len,
-                char_len,
-                raw_line_count,
-            };
+        if let Some(kind) = nested_kind {
+            let allow_equals_kv = matches!(
+                kind,
+                NestedKind::Struct | NestedKind::Map | NestedKind::Nested
+            );
+            if let Some(pretty) = pretty_nested_inner(trimmed, allow_equals_kv) {
+                return Self {
+                    format: DetectedFormat::Nested(kind),
+                    raw: raw.to_owned(),
+                    formatted: Some(pretty),
+                    formatting_skipped_for_size: false,
+                    byte_len,
+                    char_len,
+                    raw_line_count,
+                };
+            }
         }
 
         Self {
@@ -245,19 +253,25 @@ fn pretty_json(trimmed: &str, allow_scalar: bool) -> Option<String> {
     if !allow_scalar && !is_container {
         return None;
     }
-    Some(format_valid_json(trimmed))
+    format_valid_json(trimmed)
 }
 
 /// Format an already-validated JSON document while preserving exact key order,
 /// duplicate object keys, and exact numeric literals.
-fn format_valid_json(valid_json: &str) -> String {
-    let mut out = String::with_capacity(valid_json.len() + valid_json.len() / 4);
+///
+/// Returns `None` if nesting exceeds [`MAX_NESTING_DEPTH`] or formatted output
+/// would exceed [`MAX_FORMATTED_BYTES`].
+fn format_valid_json(valid_json: &str) -> Option<String> {
+    let mut out = String::with_capacity((valid_json.len() + valid_json.len() / 4).min(64 * 1024));
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut chars = valid_json.chars().peekable();
 
     while let Some(ch) = chars.next() {
+        if out.len() > MAX_FORMATTED_BYTES {
+            return None;
+        }
         if in_string {
             out.push(ch);
             if escaped {
@@ -290,6 +304,9 @@ fn format_valid_json(valid_json: &str) -> String {
                         }
                     }
                 } else {
+                    if depth >= MAX_NESTING_DEPTH {
+                        return None;
+                    }
                     depth += 1;
                     out.push(ch);
                     out.push('\n');
@@ -315,7 +332,7 @@ fn format_valid_json(valid_json: &str) -> String {
         }
     }
 
-    out
+    (out.len() <= MAX_FORMATTED_BYTES).then_some(out)
 }
 
 /// Detect Spark/Postgres/Trino nested literals when the column type is generic
@@ -457,22 +474,31 @@ fn outer_delimiters_span_whole_value(trimmed: &str, open: char, close: char) -> 
 /// Postgres arrays (`{{1,2},{3,4}}`), and Postgres/Trino composites
 /// (`(foo,"bar,baz",123)`).
 ///
-/// Returns `None` if delimiters are unbalanced or no container is present.
+/// Returns `None` if delimiters are unbalanced, nesting exceeds the depth limit,
+/// or formatted output exceeds the formatted size limit.
 pub fn pretty_nested(input: &str) -> Option<String> {
+    pretty_nested_inner(input, true)
+}
+
+fn pretty_nested_inner(input: &str, allow_equals_kv: bool) -> Option<String> {
     let trimmed = input.trim();
     let first = trimmed.chars().next()?;
     if !matches!(first, '{' | '[' | '(') {
         return None;
     }
 
-    let mut stack: Vec<char> = Vec::new();
-    let mut out = String::with_capacity(trimmed.len() + trimmed.len() / 4);
+    // Track `(open_delimiter, expected_close, entry_has_kv)` per container level.
+    let mut stack: Vec<(char, char, bool)> = Vec::new();
+    let mut out = String::with_capacity((trimmed.len() + trimmed.len() / 4).min(64 * 1024));
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut at_token_start = true;
     let mut chars = trimmed.chars().peekable();
 
     while let Some(ch) = chars.next() {
+        if out.len() > MAX_FORMATTED_BYTES {
+            return None;
+        }
         if let Some(q) = quote {
             out.push(ch);
             if escaped {
@@ -522,7 +548,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                     if stack.len() >= MAX_NESTING_DEPTH {
                         return None;
                     }
-                    stack.push(closing);
+                    stack.push((ch, closing, false));
                     out.push(ch);
                     out.push('\n');
                     push_indent(&mut out, stack.len());
@@ -531,7 +557,7 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                 }
             }
             '}' | ']' | ')' => {
-                let expected = stack.pop()?;
+                let (_, expected, _) = stack.pop()?;
                 if expected != ch {
                     return None;
                 }
@@ -547,33 +573,52 @@ pub fn pretty_nested(input: &str) -> Option<String> {
                 out.push('\n');
                 push_indent(&mut out, stack.len());
                 skip_horizontal_ws(&mut chars);
+                if let Some(top) = stack.last_mut() {
+                    top.2 = false;
+                }
                 at_token_start = true;
             }
-            '=' if !stack.is_empty() => {
-                if matches!(chars.peek(), Some('=')) {
-                    // Preserve `==` (and runs such as base64 padding `abc==`) verbatim.
-                    out.push('=');
-                    while matches!(chars.peek(), Some('=')) {
-                        out.push(chars.next().unwrap());
-                    }
-                    at_token_start = false;
-                } else {
+            '=' if allow_equals_kv
+                && stack
+                    .last()
+                    .is_some_and(|&(open, _, has_kv)| open == '{' && !has_kv) =>
+            {
+                let next = chars.peek().copied();
+                let is_kv_separator = !matches!(next, None | Some('=' | ',' | '}' | ']' | ')'))
+                    && current_line_looks_like_field_key(&out);
+                if is_kv_separator {
                     if !out.ends_with(' ') && !out.ends_with('\n') {
                         out.push(' ');
                     }
                     out.push('=');
                     out.push(' ');
                     skip_horizontal_ws(&mut chars);
+                    if let Some(top) = stack.last_mut() {
+                        top.2 = true;
+                    }
                     at_token_start = true;
+                } else {
+                    out.push('=');
+                    while matches!(chars.peek(), Some('=')) {
+                        out.push(chars.next().unwrap());
+                    }
+                    at_token_start = false;
                 }
             }
-            '-' if !stack.is_empty() && chars.peek() == Some(&'>') => {
+            '-' if stack
+                .last()
+                .is_some_and(|&(open, _, has_kv)| open == '{' && !has_kv)
+                && chars.peek() == Some(&'>') =>
+            {
                 chars.next();
                 if !out.ends_with(' ') && !out.ends_with('\n') {
                     out.push(' ');
                 }
                 out.push_str("-> ");
                 skip_horizontal_ws(&mut chars);
+                if let Some(top) = stack.last_mut() {
+                    top.2 = true;
+                }
                 at_token_start = true;
             }
             c if c == '\n' || c == '\r' => {
@@ -595,11 +640,21 @@ pub fn pretty_nested(input: &str) -> Option<String> {
         }
     }
 
-    if quote.is_some() || !stack.is_empty() {
+    if quote.is_some() || !stack.is_empty() || out.len() > MAX_FORMATTED_BYTES {
         return None;
     }
 
     Some(out)
+}
+
+/// True when the current line prefix before `=` looks like a Spark struct/map
+/// key (non-empty and free of URL/query punctuation such as `/` or `?`).
+fn current_line_looks_like_field_key(out: &str) -> bool {
+    let line = out.rsplit('\n').next().unwrap_or(out).trim();
+    !line.is_empty()
+        && !line
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '&' | ':' | '"' | '\''))
 }
 
 fn matching_close(open: char) -> char {
@@ -765,6 +820,47 @@ mod tests {
         assert_eq!(
             cell.formatted.as_deref().unwrap(),
             "{\n  token = abc==,\n  name = O'Brien,\n  note = don't,\n  other = won't,\n  quoted = 'a, b',\n  esc = 'O''Brien'\n}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_json_falls_back_to_raw_without_memory_blowup() {
+        let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(deep.len() < MAX_FORMAT_BYTES);
+        let cell = FormattedCell::new(Some(&deep), "JSONB");
+        assert!(!cell.has_formatted());
+        assert_eq!(cell.raw, deep);
+    }
+
+    #[test]
+    fn postgres_composite_and_array_preserve_equals_signs_verbatim() {
+        let composite = FormattedCell::new(Some("(YWI=,7)"), "record");
+        assert_eq!(composite.format, DetectedFormat::Nested(NestedKind::Row));
+        assert_eq!(
+            composite.formatted.as_deref().unwrap(),
+            "(\n  YWI=,\n  7\n)"
+        );
+
+        let pg_array = FormattedCell::new(Some("{https://x?a=b,https://y?c=d}"), "text[]");
+        assert_eq!(pg_array.format, DetectedFormat::Nested(NestedKind::Array));
+        assert_eq!(
+            pg_array.formatted.as_deref().unwrap(),
+            "{\n  https://x?a=b,\n  https://y?c=d\n}"
+        );
+
+        let untyped_url = FormattedCell::new(Some("{https://x?a=b,https://y?c=d}"), "STRING");
+        assert_eq!(
+            untyped_url.formatted.as_deref().unwrap(),
+            "{\n  https://x?a=b,\n  https://y?c=d\n}"
+        );
+
+        let spark_struct = FormattedCell::new(
+            Some("{token=YWI=, url=https://x?a=b&c=d}"),
+            "STRUCT<token:STRING>",
+        );
+        assert_eq!(
+            spark_struct.formatted.as_deref().unwrap(),
+            "{\n  token = YWI=,\n  url = https://x?a=b&c=d\n}"
         );
     }
 }

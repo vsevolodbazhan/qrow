@@ -798,6 +798,7 @@ impl Results {
                     let data = state.delegate_mut();
                     // A column name is not a result row.
                     data.menu_row = None;
+                    data.menu_cell = None;
                     if !data.line_selected(r) {
                         data.select_columns(r, false);
                     }
@@ -1077,6 +1078,7 @@ impl TableDelegate for Results {
                             data.select_rows(row, event.modifiers.shift)
                         }
                         Some((row, column)) => {
+                            data.menu_cell = None;
                             data.select_cell(row, column, event.modifiers.shift);
                             if event.click_count >= 2 && !event.modifiers.shift {
                                 data.drag = None;
@@ -1691,6 +1693,7 @@ pub fn set_transposed(table: &Entity<TableState<Results>>, transposed: bool, cx:
         // The drag task releases the pointer on its next turn.
         data.drag = None;
         data.menu_row = None;
+        data.menu_cell = None;
         let focus = data.selection.map(|selection| selection.focus);
         state
             .horizontal_scroll_handle

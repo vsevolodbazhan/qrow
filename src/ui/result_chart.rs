@@ -10,16 +10,18 @@ use crate::chart_data::{
 use crate::model::Column;
 use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
-    ActiveTheme as _, FocusableExt as _, Icon, IndexPath, Selectable as _, Sizable as _,
+    ActiveTheme as _, FocusableExt as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     chart::{BarChart, LineChart},
     h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
     plot::{
         AXIS_GAP, AxisText, Grid, IntoPlot, Plot, PlotAxis,
         label::{TEXT_GAP, TEXT_SIZE},
         scale::{Scale, ScaleLinear},
         tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState},
     },
+    popover::Popover,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     v_flex,
 };
@@ -76,6 +78,12 @@ pub(super) struct ResultChartView {
     /// temporal strings could not be sampled yet); cleared once rows arrive or
     /// the user picks any chart control manually.
     auto_detect_on_rows: bool,
+    /// Whether this chart is currently shown instead of the result table.
+    /// Hidden charts defer rebuilds until reopened so streaming queries do not
+    /// re-aggregate rows offscreen.
+    visible: bool,
+    /// True when the table changed while `visible` was false.
+    dirty: bool,
     /// Indices into `columns` backing the current X and Y pickers.
     x_options: Vec<usize>,
     /// `None` entry at index 0 in Bar mode represents "Row count".
@@ -236,6 +244,8 @@ impl ResultChartView {
             row_count,
             preserved: None,
             auto_detect_on_rows,
+            visible: true,
+            dirty: false,
             x_options: Vec::new(),
             y_options: Vec::new(),
             x_select,
@@ -248,8 +258,27 @@ impl ResultChartView {
         view
     }
 
+    /// Update visibility when toggling between Chart and Table views. Reopening
+    /// a dirty chart catches up from the latest table state immediately.
+    pub(super) fn set_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.visible = visible;
+        if visible && self.dirty {
+            self.dirty = false;
+            self.sync_from_table(window, cx);
+        }
+    }
+
     /// Re-read the table when its schema or loaded row count changed.
     pub(super) fn sync_from_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.dirty = true;
+            return;
+        }
         let (columns_empty, schema_changed, rows_changed) = {
             let data = self.table.read(cx).delegate();
             (
@@ -295,21 +324,19 @@ impl ResultChartView {
                         // Identical schema: preserve every setting and index.
                         self.config = prev_cfg;
                         self.auto_detect_on_rows = false;
-                    } else if let Some(x_name) = prev_cfg
+                    } else if let Some(x_ix) = prev_cfg
                         .x_column
-                        .and_then(|c| prev_cols.get(c))
-                        .map(|c| c.name.as_str())
-                        && let Some(x_ix) = self.columns.iter().position(|c| c.name == x_name)
+                        .and_then(|c| remap_column(&prev_cols, c, &self.columns))
                     {
                         let mut reconciled = ChartConfig::auto_detect(&self.columns, &data.rows);
                         reconciled.kind = prev_cfg.kind;
                         reconciled.x_column = Some(x_ix);
                         reconciled.aggregation = prev_cfg.aggregation;
                         reconciled.bins = prev_cfg.bins;
-                        reconciled.y_column = prev_cfg
-                            .y_column
-                            .and_then(|c| prev_cols.get(c))
-                            .and_then(|y| self.columns.iter().position(|c| c.name == y.name));
+                        reconciled.y_column = match prev_cfg.y_column {
+                            Some(c) => remap_column(&prev_cols, c, &self.columns),
+                            None => None,
+                        };
                         reconciled.switch_kind(reconciled.kind, &self.columns, &data.rows);
                         self.config = reconciled;
                         self.auto_detect_on_rows = false;
@@ -470,21 +497,26 @@ impl ResultChartView {
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         ChartControlsBar {
             frame: div().w_full().h_10().flex_shrink_0().into_any_element(),
-            full: self.controls_row(true, cx),
-            compact: self.controls_row(false, cx),
+            full: self.controls_row(ControlsTier::Full, cx),
+            compact: self.controls_row(ControlsTier::Compact, cx),
+            overflow: self.controls_row(ControlsTier::Overflow, cx),
         }
     }
 
-    fn controls_row(&self, include_summary: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn controls_row(&self, tier: ControlsTier, cx: &mut Context<Self>) -> AnyElement {
         let kind = self.config.kind;
         let show_y = matches!(kind, ChartKind::Line | ChartKind::Bar | ChartKind::Scatter);
         let show_agg = match &self.dataset {
             ChartDataset::Bar(_) => self.config.y_column.is_some(),
-            ChartDataset::Line(series) => series.aggregated,
+            ChartDataset::Line(series) => {
+                series.aggregated || self.config.aggregation == Aggregation::Count
+            }
             _ => kind == ChartKind::Bar && self.config.y_column.is_some(),
         };
         let show_bins = kind == ChartKind::Histogram;
         let summary = self.dataset.summary();
+        let is_full = tier == ControlsTier::Full;
+        let is_overflow = tier == ControlsTier::Overflow;
 
         let x_picker = Select::new(&self.x_select)
             .id("chart-x-select")
@@ -504,52 +536,86 @@ impl ResultChartView {
                 "X axis column"
             });
 
+        let kind_icon = |candidate: ChartKind| match candidate {
+            ChartKind::Line => AssetIconName::ChartLine,
+            ChartKind::Bar => AssetIconName::ChartColumn,
+            ChartKind::Scatter => AssetIconName::ChartScatter,
+            ChartKind::Histogram => AssetIconName::ChartBar,
+        };
+
+        let kind_controls: AnyElement = if is_overflow {
+            let weak = cx.weak_entity();
+            Button::new("chart-kind-menu")
+                .small()
+                .ghost()
+                .icon(Icon::new(kind_icon(kind)))
+                .tooltip(format!("Chart type: {}", kind.label()))
+                .accessibility_label(format!("Chart type: {}", kind.label()))
+                .dropdown_menu(move |menu, _, _| {
+                    ChartKind::ALL.into_iter().fold(menu, |menu, candidate| {
+                        let weak = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new(format!("{} chart", candidate.label()))
+                                .checked(kind == candidate)
+                                .on_click(move |_, window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.set_kind(candidate, window, cx)
+                                    });
+                                }),
+                        )
+                    })
+                })
+                .into_any_element()
+        } else {
+            h_flex()
+                .id("result-chart-kinds")
+                .flex_shrink_0()
+                .gap_1()
+                .children(ChartKind::ALL.into_iter().map(|candidate| {
+                    let label = candidate.label();
+                    Button::new(SharedString::from(format!("chart-kind-{}", candidate.id())))
+                        .small()
+                        .ghost()
+                        .icon(Icon::new(kind_icon(candidate)))
+                        .selected(kind == candidate)
+                        .tooltip(format!("{label} chart"))
+                        .accessibility_label(format!("{label} chart"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_kind(candidate, window, cx)
+                        }))
+                }))
+                .into_any_element()
+        };
+
+        let result_id = self.result_id;
         h_flex()
             .id("result-chart-controls")
             .test_support()
             .w_full()
             .h_10()
             .flex_shrink_0()
-            .px_3()
-            .gap_2()
+            .when(is_overflow, |bar| bar.px_2().gap_1())
+            .when(!is_overflow, |bar| bar.px_3().gap_2())
             .items_center()
             .overflow_hidden()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .id("result-chart-kinds")
-                    .flex_shrink_0()
-                    .gap_1()
-                    .children(ChartKind::ALL.into_iter().map(|candidate| {
-                        let icon = match candidate {
-                            ChartKind::Line => AssetIconName::ChartLine,
-                            ChartKind::Bar => AssetIconName::ChartColumn,
-                            ChartKind::Scatter => AssetIconName::ChartScatter,
-                            ChartKind::Histogram => AssetIconName::ChartBar,
-                        };
-                        let label = candidate.label();
-                        Button::new(SharedString::from(format!("chart-kind-{}", candidate.id())))
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(icon))
-                            .selected(kind == candidate)
-                            .tooltip(format!("{label} chart"))
-                            .accessibility_label(format!("{label} chart"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_kind(candidate, window, cx)
-                            }))
-                    })),
-            )
-            .child(div().w(px(1.)).h_4().flex_shrink_0().bg(cx.theme().border))
-            .child(if include_summary {
-                div().w_40().flex_shrink_0().child(x_picker.w_full())
-            } else {
-                div()
+            .child(kind_controls)
+            .when(!is_overflow, |bar| {
+                bar.child(div().w(px(1.)).h_4().flex_shrink_0().bg(cx.theme().border))
+            })
+            .child(match tier {
+                ControlsTier::Full => div().w_40().flex_shrink_0().child(x_picker.w_full()),
+                ControlsTier::Compact => div()
                     .flex_1()
                     .min_w(px(56.))
                     .max_w(px(160.))
-                    .child(x_picker.w_full())
+                    .child(x_picker.w_full()),
+                ControlsTier::Overflow => div()
+                    .flex_1()
+                    .min_w(px(44.))
+                    .max_w(px(140.))
+                    .child(x_picker.w_full()),
             })
             .when(show_y, |bar| {
                 let y_picker = Select::new(&self.y_select)
@@ -561,14 +627,18 @@ impl ResultChartView {
                     .disabled(self.y_options.is_empty())
                     .menu_width(px(220.))
                     .accessibility_label("Y axis column");
-                bar.child(if include_summary {
-                    div().w_40().flex_shrink_0().child(y_picker.w_full())
-                } else {
-                    div()
+                bar.child(match tier {
+                    ControlsTier::Full => div().w_40().flex_shrink_0().child(y_picker.w_full()),
+                    ControlsTier::Compact => div()
                         .flex_1()
                         .min_w(px(56.))
                         .max_w(px(160.))
-                        .child(y_picker.w_full())
+                        .child(y_picker.w_full()),
+                    ControlsTier::Overflow => div()
+                        .flex_1()
+                        .min_w(px(44.))
+                        .max_w(px(140.))
+                        .child(y_picker.w_full()),
                 })
             })
             .when(show_agg, |bar| {
@@ -578,15 +648,22 @@ impl ResultChartView {
                     .focus_ring(false)
                     .menu_width(px(140.))
                     .accessibility_label("Aggregation");
-                bar.child(if include_summary {
-                    div().w(rems(7.)).flex_shrink_0().child(agg_picker.w_full())
-                } else {
-                    div()
+                bar.child(match tier {
+                    ControlsTier::Full => {
+                        div().w(rems(7.)).flex_shrink_0().child(agg_picker.w_full())
+                    }
+                    ControlsTier::Compact => div()
                         .flex_shrink_1()
                         .min_w(px(54.))
                         .w(rems(6.5))
                         .max_w(rems(7.))
-                        .child(agg_picker.w_full())
+                        .child(agg_picker.w_full()),
+                    ControlsTier::Overflow => div()
+                        .flex_shrink_1()
+                        .min_w(px(46.))
+                        .w(rems(5.5))
+                        .max_w(rems(6.5))
+                        .child(agg_picker.w_full()),
                 })
             })
             .when(show_bins, |bar| {
@@ -596,21 +673,26 @@ impl ResultChartView {
                     .focus_ring(false)
                     .menu_width(px(140.))
                     .accessibility_label("Bin count");
-                bar.child(if include_summary {
-                    div()
+                bar.child(match tier {
+                    ControlsTier::Full => div()
                         .w(rems(7.))
                         .flex_shrink_0()
-                        .child(bins_picker.w_full())
-                } else {
-                    div()
+                        .child(bins_picker.w_full()),
+                    ControlsTier::Compact => div()
                         .flex_shrink_1()
                         .min_w(px(54.))
                         .w(rems(6.5))
                         .max_w(rems(7.))
-                        .child(bins_picker.w_full())
+                        .child(bins_picker.w_full()),
+                    ControlsTier::Overflow => div()
+                        .flex_shrink_1()
+                        .min_w(px(46.))
+                        .w(rems(5.5))
+                        .max_w(rems(6.5))
+                        .child(bins_picker.w_full()),
                 })
             })
-            .when(include_summary && !summary.is_empty(), |bar| {
+            .when(is_full && !summary.is_empty(), |bar| {
                 bar.child(div().flex_1().min_w_0()).child(
                     div()
                         .id("result-chart-summary")
@@ -621,7 +703,35 @@ impl ResultChartView {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .aria_label(summary.clone())
-                        .child(summary),
+                        .child(summary.clone()),
+                )
+            })
+            .when(!is_full && !summary.is_empty(), |bar| {
+                let info_text: SharedString = summary.into();
+                let popover_text = info_text.clone();
+                bar.child(
+                    Popover::new(SharedString::from(format!(
+                        "chart-summary-popover-{result_id}"
+                    )))
+                    .trigger(
+                        Button::new("chart-summary-info")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Info)
+                            .tooltip(info_text.clone())
+                            .accessibility_label(format!("Chart details: {info_text}")),
+                    )
+                    .content(move |_, _, cx| {
+                        div()
+                            .id("chart-summary-popover-content")
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(popover_text.clone())
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(popover_text.clone())
+                            .into_any_element()
+                    }),
                 )
             })
             .into_any_element()
@@ -803,13 +913,52 @@ impl Render for ResultChartView {
     }
 }
 
-/// Chooses between the full chart controls bar (fixed-width pickers + summary)
-/// and a compact bar (flex-shrinking pickers without summary) using real
-/// measured intrinsic width so controls never clip at narrow pane widths.
+/// Remap a selected column index from `prev_cols` into `new_cols`, preserving
+/// duplicate occurrence index when the count of columns with that name did not
+/// change (e.g. an unrelated column was added) and refusing to guess when the
+/// duplicate count changed ambiguously.
+fn remap_column(prev_cols: &[Column], prev_ix: usize, new_cols: &[Column]) -> Option<usize> {
+    let prev = prev_cols.get(prev_ix)?;
+    let prev_matches = prev_cols.iter().filter(|c| c.name == prev.name).count();
+    let occurrence = prev_cols[..prev_ix]
+        .iter()
+        .filter(|c| c.name == prev.name)
+        .count();
+    let new_matches: Vec<usize> = new_cols
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, c)| (c.name == prev.name).then_some(ix))
+        .collect();
+    if new_matches.len() == 1 {
+        return Some(new_matches[0]);
+    }
+    if new_matches.len() == prev_matches {
+        return new_matches.get(occurrence).copied();
+    }
+    // Narrow by matching data type when duplicate counts differ.
+    let typed_matches: Vec<usize> = new_matches
+        .into_iter()
+        .filter(|&ix| new_cols[ix].data_type == prev.data_type)
+        .collect();
+    (typed_matches.len() == 1).then(|| typed_matches[0])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlsTier {
+    Full,
+    Compact,
+    Overflow,
+}
+
+/// Chooses between the full chart controls bar (fixed-width pickers + inline
+/// summary), compact bar (flex-shrinking pickers + summary info popover), and
+/// overflow bar (chart-type dropdown + compact pickers + summary info popover)
+/// using real measured widths so controls never clip even at ~298 px.
 struct ChartControlsBar {
     frame: AnyElement,
     full: AnyElement,
     compact: AnyElement,
+    overflow: AnyElement,
 }
 
 impl IntoElement for ChartControlsBar {
@@ -821,7 +970,7 @@ impl IntoElement for ChartControlsBar {
 
 impl Element for ChartControlsBar {
     type RequestLayoutState = ();
-    type PrepaintState = bool;
+    type PrepaintState = u8;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -848,13 +997,20 @@ impl Element for ChartControlsBar {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> bool {
-        let intrinsic = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
-        let show_full = self.full.layout_as_root(intrinsic, window, cx).width <= bounds.size.width;
-        let row = if show_full {
-            &mut self.full
+    ) -> u8 {
+        let max_space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let min_space = size(AvailableSpace::MinContent, AvailableSpace::MaxContent);
+        let mode = if self.full.layout_as_root(max_space, window, cx).width <= bounds.size.width {
+            0
+        } else if self.compact.layout_as_root(min_space, window, cx).width <= bounds.size.width {
+            1
         } else {
-            &mut self.compact
+            2
+        };
+        let row = match mode {
+            0 => &mut self.full,
+            1 => &mut self.compact,
+            _ => &mut self.overflow,
         };
         row.layout_as_root(
             size(
@@ -865,7 +1021,7 @@ impl Element for ChartControlsBar {
             cx,
         );
         row.prepaint_at(bounds.origin, window, cx);
-        show_full
+        mode
     }
 
     fn paint(
@@ -874,14 +1030,14 @@ impl Element for ChartControlsBar {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        show_full: &mut bool,
+        mode: &mut u8,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let row = if *show_full {
-            &mut self.full
-        } else {
-            &mut self.compact
+        let row = match *mode {
+            0 => &mut self.full,
+            1 => &mut self.compact,
+            _ => &mut self.overflow,
         };
         row.paint(window, cx);
     }

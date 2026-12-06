@@ -349,6 +349,7 @@ impl Qrow {
         if focused {
             self.focus_shown_result(window, cx);
         }
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 

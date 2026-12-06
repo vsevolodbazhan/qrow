@@ -2277,6 +2277,7 @@ impl Qrow {
             && !self.assistant_maximized()
             && !self.settings.results_minimized;
         let mut waits = Vec::new();
+        let active_result_before = self.tabs.get(self.active).map(|tab| tab.shown_result().id);
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             let events: Vec<_> = tab
                 .worker
@@ -2359,6 +2360,9 @@ impl Qrow {
         for (index, (sign_in, sql)) in waits {
             self.tabs[index].busy = false;
             self.wait_for_sign_in(index, sign_in, sql, cx);
+        }
+        if self.tabs.get(self.active).map(|tab| tab.shown_result().id) != active_result_before {
+            self.sync_cell_inspector(cx);
         }
         changed
     }

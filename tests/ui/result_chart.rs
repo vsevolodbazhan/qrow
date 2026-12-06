@@ -285,7 +285,7 @@ fn result_chart_handles_duplicate_column_names_row_count_and_narrow_overflow(
         vec![
             done(),
             Reply::page(json!({
-                "id": "q-dup",
+                "id": "q-dup-1",
                 "columns": [
                     { "name": "grp", "type": "varchar" },
                     { "name": "grp", "type": "varchar" },
@@ -294,6 +294,21 @@ fn result_chart_handles_duplicate_column_names_row_count_and_narrow_overflow(
                 "data": [
                     ["east", "alpha", 10.0],
                     ["west", "beta", 25.0]
+                ],
+                "stats": { "state": "FINISHED" }
+            })),
+            // Rerun with an unrelated column appended: must preserve `grp (#2)` selection.
+            Reply::page(json!({
+                "id": "q-dup-2",
+                "columns": [
+                    { "name": "grp", "type": "varchar" },
+                    { "name": "grp", "type": "varchar" },
+                    { "name": "Row count", "type": "double" },
+                    { "name": "extra", "type": "varchar" }
+                ],
+                "data": [
+                    ["east", "alpha", 10.0, "x"],
+                    ["west", "beta", 25.0, "y"]
                 ],
                 "stats": { "state": "FINISHED" }
             })),
@@ -339,19 +354,50 @@ fn result_chart_handles_duplicate_column_names_row_count_and_narrow_overflow(
         assert!(window.try_find("result-chart-bar").is_some());
     });
 
-    // Narrow window: chart controls hide summary cleanly while keeping X/Y/Agg inside bounds.
-    cx.simulate_window_resize(app.window, size(px(620.), px(650.)));
+    // Rerun with an extra column appended: must preserve `grp (#2)` rather than
+    // jumping back to the first `grp` column.
+    app.click(cx, "run");
+    app.wait_until(
+        cx,
+        "rerun preserves duplicate occurrence",
+        Duration::from_secs(10),
+        |window, _| {
+            value(window, "chart-x-select".to_owned()).as_deref() == Some("X: grp (#2)")
+                && window.try_find("result-chart-bar").is_some()
+        },
+    );
+
+    // Narrow window (~300px center pane with sidebar open): chart controls switch
+    // to overflow tier (`chart-kind-menu`) and keep X/Y/Agg + `chart-summary-info`
+    // disclosure completely inside bounds.
+    cx.simulate_window_resize(app.window, size(px(540.), px(650.)));
     app.settle(cx);
     app.update(cx, |window, _| {
         let bar = window.find("result-chart-controls").bounds();
+        let kind_menu = window.find("chart-kind-menu").bounds();
         let x_sel = window.find("chart-x-select").bounds();
         let y_sel = window.find("chart-y-select").bounds();
         let agg_sel = window.find("chart-agg-select").bounds();
+        let info = window.find("chart-summary-info").bounds();
+        assert!(kind_menu.right() <= x_sel.left() + px(1.));
         assert!(x_sel.right() <= bar.right() + px(1.));
         assert!(y_sel.right() <= bar.right() + px(1.));
         assert!(agg_sel.right() <= bar.right() + px(1.));
+        assert!(info.right() <= bar.right() + px(1.));
         assert!(window.try_find("result-chart-summary").is_none());
     });
+    // Clicking the info button reveals the full summary disclosure in a popover.
+    app.click(cx, "chart-summary-info");
+    app.wait_for(cx, "chart-summary-popover-content");
+    app.update(cx, |window, _| {
+        assert!(
+            label(window, "chart-summary-popover-content")
+                .unwrap_or_default()
+                .contains("2 rows")
+        );
+    });
+    app.press(cx, "escape");
+    app.settle(cx);
 
     // Switch back to table view at a very narrow width -> overflow menu exposes actions.
     app.click(cx, "toggle-chart");
