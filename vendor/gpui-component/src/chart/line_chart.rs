@@ -18,7 +18,10 @@ use crate::{
     },
 };
 
-use super::{HOVER_DOT_SIZE, build_point_x_labels, hover_halo_size, pointer_spring};
+use super::{
+    HOVER_DOT_SIZE, build_point_x_labels, fit_label_stride, hover_halo_size,
+    max_category_label_width, pointer_spring,
+};
 
 /// The hover a line chart paints, sampled once per frame in [`Plot::hover`].
 #[derive(Clone, Copy)]
@@ -190,11 +193,24 @@ where
         // Draw X axis
         let mut axis = PlotAxis::new().stroke(cx.theme().border);
         if self.x_axis {
+            // Thin the labels so that they do not overlap at the current width.
+            let spacing = match (self.data.first(), self.data.get(1)) {
+                (Some(a), Some(b)) => match (x.tick(&x_fn(a)), x.tick(&x_fn(b))) {
+                    (Some(ta), Some(tb)) => (tb - ta).abs(),
+                    _ => 0.,
+                },
+                _ => 0.,
+            };
+            let stride = fit_label_stride(
+                max_category_label_width(&self.data, x_fn.as_ref(), window),
+                spacing,
+                self.tick_margin,
+            );
             let labels = build_point_x_labels(
                 &self.data,
                 x_fn.as_ref(),
                 &x,
-                self.tick_margin,
+                stride,
                 cx.theme().muted_foreground,
             );
             axis = axis.x(height).x_label(labels);

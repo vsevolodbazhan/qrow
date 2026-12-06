@@ -19,7 +19,10 @@ use crate::{
     },
 };
 
-use super::{build_band_labels, pointer_spring};
+use super::{
+    LABEL_MIN_GAP, build_band_labels, clamp_centered_label_x, fit_label_stride,
+    max_category_label_width, pointer_spring,
+};
 
 /// Space reserved along the band axis for the value-axis tick labels, in pixels.
 ///
@@ -497,30 +500,53 @@ where
                     // `x_label`, because a chart with negative values needs them
                     // on either side of the zero line: each label goes on the side
                     // its own bar leaves empty.
-                    let labels = self
+                    // Thin the labels so that they do not overlap at the
+                    // current width, and keep the edge labels inside the chart.
+                    let stride = fit_label_stride(
+                        max_category_label_width(&self.data, band_fn.as_ref(), window),
+                        band_scale.step(),
+                        self.tick_margin,
+                    );
+                    let mut labels = Vec::new();
+                    // Right edge of the last kept label. Clamping the edge
+                    // labels can move them toward a neighbour, so a label that
+                    // comes too close to the previous one is skipped.
+                    let mut prev_right = f32::NEG_INFINITY;
+                    for (_, d) in self
                         .data
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| (i + 1) % self.tick_margin == 0)
-                        .filter_map(|(_, d)| {
-                            let band_x = band_scale.tick(&band_fn(d))?;
-                            let value = value_fn(d).to_f32().unwrap_or(0.);
-                            let label_y = if label_below_zero_line(value, alignment) {
-                                zero_pixel + TEXT_GAP
-                            } else {
-                                zero_pixel - TEXT_GAP - TEXT_SIZE
-                            };
-
-                            Some(
-                                Text::new(
-                                    band_fn(d).into(),
-                                    point(px(band_x + band_offset + band_width / 2.), px(label_y)),
-                                    cx.theme().muted_foreground,
-                                )
-                                .align(TextAlign::Center),
+                        .filter(|(i, _)| (i + 1) % stride == 0)
+                    {
+                        let Some(band_x) = band_scale.tick(&band_fn(d)) else {
+                            continue;
+                        };
+                        let value = value_fn(d).to_f32().unwrap_or(0.);
+                        let label_y = if label_below_zero_line(value, alignment) {
+                            zero_pixel + TEXT_GAP
+                        } else {
+                            zero_pixel - TEXT_GAP - TEXT_SIZE
+                        };
+                        let text: SharedString = band_fn(d).into();
+                        let width = measure_text_width(&text, px(TEXT_SIZE), window);
+                        let center = clamp_centered_label_x(
+                            band_x + band_offset + band_width / 2.,
+                            width,
+                            total_width,
+                        );
+                        if center - width / 2. < prev_right + LABEL_MIN_GAP {
+                            continue;
+                        }
+                        prev_right = center + width / 2.;
+                        labels.push(
+                            Text::new(
+                                text,
+                                point(px(center), px(label_y)),
+                                cx.theme().muted_foreground,
                             )
-                        })
-                        .collect();
+                            .align(TextAlign::Center),
+                        );
+                    }
                     PlotLabel::new(labels).paint(&bounds, window, cx);
                 }
                 BarAlignment::Left | BarAlignment::Right => {

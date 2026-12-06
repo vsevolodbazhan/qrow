@@ -250,3 +250,12 @@ with the other GPUI crates as one set.
   every plotted value is `0` so `ScaleLinear::tick` does not return `None` for
   a `[0, 0]` domain and all-zero series still render their baseline line, dots,
   and hover tooltips.
+- `src/chart/mod.rs`, `src/chart/bar_chart.rs`, and `src/chart/line_chart.rs`:
+  a vertical `BarChart` and a `LineChart` measure their category labels and
+  show only every n-th label, so adjacent labels have a gap of 8 pixels or
+  more. `tick_margin` sets the minimum stride. A vertical `BarChart` also
+  moves its first and last labels into the chart bounds, and skips a label
+  that this move brings too near its neighbour. Before, long
+  histogram bin labels overlapped in narrow panes and the last label was
+  clipped at the right edge. The unit tests in `src/chart/mod.rs` check the
+  stride and the edge clamp.

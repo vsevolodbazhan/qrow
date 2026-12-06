@@ -144,7 +144,9 @@ Use the chart controls bar to change the chart type (**Line**, **Bar**,
 **Scatter**, or **Histogram**), select the columns, choose an aggregation
 (**Sum**, **Average**, **Count**, **Min**, or **Max**), or choose the histogram
 bin count (**Auto**, **10 bins**, **20 bins**, or **30 bins**). Point to the
-chart to see values in a tooltip.
+chart to see values in a tooltip. When the chart is narrow, **Line**, **Bar**,
+and **Histogram** charts show fewer X-axis labels, so the labels do not
+overlap. The tooltip shows the label of each point or bar.
 
 Each result tab keeps its own chart state. Pinned result tabs keep separate
 charts. When a query runs again in the same result tab, Qrow updates the chart
