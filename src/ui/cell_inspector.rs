@@ -8,7 +8,9 @@ use super::result_toolbar::ResultSummary;
 use super::*;
 use crate::cell_format::{FormattedCell, MAX_HIGHLIGHT_BYTES};
 use gpui_kit::assets::IconName as AssetIconName;
-use gpui_kit::base::{SelectableText, TextSelectionEvent, TextSelectionHandle, input::Rope};
+use gpui_kit::base::{
+    ElementExt as _, SelectableText, TextSelectionEvent, TextSelectionHandle, input::Rope,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     WindowExt as _,
@@ -16,6 +18,7 @@ use gpui_kit::component::{
     h_flex,
     highlighter::{HighlightTheme, SyntaxHighlighter},
     scroll::ScrollableElement as _,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
 use gpui_kit::{
@@ -23,7 +26,7 @@ use gpui_kit::{
     Render, Role, ScrollHandle, SharedString, Subscription, TestSupportExt as _, Window, div, list,
     point, px, rems,
 };
-use std::{ops::Range, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 use uuid::Uuid;
 
 /// The share of window width the inspector sheet takes, matching the dbt
@@ -208,13 +211,18 @@ impl CellInspectorView {
     }
 
     fn set_snapshot(&mut self, snapshot: Option<CellSnapshot>, cx: &mut Context<Self>) {
-        if let (Some(current), Some(next)) = (&self.snapshot, &snapshot)
+        if let (Some(current), Some(next)) = (&mut self.snapshot, &snapshot)
             && current.target == next.target
-            && current.row_count == next.row_count
             && current.formatted == next.formatted
             && current.column_name == next.column_name
             && current.data_type == next.data_type
         {
+            // Streaming batches append rows without changing the inspected cell;
+            // update row_count in place so scroll position and text selection stay intact.
+            if current.row_count != next.row_count {
+                current.row_count = next.row_count;
+                cx.notify();
+            }
             return;
         }
         let had_formatted = self
@@ -749,33 +757,23 @@ impl Qrow {
                 .items_center()
                 .gap_2()
                 .pr_1()
-                .child(
-                    div()
-                        .id("cell-inspector-title")
-                        .test_support()
-                        .truncate()
-                        .min_w(px(48.))
-                        .flex_shrink_1()
-                        .child(column_name),
-                )
+                .child(truncated_header_text(
+                    "cell-inspector-title",
+                    column_name,
+                    px(48.),
+                    None,
+                    false,
+                    cx,
+                ))
                 .when_some(data_type, |bar, data_type| {
-                    let full_type = data_type.clone();
-                    bar.child(
-                        div()
-                            .id("cell-inspector-type")
-                            .test_support()
-                            .min_w_0()
-                            .flex_shrink_1()
-                            .max_w(px(160.))
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(cx.theme().muted_foreground)
-                            .tooltip(move |window, cx| {
-                                StatusTooltip::new(full_type.clone(), "").build(None, window, cx)
-                            })
-                            .child(data_type),
-                    )
+                    bar.child(truncated_header_text(
+                        "cell-inspector-type",
+                        data_type,
+                        px(0.),
+                        Some(px(160.)),
+                        true,
+                        cx,
+                    ))
                 })
                 .when_some(row_info, |bar, (row, _)| {
                     bar.child(
@@ -1052,6 +1050,61 @@ fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+/// Header text that ends with an ellipsis when truncated and shows a plain
+/// GPUI Kit tooltip only when the laid-out text is actually cut.
+fn truncated_header_text(
+    id: &'static str,
+    text: SharedString,
+    min_width: Pixels,
+    max_width: Option<Pixels>,
+    muted_small: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let cut = Rc::new(Cell::new(false));
+    let measure_text = text.clone();
+    let tooltip_text = text.clone();
+    div()
+        .id(id)
+        .min_w(min_width)
+        .when_some(max_width, |el, w| el.max_w(w))
+        .flex_shrink_1()
+        .overflow_hidden()
+        .when(muted_small, |el| {
+            el.text_xs()
+                .font_weight(FontWeight::NORMAL)
+                .text_color(cx.theme().muted_foreground)
+        })
+        .managed_tooltip_when(
+            {
+                let cut = cut.clone();
+                move || cut.get()
+            },
+            move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx),
+        )
+        .child(
+            div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(text)
+                .on_prepaint(move |bounds, window, _| {
+                    let style = window.text_style();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let width = window
+                        .text_system()
+                        .shape_line(
+                            measure_text.clone(),
+                            font_size,
+                            &[style.to_run(measure_text.len())],
+                            None,
+                        )
+                        .width;
+                    cut.set(bounds.size.width + px(0.5) < width);
+                }),
+        )
+        .test_support()
+}
+
 /// Conservative monospace column estimate for selecting candidate widest lines
 /// without shaping every line in a large payload.
 fn estimated_columns(line: &str) -> usize {
@@ -1153,7 +1206,46 @@ fn relative_highlights(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CHUNK_BYTES, chunk_ranges, widest_line_candidates};
+    use super::{
+        CellInspectorView, CellSnapshot, CellTarget, MAX_CHUNK_BYTES, chunk_ranges,
+        widest_line_candidates,
+    };
+    use crate::cell_format::FormattedCell;
+    use gpui_kit::{AppContext as _, SharedString, point, px};
+    use uuid::Uuid;
+
+    #[gpui_kit::test]
+    fn streaming_row_count_update_preserves_inspector_content_and_scroll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let target = CellTarget {
+            tab_id: Uuid::new_v4(),
+            result_id: 1,
+            row: 0,
+            column: 0,
+        };
+        let make_snapshot = |row_count: usize| CellSnapshot {
+            target,
+            column_name: SharedString::from("body"),
+            data_type: SharedString::from("varchar"),
+            row_count,
+            formatted: FormattedCell::new(Some("long line content"), "varchar"),
+        };
+        let view = cx.new(|cx| {
+            CellInspectorView::new(make_snapshot(1), SharedString::from("monospace"), None, cx)
+        });
+        let (initial_gen, initial_offset) = view.update(cx, |v, _| {
+            let offset = point(px(-42.), px(0.));
+            v.h_scroll.set_offset(offset);
+            (v.generation, v.h_scroll.offset())
+        });
+        view.update(cx, |v, cx| v.set_snapshot(Some(make_snapshot(50)), cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.generation, initial_gen);
+            assert_eq!(v.h_scroll.offset(), initial_offset);
+            assert_eq!(v.snapshot.as_ref().unwrap().row_count, 50);
+        });
+    }
 
     #[test]
     fn widest_line_candidates_handles_mixed_scripts_and_cjk() {

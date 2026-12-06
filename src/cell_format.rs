@@ -225,7 +225,7 @@ fn classify_type(data_type: &str) -> TypeHint {
         .next()
         .unwrap_or_default()
         .trim();
-    if lower.ends_with("[]") || base == "array" {
+    if lower.ends_with("[]") || base == "array" || (base.starts_with('_') && base.len() > 1) {
         return TypeHint::Nested(NestedKind::Array);
     }
     match base {
@@ -846,6 +846,16 @@ mod tests {
         assert_eq!(
             pg_array.formatted.as_deref().unwrap(),
             "{\n  https://x?a=b,\n  https://y?c=d\n}"
+        );
+
+        let pg_oid_array = FormattedCell::new(Some("{a=b,c}"), "_text");
+        assert_eq!(
+            pg_oid_array.format,
+            DetectedFormat::Nested(NestedKind::Array)
+        );
+        assert_eq!(
+            pg_oid_array.formatted.as_deref().unwrap(),
+            "{\n  a=b,\n  c\n}"
         );
 
         let untyped_url = FormattedCell::new(Some("{https://x?a=b,https://y?c=d}"), "STRING");

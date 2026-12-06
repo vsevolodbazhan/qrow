@@ -410,3 +410,101 @@ fn result_chart_handles_duplicate_column_names_row_count_and_narrow_overflow(
     app.choose(cx, "popup-menu", "Show chart");
     app.wait_for(cx, "result-chart-view");
 }
+
+#[gpui_kit::test]
+fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_tab_focus(
+    cx: &mut TestAppContext,
+) {
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            // Run 1: two distinct values -> Histogram with 5 bins ("2 values · 5 bins").
+            Reply::page(json!({
+                "id": "q-stale-1",
+                "columns": [{ "name": "n", "type": "double" }],
+                "data": [[10.0], [20.0]],
+                "stats": { "state": "FINISHED" }
+            })),
+            // Run 2: SAME schema and SAME row count (2 rows), different constant values ->
+            // Histogram must rebuild to 1 bin ("2 values · 1 bin") when reopened.
+            Reply::page(json!({
+                "id": "q-stale-2",
+                "columns": [{ "name": "n", "type": "double" }],
+                "data": [[10.0], [10.0]],
+                "stats": { "state": "FINISHED" }
+            })),
+            // Run 3 (after pinning Result 1): opens Result 2 in table view.
+            Reply::page(json!({
+                "id": "q-stale-3",
+                "columns": [{ "name": "n", "type": "double" }],
+                "data": [[42.0]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![SavedTab {
+            sql: "SELECT n FROM metrics".into(),
+            ..SavedTab::new(1, Some(server.profile.id))
+        }],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_with(cx, workspace, credentials);
+
+    // Run 1 -> open chart -> 2 values, 5 bins.
+    app.click(cx, "run");
+    app.wait_until(cx, "run 1 rows", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-histogram");
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "result-chart-summary").as_deref(),
+            Some("2 values · 5 bins")
+        );
+    });
+
+    // Hide chart, rerun with same schema and row count but different values,
+    // then reopen chart -> must rebuild fresh dataset ("2 values · 1 bin").
+    app.click(cx, "toggle-chart");
+    app.wait_gone(cx, "result-chart-view");
+    app.click(cx, "run");
+    app.wait_until(
+        cx,
+        "run 2 constant rows",
+        Duration::from_secs(10),
+        |window, _| cell(window, 1, 1).as_deref() == Some("10.0"),
+    );
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-histogram");
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "result-chart-summary").as_deref(),
+            Some("2 values · 1 bin")
+        );
+    });
+
+    // Pin Result 1 (Chart open), run Result 2 (Table view), focus Result 2's
+    // table, then step with NextResultTab -> Result 1's chart receives focus
+    // and stepping again returns to Result 2's table.
+    app.click(cx, "pin-result");
+    app.settle(cx);
+    app.click(cx, "run");
+    app.wait_for(cx, "result-tab-2");
+    app.update(cx, |window, cx| {
+        let cell_el = find_in(window, ("row", 0usize), ("cell", 1usize)).unwrap();
+        pointer_click(window, &cell_el, gpui_kit::MouseButton::Left, cx);
+    });
+    app.settle(cx);
+    app.dispatch(cx, qrow::ui::NextResultTab);
+    app.wait_for(cx, "result-chart-view");
+    // Because Chart received focus (not the hidden table), dispatching
+    // NextResultTab again from the focused Chart returns to Result 2's table.
+    app.dispatch(cx, qrow::ui::NextResultTab);
+    app.wait_gone(cx, "result-chart-view");
+}

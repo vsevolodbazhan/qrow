@@ -27,8 +27,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, Context, Corners, Element, ElementId, Entity,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point, Render, Role,
-    SharedString, Subscription, TestSupportExt as _, TextAlign, Window, div, fill, point, px, size,
+    FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Pixels, Point, Render, Role, SharedString, Subscription, TestSupportExt as _, TextAlign,
+    Window, div, fill, point, px, size,
 };
 
 /// Sentinel label for the Bar chart Y picker when counting rows per category.
@@ -64,6 +65,7 @@ impl SelectItem for ColumnChoice {
 pub(super) struct ResultChartView {
     result_id: u64,
     table: Entity<TableState<Results>>,
+    focus_handle: FocusHandle,
     config: ChartConfig,
     dataset: ChartDataset,
     /// Snapshot of columns from the last sync so schema/row changes rebuild the
@@ -71,6 +73,9 @@ pub(super) struct ResultChartView {
     columns: Vec<Column>,
     roles: Vec<ColumnRole>,
     row_count: usize,
+    /// Last `Results::data_revision` incorporated into `dataset`, so same-shape
+    /// reruns while hidden or batched always rebuild fresh values.
+    last_data_revision: u64,
     /// Last non-empty schema and config captured when a rerun clears the table,
     /// so user settings survive until `Event::Columns` arrives.
     preserved: Option<(Vec<Column>, ChartConfig)>,
@@ -102,13 +107,20 @@ impl ResultChartView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (columns, roles, row_count, config, dataset) = {
+        let (columns, roles, row_count, data_revision, config, dataset) = {
             let data = table.read(cx).delegate();
             let columns = data.columns.clone();
             let roles = chart_data::classify_columns(&columns, &data.rows);
             let config = ChartConfig::auto_detect(&columns, &data.rows);
             let dataset = chart_data::build_dataset(&columns, &data.rows, &config);
-            (columns, roles, data.rows.len(), config, dataset)
+            (
+                columns,
+                roles,
+                data.rows.len(),
+                data.data_revision,
+                config,
+                dataset,
+            )
         };
         let auto_detect_on_rows = !columns.is_empty() && row_count == 0;
 
@@ -237,11 +249,13 @@ impl ResultChartView {
         let mut view = Self {
             result_id,
             table,
+            focus_handle: cx.focus_handle(),
             config,
             dataset,
             columns,
             roles,
             row_count,
+            last_data_revision: data_revision,
             preserved: None,
             auto_detect_on_rows,
             visible: true,
@@ -273,23 +287,26 @@ impl ResultChartView {
         }
     }
 
-    /// Re-read the table when its schema or loaded row count changed.
+    /// Re-read the table when its revision, schema, or loaded row count changed.
     pub(super) fn sync_from_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.visible {
             self.dirty = true;
             return;
         }
-        let (columns_empty, schema_changed, rows_changed) = {
+        let (columns_empty, data_revision, schema_changed, rows_changed) = {
             let data = self.table.read(cx).delegate();
             (
                 data.columns.is_empty(),
+                data.data_revision,
                 data.columns != self.columns,
                 data.rows.len() != self.row_count,
             )
         };
-        if !schema_changed && !rows_changed {
+        let revision_changed = data_revision != self.last_data_revision;
+        if !revision_changed && !schema_changed && !rows_changed {
             return;
         }
+        self.last_data_revision = data_revision;
 
         // When a rerun clears the table, hold on to the last non-empty schema
         // and config so user settings survive until `Event::Columns` arrives.
@@ -707,8 +724,8 @@ impl ResultChartView {
                 )
             })
             .when(!is_full && !summary.is_empty(), |bar| {
-                let info_text: SharedString = summary.into();
-                let popover_text = info_text.clone();
+                let details_label: SharedString = format!("Chart details: {summary}").into();
+                let popover_text: SharedString = summary.into();
                 bar.child(
                     Popover::new(SharedString::from(format!(
                         "chart-summary-popover-{result_id}"
@@ -718,8 +735,8 @@ impl ResultChartView {
                             .ghost()
                             .small()
                             .icon(IconName::Info)
-                            .tooltip(info_text.clone())
-                            .accessibility_label(format!("Chart details: {info_text}")),
+                            .tooltip(details_label.clone())
+                            .accessibility_label(details_label),
                     )
                     .content(move |_, _, cx| {
                         div()
@@ -890,11 +907,18 @@ impl ResultChartView {
     }
 }
 
+impl Focusable for ResultChartView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl Render for ResultChartView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("result-chart-view")
             .test_support()
+            .track_focus(&self.focus_handle)
             .role(Role::Region)
             .aria_label("Result chart")
             .size_full()
@@ -913,12 +937,31 @@ impl Render for ResultChartView {
     }
 }
 
-/// Remap a selected column index from `prev_cols` into `new_cols`, preserving
-/// duplicate occurrence index when the count of columns with that name did not
-/// change (e.g. an unrelated column was added) and refusing to guess when the
-/// duplicate count changed ambiguously.
+/// Remap a selected column index from `prev_cols` into `new_cols`. Matches on
+/// `(name, data_type)` first so reordered duplicate aliases with distinct types
+/// keep the right column, then falls back to name-only matching when unambiguous.
 fn remap_column(prev_cols: &[Column], prev_ix: usize, new_cols: &[Column]) -> Option<usize> {
     let prev = prev_cols.get(prev_ix)?;
+    let prev_typed_matches = prev_cols
+        .iter()
+        .filter(|c| c.name == prev.name && c.data_type == prev.data_type)
+        .count();
+    let typed_occurrence = prev_cols[..prev_ix]
+        .iter()
+        .filter(|c| c.name == prev.name && c.data_type == prev.data_type)
+        .count();
+    let new_typed_matches: Vec<usize> = new_cols
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, c)| (c.name == prev.name && c.data_type == prev.data_type).then_some(ix))
+        .collect();
+    if new_typed_matches.len() == 1 {
+        return Some(new_typed_matches[0]);
+    }
+    if new_typed_matches.len() == prev_typed_matches && prev_typed_matches > 0 {
+        return new_typed_matches.get(typed_occurrence).copied();
+    }
+
     let prev_matches = prev_cols.iter().filter(|c| c.name == prev.name).count();
     let occurrence = prev_cols[..prev_ix]
         .iter()
@@ -935,12 +978,7 @@ fn remap_column(prev_cols: &[Column], prev_ix: usize, new_cols: &[Column]) -> Op
     if new_matches.len() == prev_matches {
         return new_matches.get(occurrence).copied();
     }
-    // Narrow by matching data type when duplicate counts differ.
-    let typed_matches: Vec<usize> = new_matches
-        .into_iter()
-        .filter(|&ix| new_cols[ix].data_type == prev.data_type)
-        .collect();
-    (typed_matches.len() == 1).then(|| typed_matches[0])
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1276,5 +1314,35 @@ impl Plot for ScatterPlot {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remap_column;
+    use crate::model::Column;
+
+    fn col(name: &str, data_type: &str) -> Column {
+        Column {
+            name: name.into(),
+            data_type: data_type.into(),
+        }
+    }
+
+    #[test]
+    fn remap_column_prefers_matching_type_when_duplicates_swap() {
+        let prev = vec![col("item", "varchar"), col("item", "integer")];
+        let swapped = vec![col("item", "integer"), col("item", "varchar")];
+        assert_eq!(remap_column(&prev, 0, &swapped), Some(1));
+        assert_eq!(remap_column(&prev, 1, &swapped), Some(0));
+
+        // Same-type duplicates preserve occurrence when an unrelated column is added.
+        let same_type_prev = vec![col("v", "double"), col("v", "double")];
+        let same_type_next = vec![
+            col("v", "double"),
+            col("v", "double"),
+            col("extra", "varchar"),
+        ];
+        assert_eq!(remap_column(&same_type_prev, 1, &same_type_next), Some(1));
     }
 }

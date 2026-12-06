@@ -205,6 +205,9 @@ pub struct Results {
     /// The result cell `(row, column)` that the last right-click hit, if any.
     pub menu_cell: Option<(usize, usize)>,
     pub selection: Option<Selection>,
+    /// Monotonic counter bumped whenever schema or rows change (including
+    /// `clear`), so views like `ResultChartView` detect same-shape reruns.
+    pub data_revision: u64,
     drag: Option<Point<Pixels>>,
     drag_hitbox: Option<HitboxId>,
     drag_task: Option<Task<()>>,
@@ -230,6 +233,7 @@ impl Default for Results {
             menu_row: None,
             menu_cell: None,
             selection: None,
+            data_revision: 0,
             drag: None,
             drag_hitbox: None,
             drag_task: None,
@@ -319,6 +323,7 @@ impl Results {
             .map(|column| is_numeric(&column.data_type))
             .collect();
         self.columns = columns;
+        self.data_revision = self.data_revision.wrapping_add(1);
         self.layout();
     }
 
@@ -444,6 +449,7 @@ impl Results {
             export: self.export.clone(),
             copy_format: self.copy_format,
             export_profile: self.export_profile,
+            data_revision: self.data_revision.wrapping_add(1),
             drag_task,
             ..Self::default()
         };
@@ -1660,6 +1666,8 @@ pub fn refresh(state: &mut TableState<Results>, cx: &mut Context<TableState<Resu
 
 /// Add table columns for new rows of the page. Call after rows arrive.
 pub fn rows_changed(state: &mut TableState<Results>, cx: &mut Context<TableState<Results>>) {
+    let data = state.delegate_mut();
+    data.data_revision = data.data_revision.wrapping_add(1);
     if state.delegate().layout_stale() {
         refresh(state, cx);
     }

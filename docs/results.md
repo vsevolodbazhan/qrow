@@ -155,9 +155,10 @@ Limitations:
 - Charts plot only downloaded rows in the result preview. They do not run SQL
   or fetch remaining pages from the server.
 - **Line** charts downsample to at most 500 points. **Bar** charts show at most
-  the top 30 categories. **Scatter** plots sample at most 4,000 points. The
-  summary at the right of the controls bar reports sampling, category caps, and
-  skipped `NULL` or non-numeric rows.
+  the top 30 categories (largest by absolute value). **Scatter** plots sample at
+  most 4,000 points. The summary at the right of the controls bar (or the info
+  button at narrow widths) reports sampling, category caps, and skipped `NULL`
+  or non-numeric rows.
 - Chart settings stay in memory and do not save to the workspace.
 
 ## Browse and copy

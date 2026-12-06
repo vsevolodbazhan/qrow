@@ -526,3 +526,58 @@ fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_sw
     app.dispatch(cx, qrow::ui::NextResultTab);
     app.wait_for(cx, "cell-inspector-empty");
 }
+
+#[gpui_kit::test]
+fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mut TestAppContext) {
+    // Two Trino pages stream into `Results` via `{origin}` `nextUri`; opening the
+    // Cell Value Inspector on row 0 renders cleanly and steps into the appended rows.
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "q-stream-1",
+                "nextUri": "{origin}/v1/statement/next/1",
+                "columns": [{ "name": "body", "type": "varchar" }],
+                "data": [[format!("row-0\n{}", "line\n".repeat(40))]],
+                "stats": { "state": "RUNNING" }
+            })),
+            Reply::page(json!({
+                "id": "q-stream-1",
+                "columns": [{ "name": "body", "type": "varchar" }],
+                "data": [["row-1"]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![SavedTab {
+            sql: "SELECT body FROM stream".into(),
+            ..SavedTab::new(1, Some(server.profile.id))
+        }],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.click(cx, "run");
+    app.wait_until(cx, "streamed rows", Duration::from_secs(10), |window, _| {
+        cell(window, 1, 1).as_deref() == Some("row-1")
+    });
+
+    // Open inspector on row 0, verify content, and step to row 1 from the second page.
+    double_click_cell(&app, cx, 0, 1);
+    app.wait_for(cx, "cell-inspector-content");
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.click(cx, "cell-inspector-copy");
+    app.settle(cx);
+    assert!(copied(cx).unwrap().starts_with("row-0\n"));
+
+    app.click(cx, "cell-inspector-next-row");
+    app.settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.click(cx, "cell-inspector-copy");
+    app.settle(cx);
+    assert_eq!(copied(cx).as_deref(), Some("row-1"));
+}

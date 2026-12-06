@@ -187,21 +187,35 @@ impl Qrow {
         self.cancel(cx);
     }
 
-    /// True when the keyboard focus is in the table of the shown result.
+    /// True when the keyboard focus is in the shown result (table or chart).
     fn results_focused(&self, window: &Window, cx: &App) -> bool {
-        self.tabs[self.active]
-            .shown_result()
-            .table
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx)
+        let result = self.tabs[self.active].shown_result();
+        if result.chart_open {
+            result
+                .chart
+                .as_ref()
+                .is_some_and(|chart| chart.read(cx).focus_handle(cx).contains_focused(window, cx))
+        } else {
+            result
+                .table
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        }
     }
 
-    /// Moves the focus to the table of the shown result after it changed.
+    /// Moves the focus to the shown result (chart or table) after it changed.
     /// A result without rows has no table, so the editor gets the focus.
     fn focus_shown_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
-        let table = tab.shown_result().table.clone();
+        let result = tab.shown_result();
+        if result.chart_open
+            && let Some(chart) = result.chart.clone()
+        {
+            chart.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let table = result.table.clone();
         if table.read(cx).delegate().columns.is_empty() {
             tab.input.update(cx, |editor, cx| editor.focus(window, cx));
         } else {

@@ -740,7 +740,7 @@ fn build_line(
         y_min = y_min.min(p.value);
         y_max = y_max.max(p.value);
     }
-    if (y_max - y_min).abs() < f64::EPSILON {
+    if y_max == y_min {
         y_max = y_min + 1.0;
     }
 
@@ -1162,6 +1162,11 @@ fn format_bin_bound(v: f64, step: f64) -> String {
         }
         return trim_trailing_zeros(format!("{v:.1}"));
     }
+    // For very small intervals where 6 fixed decimals would collapse distinct
+    // bounds to `0`, switch to compact scientific notation.
+    if step < 1e-6 {
+        return format_scientific(v, 3);
+    }
     // For fractional bin widths, pick enough decimal places to resolve `step`
     // (including its second significant digit, e.g. `0.025` -> 3 decimals).
     let base_decimals = (-step.log10()).ceil().max(1.0) as usize;
@@ -1171,11 +1176,28 @@ fn format_bin_bound(v: f64, step: f64) -> String {
     trim_trailing_zeros(format!("{v:.decimals$}"))
 }
 
-/// Compact axis tick label (`1.2M`, `42.5k`, `128`, `0.04`).
+/// Compact scientific notation (`1.25e-7`, `2e-18`), trimming trailing zeros
+/// from the mantissa while keeping `0` as `"0"`.
+fn format_scientific(v: f64, decimals: usize) -> String {
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    let raw = format!("{v:.decimals$e}");
+    if let Some((mantissa, exp)) = raw.split_once('e') {
+        format!("{}e{exp}", trim_trailing_zeros(mantissa.to_owned()))
+    } else {
+        raw
+    }
+}
+
+/// Compact axis tick label (`1.2M`, `42.5k`, `128`, `0.04`, `2e-18`).
 pub fn format_compact_number(v: f64) -> String {
     let abs = v.abs();
     if abs == 0.0 {
         return "0".to_owned();
+    }
+    if abs < 1e-3 {
+        return format_scientific(v, 2);
     }
     if abs >= 1_000_000_000.0 {
         trim_decimal(format!("{:.1}B", v / 1_000_000_000.0), 'B')
@@ -1465,6 +1487,18 @@ mod tests {
         };
         assert_eq!(zero_series.y_min, 0.0);
         assert_eq!(zero_series.y_max, 1.0);
+
+        // Very small nonzero Line series keeps its exact domain and formats ticks in scientific notation.
+        let tiny_rows = make_rows(vec![
+            vec![Some("2026-12-05 10:00:00"), Some("1e-18")],
+            vec![Some("2026-12-05 10:01:00"), Some("2e-18")],
+        ]);
+        let ChartDataset::Line(tiny_series) = build_dataset(&columns, &tiny_rows, &zero_cfg) else {
+            panic!("expected line");
+        };
+        assert_eq!(tiny_series.y_min, 0.0);
+        assert_eq!(tiny_series.y_max, 2e-18);
+        assert_eq!(format_compact_number(tiny_series.y_max), "2e-18");
     }
 
     #[test]
@@ -1547,5 +1581,15 @@ mod tests {
         };
         assert_eq!(ids.bins[0].label, "1,000,000–1,005,000");
         assert_eq!(ids.bins[9].label, "1,045,000–1,050,000");
+
+        // Tiny interval: 1.1e-7..2.1e-7 with 10 bins (step 1e-8) uses scientific notation.
+        let tiny_rows = make_rows(vec![vec![Some("1.1e-7")], vec![Some("2.1e-7")]]);
+        let ChartDataset::Histogram(tiny) = build_dataset(&columns, &tiny_rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(tiny.bins[0].label, "1.1e-7–1.2e-7");
+        assert_eq!(tiny.bins[9].label, "2e-7–2.1e-7");
+        let tiny_labels: HashSet<&str> = tiny.bins.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(tiny_labels.len(), 10);
     }
 }
