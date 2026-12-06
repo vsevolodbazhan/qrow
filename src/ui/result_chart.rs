@@ -1081,6 +1081,7 @@ struct ScatterPlot {
     color: Hsla,
     id: Option<ElementId>,
     hover_focus: f32,
+    y_tick_labels: Vec<String>,
     left_gap: f32,
 }
 
@@ -1093,13 +1094,16 @@ const SCATTER_HIT_RADIUS_SQ: f32 = 24. * 24.;
 
 impl ScatterPlot {
     fn new(series: ScatterSeries, color: Hsla) -> Self {
-        let y_labels = scatter_axis_tick_labels(series.y_min, series.y_max, SCATTER_STEPS, false);
-        let left_gap = scatter_left_gap_from_width(estimate_axis_labels_width(&y_labels), None);
+        let y_tick_labels =
+            scatter_axis_tick_labels(series.y_min, series.y_max, SCATTER_STEPS, false);
+        let left_gap =
+            scatter_left_gap_from_width(estimate_axis_labels_width(&y_tick_labels), None);
         Self {
             series,
             color,
             id: None,
             hover_focus: 1.0,
+            y_tick_labels,
             left_gap,
         }
     }
@@ -1138,12 +1142,15 @@ impl ScatterPlot {
 }
 
 impl Plot for ScatterPlot {
-    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let steps = SCATTER_STEPS;
-        let y_tick_labels =
-            scatter_axis_tick_labels(self.series.y_min, self.series.y_max, steps, false);
+    fn prepaint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Vec<AnyElement> {
         let style = window.text_style();
-        let measured_max_w = y_tick_labels
+        let measured_max_w = self
+            .y_tick_labels
             .iter()
             .map(|label| {
                 let text = SharedString::from(label.clone());
@@ -1155,9 +1162,14 @@ impl Plot for ScatterPlot {
                     .as_f32()
             })
             .fold(0.0_f32, f32::max);
-        let left_gap =
+        self.left_gap =
             scatter_left_gap_from_width(measured_max_w, Some(bounds.size.width.as_f32()));
-        self.left_gap = left_gap;
+        vec![]
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let steps = SCATTER_STEPS;
+        let left_gap = self.left_gap;
 
         let (x_scale, y_scale, plot_right, plot_bottom) = self.scales(bounds, left_gap);
         let plot_bounds = Bounds {
@@ -1204,9 +1216,14 @@ impl Plot for ScatterPlot {
             .paint(&bounds, window, cx);
 
         // Y axis line + tick labels.
-        let y_labels = y_ticks.iter().zip(y_tick_labels).map(|(&tick, label)| {
-            AxisText::new(label, px(tick), cx.theme().muted_foreground).align(TextAlign::Right)
-        });
+        let y_labels =
+            y_ticks
+                .iter()
+                .zip(self.y_tick_labels.iter().cloned())
+                .map(|(&tick, label)| {
+                    AxisText::new(label, px(tick), cx.theme().muted_foreground)
+                        .align(TextAlign::Right)
+                });
         PlotAxis::new()
             .stroke(cx.theme().border)
             .x_axis(false)
@@ -1538,5 +1555,66 @@ mod tests {
             5,
             "expected 5 distinct microsecond ticks, got: {micros:?}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn scatter_prepaint_aligns_hover_hit_testing_with_painted_points_on_narrow_panes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::ScatterPlot;
+        use crate::chart_data::{ScatterPoint, ScatterSeries};
+        use gpui_kit::component::plot::Plot as _;
+        use gpui_kit::{Bounds, Hsla, point, px, size};
+
+        let series = ScatterSeries {
+            points: vec![
+                ScatterPoint {
+                    x: 10.0,
+                    y: 1_700_000_000_000_000.0,
+                    row_index: 0,
+                },
+                ScatterPoint {
+                    x: 20.0,
+                    y: 1_700_000_000_001_000.0,
+                    row_index: 1,
+                },
+            ],
+            x_label: "x".into(),
+            y_label: "ts_us".into(),
+            x_min: 10.0,
+            x_max: 20.0,
+            y_min: 1_700_000_000_000_000.0,
+            y_max: 1_700_000_000_001_000.0,
+            total_rows: 2,
+            valid_points: 2,
+            null_rows: 0,
+            sampled: false,
+        };
+        let mut plot = ScatterPlot::new(series, Hsla::black());
+        // Narrow 220 px plot forces `left_gap` clamping (`220 * 0.45 = 99 px`),
+        // which is much smaller than the uncapped ~128 px estimate from `new`.
+        let bounds = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(220.), px(200.)),
+        };
+        let (_, window_cx) = cx.add_window_view(|_, _| gpui_kit::Empty);
+        window_cx.update(|window, cx| {
+            let _ = plot.prepaint(bounds, window, cx);
+            assert!(
+                plot.left_gap <= 99.0 + 0.01,
+                "expected prepaint to clamp left_gap to 45% of 220px, got {}",
+                plot.left_gap
+            );
+            let (x_scale, y_scale, _, _) = plot.scales(bounds, plot.left_gap);
+            let (pt_x, pt_y) = plot
+                .point_pos(&plot.series.points[0], &x_scale, &y_scale)
+                .unwrap();
+            let hit = plot
+                .tooltip_state(point(px(pt_x), px(pt_y)), bounds, cx)
+                .expect("hovering directly over leftmost painted point must hit");
+            assert_eq!(hit.index, 0);
+            assert!((hit.dots[0].x.as_f32() - pt_x).abs() < 0.01);
+            assert!((hit.dots[0].y.as_f32() - pt_y).abs() < 0.01);
+        });
     }
 }
