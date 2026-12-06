@@ -535,6 +535,7 @@ fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_sw
 fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mut TestAppContext) {
     // Two Trino pages stream into `Results` via `{origin}` `nextUri`; opening the
     // Cell Value Inspector on row 0 renders cleanly and steps into the appended rows.
+    let long_single_line = format!("{}-END-5000", "x".repeat(5_000));
     let server = Server::new(
         false,
         vec![
@@ -549,7 +550,7 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
             Reply::page(json!({
                 "id": "q-stream-1",
                 "columns": [{ "name": "body", "type": "varchar" }],
-                "data": [["row-1"]],
+                "data": [[long_single_line]],
                 "stats": { "state": "FINISHED" }
             })),
         ],
@@ -567,11 +568,12 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
     let app = TestApp::launch_with(cx, workspace, credentials);
     app.click(cx, "run");
     app.wait_until(cx, "streamed rows", Duration::from_secs(10), |window, _| {
-        cell(window, 1, 1).as_deref() == Some("row-1")
+        cell(window, 1, 1).is_some()
     });
 
     // Open inspector on row 0, verify accessible labels and content, then step
-    // to row 1 from the second page.
+    // to row 1 from the second page (5,000+ chars on one line) and verify the
+    // full accessible label is preserved without truncation.
     double_click_cell(&app, cx, 0, 1);
     app.wait_for(cx, "cell-inspector-content");
     app.update(cx, |window, _| {
@@ -603,15 +605,15 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
             window.find("cell-inspector-row-label").label(),
             Some("Row 2")
         );
-        assert_eq!(
-            window.find(("cell-inspector-row", 0usize)).label(),
-            Some("row-1")
-        );
+        let row_el = window.find(("cell-inspector-row", 0usize));
+        let row_text = row_el.label().unwrap();
+        assert!(row_text.len() > 5_000);
+        assert!(row_text.ends_with("-END-5000"));
     });
     cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
     app.click(cx, "cell-inspector-copy");
     app.settle(cx);
-    assert_eq!(copied(cx).as_deref(), Some("row-1"));
+    assert!(copied(cx).unwrap().ends_with("-END-5000"));
 
     // Close inspector, open a modal dialog, and verify InspectCell is ignored
     // while the dialog is open.

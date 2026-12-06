@@ -152,7 +152,8 @@ impl FormattedCell {
                 kind,
                 NestedKind::Struct | NestedKind::Map | NestedKind::Nested
             );
-            if let Some(pretty) = pretty_nested_inner(trimmed, allow_kv) {
+            let pg_array = kind == NestedKind::Array && trimmed.starts_with('{');
+            if let Some(pretty) = pretty_nested_inner(trimmed, allow_kv, pg_array) {
                 return Self {
                     format: DetectedFormat::Nested(kind),
                     raw: raw.to_owned(),
@@ -477,10 +478,10 @@ fn outer_delimiters_span_whole_value(trimmed: &str, open: char, close: char) -> 
 /// Returns `None` if delimiters are unbalanced, nesting exceeds the depth limit,
 /// or formatted output exceeds the formatted size limit.
 pub fn pretty_nested(input: &str) -> Option<String> {
-    pretty_nested_inner(input, true)
+    pretty_nested_inner(input, true, false)
 }
 
-fn pretty_nested_inner(input: &str, allow_kv: bool) -> Option<String> {
+fn pretty_nested_inner(input: &str, allow_kv: bool, pg_array: bool) -> Option<String> {
     let trimmed = input.trim();
     let first = trimmed.chars().next()?;
     if !matches!(first, '{' | '[' | '(') {
@@ -522,12 +523,12 @@ fn pretty_nested_inner(input: &str, allow_kv: bool) -> Option<String> {
                 at_token_start = false;
                 out.push(ch);
             }
-            '\'' if at_token_start => {
+            '\'' if !pg_array && at_token_start => {
                 quote = Some(ch);
                 at_token_start = false;
                 out.push(ch);
             }
-            '{' | '[' | '(' => {
+            '{' | '[' | '(' if !pg_array || ch == '{' => {
                 let closing = matching_close(ch);
                 // Keep empty containers compact: `{}`, `[]`, `()`.
                 let mut lookahead = chars.clone();
@@ -556,7 +557,7 @@ fn pretty_nested_inner(input: &str, allow_kv: bool) -> Option<String> {
                     at_token_start = true;
                 }
             }
-            '}' | ']' | ')' => {
+            '}' | ']' | ')' if !pg_array || ch == '}' => {
                 let (_, expected, _) = stack.pop()?;
                 if expected != ch {
                     return None;
@@ -867,6 +868,16 @@ mod tests {
         assert_eq!(
             pg_arrow_array.formatted.as_deref().unwrap(),
             "{\n  a->b,\n  c\n}"
+        );
+
+        let pg_paren_array = FormattedCell::new(Some("{a(b),foo(integer),don't,x[0]}"), "text[]");
+        assert_eq!(
+            pg_paren_array.format,
+            DetectedFormat::Nested(NestedKind::Array)
+        );
+        assert_eq!(
+            pg_paren_array.formatted.as_deref().unwrap(),
+            "{\n  a(b),\n  foo(integer),\n  don't,\n  x[0]\n}"
         );
 
         let untyped_url = FormattedCell::new(Some("{https://x?a=b,https://y?c=d}"), "STRING");

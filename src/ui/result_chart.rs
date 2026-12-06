@@ -804,7 +804,7 @@ impl ResultChartView {
         let (y_min, y_max) = (series.y_min, series.y_max);
         let y_ticks = (0..=4).map(move |i| {
             let frac = i as f64 / 4.0;
-            let value = y_max - (y_max - y_min) * frac;
+            let value = lerp_finite(y_max, y_min, frac);
             chart_data::format_compact_number(value)
         });
 
@@ -1125,23 +1125,22 @@ impl ScatterPlot {
         let height = bounds.size.height.as_f32();
         let plot_right = (width - SCATTER_RIGHT_PAD).max(SCATTER_LEFT_GAP + 1.);
         let plot_bottom = (height - AXIS_GAP).max(SCATTER_TOP_PAD + 1.);
-        let x = ScaleLinear::new(
-            vec![self.series.x_min, self.series.x_max],
-            vec![SCATTER_LEFT_GAP, plot_right],
-        );
-        let y = ScaleLinear::new(
-            vec![self.series.y_min, self.series.y_max],
-            vec![plot_bottom, SCATTER_TOP_PAD],
-        );
+        // Map normalized `[0.0, 1.0]` coordinates onto pixels so extreme finite
+        // spans such as `[-1e308, 1e308]` never overflow inside `ScaleLinear`.
+        let x = ScaleLinear::new(vec![0.0, 1.0], vec![SCATTER_LEFT_GAP, plot_right]);
+        let y = ScaleLinear::new(vec![0.0, 1.0], vec![plot_bottom, SCATTER_TOP_PAD]);
         (x, y, plot_right, plot_bottom)
     }
 
     fn point_pos(
+        &self,
         point_data: &ScatterPoint,
         x_scale: &ScaleLinear<f64>,
         y_scale: &ScaleLinear<f64>,
     ) -> Option<(f32, f32)> {
-        Some((x_scale.tick(&point_data.x)?, y_scale.tick(&point_data.y)?))
+        let nx = normalize_domain(point_data.x, self.series.x_min, self.series.x_max);
+        let ny = normalize_domain(point_data.y, self.series.y_min, self.series.y_max);
+        Some((x_scale.tick(&nx)?, y_scale.tick(&ny)?))
     }
 }
 
@@ -1173,8 +1172,11 @@ impl Plot for ScatterPlot {
 
         // X axis + tick labels.
         let x_labels = x_ticks.iter().enumerate().map(|(i, &tick)| {
-            let value = self.series.x_min
-                + (self.series.x_max - self.series.x_min) * (i as f64 / steps as f64);
+            let value = lerp_finite(
+                self.series.x_min,
+                self.series.x_max,
+                i as f64 / steps as f64,
+            );
             let align = match i {
                 0 => TextAlign::Left,
                 n if n == steps => TextAlign::Right,
@@ -1195,8 +1197,11 @@ impl Plot for ScatterPlot {
 
         // Y axis line + tick labels.
         let y_labels = y_ticks.iter().enumerate().map(|(i, &tick)| {
-            let value = self.series.y_max
-                - (self.series.y_max - self.series.y_min) * (i as f64 / steps as f64);
+            let value = lerp_finite(
+                self.series.y_max,
+                self.series.y_min,
+                i as f64 / steps as f64,
+            );
             AxisText::new(
                 chart_data::format_compact_number(value),
                 px(tick),
@@ -1217,7 +1222,7 @@ impl Plot for ScatterPlot {
         let radius = px(SCATTER_POINT_RADIUS);
         let dot_color = self.color.opacity(0.75);
         for p in &self.series.points {
-            let Some((x, y)) = Self::point_pos(p, &x_scale, &y_scale) else {
+            let Some((x, y)) = self.point_pos(p, &x_scale, &y_scale) else {
                 continue;
             };
             let center = bounds.origin + point(px(x), px(y));
@@ -1252,7 +1257,7 @@ impl Plot for ScatterPlot {
 
         let mut best: Option<(usize, f32, f32, f32)> = None;
         for (ix, p) in self.series.points.iter().enumerate() {
-            let Some((x, y)) = Self::point_pos(p, &x_scale, &y_scale) else {
+            let Some((x, y)) = self.point_pos(p, &x_scale, &y_scale) else {
                 continue;
             };
             let dx = x - px_x;
@@ -1317,9 +1322,36 @@ impl Plot for ScatterPlot {
     }
 }
 
+/// Overflow-safe linear interpolation between `a` (`t = 0`) and `b` (`t = 1`).
+fn lerp_finite(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 {
+        a
+    } else if t == 1.0 {
+        b
+    } else {
+        a * (1.0 - t) + b * t
+    }
+}
+
+/// Normalize `v` within `[min, max]` to `[0.0, 1.0]` without overflowing when
+/// `max - min` exceeds `f64::MAX` (e.g. `[-1e308, 1e308]`).
+fn normalize_domain(v: f64, min: f64, max: f64) -> f64 {
+    let span = max - min;
+    if span.is_finite() {
+        if span == 0.0 { 0.5 } else { (v - min) / span }
+    } else {
+        let half_span = max * 0.5 - min * 0.5;
+        if half_span == 0.0 {
+            0.5
+        } else {
+            (v * 0.5 - min * 0.5) / half_span
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::remap_column;
+    use super::{lerp_finite, normalize_domain, remap_column};
     use crate::model::Column;
 
     fn col(name: &str, data_type: &str) -> Column {
@@ -1344,5 +1376,15 @@ mod tests {
             col("extra", "varchar"),
         ];
         assert_eq!(remap_column(&same_type_prev, 1, &same_type_next), Some(1));
+    }
+
+    #[test]
+    fn extreme_scatter_and_line_interpolation_stays_finite() {
+        assert_eq!(lerp_finite(-1e308, 1e308, 0.0), -1e308);
+        assert_eq!(lerp_finite(-1e308, 1e308, 0.5), 0.0);
+        assert_eq!(lerp_finite(-1e308, 1e308, 1.0), 1e308);
+        assert_eq!(normalize_domain(-1e308, -1e308, 1e308), 0.0);
+        assert_eq!(normalize_domain(0.0, -1e308, 1e308), 0.5);
+        assert_eq!(normalize_domain(1e308, -1e308, 1e308), 1.0);
     }
 }

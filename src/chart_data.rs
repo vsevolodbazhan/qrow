@@ -606,6 +606,7 @@ pub fn build_dataset(columns: &[Column], rows: &Rows, config: &ChartConfig) -> C
 #[derive(Clone, Debug)]
 struct Accumulator {
     sum: f64,
+    mean: f64,
     count: usize,
     min: f64,
     max: f64,
@@ -615,6 +616,7 @@ impl Accumulator {
     fn new(v: f64) -> Self {
         Self {
             sum: v,
+            mean: v,
             count: 1,
             min: v,
             max: v,
@@ -624,6 +626,13 @@ impl Accumulator {
     fn push(&mut self, v: f64) {
         self.sum += v;
         self.count += 1;
+        let n = self.count as f64;
+        let delta = v - self.mean;
+        if delta.is_finite() {
+            self.mean += delta / n;
+        } else {
+            self.mean = self.mean * ((n - 1.0) / n) + v / n;
+        }
         if v < self.min {
             self.min = v;
         }
@@ -635,7 +644,7 @@ impl Accumulator {
     fn finish(&self, agg: Aggregation) -> f64 {
         match agg {
             Aggregation::Sum => self.sum,
-            Aggregation::Average => self.sum / self.count as f64,
+            Aggregation::Average => self.mean,
             Aggregation::Count => self.count as f64,
             Aggregation::Min => self.min,
             Aggregation::Max => self.max,
@@ -725,12 +734,20 @@ fn build_line(
         .into_iter()
         .filter_map(|key| {
             let acc = groups.get(&key)?;
+            let value = acc.finish(config.aggregation);
+            if !value.is_finite() {
+                return None;
+            }
             Some(LinePoint {
                 label: shorten_label(&key),
-                value: acc.finish(config.aggregation),
+                value,
             })
         })
         .collect();
+
+    if points.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    }
 
     let downsampled_from = if points.len() > MAX_LINE_POINTS {
         let original = points.len();
@@ -872,12 +889,20 @@ fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartData
         .into_iter()
         .filter_map(|key| {
             let acc = groups.get(&key)?;
+            let value = acc.finish(agg);
+            if !value.is_finite() {
+                return None;
+            }
             Some(BarDatum {
                 label: key.display_label(has_sql_null, has_empty, has_whitespace),
-                value: acc.finish(agg),
+                value,
             })
         })
         .collect();
+
+    if bars.is_empty() {
+        return ChartDataset::Empty(EmptyReason::NoPlottableValues);
+    }
 
     let truncated_categories = bars.len() > MAX_BAR_CATEGORIES;
     if truncated_categories {
@@ -1048,24 +1073,6 @@ fn build_histogram(
         } else {
             max / n - min / n
         };
-        let mut counts = vec![0usize; bin_count];
-        for v in &values {
-            let ix = if !width.is_finite() || width <= 0.0 {
-                if *v == max { bin_count - 1 } else { 0 }
-            } else {
-                let pos = if span.is_finite() {
-                    (*v - min) / width
-                } else {
-                    ((*v / n) - (min / n)) / (width / n)
-                };
-                if pos.is_finite() && pos >= 0.0 {
-                    (pos.floor() as usize).min(bin_count - 1)
-                } else {
-                    0
-                }
-            };
-            counts[ix] += 1;
-        }
         let bound = |i: usize| {
             if i == 0 {
                 min
@@ -1078,21 +1085,45 @@ fn build_histogram(
                 min * (1.0 - t) + max * t
             }
         };
-        (0..bin_count)
-            .map(|i| {
-                let lo = bound(i);
-                let hi = bound(i + 1);
-                let label = format!(
-                    "{}–{}",
-                    format_bin_bound(lo, width),
-                    format_bin_bound(hi, width)
-                );
-                HistogramBin {
-                    label,
-                    count: counts[i],
-                }
-            })
-            .collect()
+        let mut edges: Vec<f64> = (0..=bin_count).map(bound).collect();
+        // Collapse consecutive identical representable f64 edges (e.g. adjacent
+        // doubles) so every bin spans a real non-empty interval.
+        edges.dedup();
+        let actual_bins = edges.len().saturating_sub(1);
+        if actual_bins == 0 {
+            vec![HistogramBin {
+                label: format_compact_number(min),
+                count: valid_rows,
+            }]
+        } else {
+            let mut counts = vec![0usize; actual_bins];
+            for v in &values {
+                // Assign each value using the exact same bin edges that are
+                // displayed: `[edges[i], edges[i + 1])`, with the last bin
+                // closed `[edges[actual_bins - 1], edges[actual_bins]]`.
+                let ix = edges[1..actual_bins].partition_point(|&edge| *v >= edge);
+                counts[ix] += 1;
+            }
+            (0..actual_bins)
+                .map(|i| {
+                    let lo = edges[i];
+                    let hi = edges[i + 1];
+                    let step = {
+                        let d = hi - lo;
+                        if d.is_finite() && d > 0.0 { d } else { width }
+                    };
+                    let label = format!(
+                        "{}–{}",
+                        format_bin_bound(lo, step),
+                        format_bin_bound(hi, step)
+                    );
+                    HistogramBin {
+                        label,
+                        count: counts[i],
+                    }
+                })
+                .collect()
+        }
     };
 
     let mut bins = bins;
@@ -1320,6 +1351,12 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
     if s.is_empty() {
         return None;
     }
+    if s.eq_ignore_ascii_case("-infinity") {
+        return Some(i128::MIN);
+    }
+    if s.eq_ignore_ascii_case("infinity") || s.eq_ignore_ascii_case("+infinity") {
+        return Some(i128::MAX);
+    }
     let is_bc = if let Some(stripped) = s.strip_suffix(" BC") {
         s = stripped.trim_end();
         true
@@ -1416,6 +1453,9 @@ fn parse_fixed_offset(text: &str) -> Option<chrono::FixedOffset> {
         return None;
     };
     let rest = &text[1..];
+    if !rest.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+        return None;
+    }
     let (hour, minute, second) = if rest.contains(':') {
         let mut parts = rest.split(':');
         let h: i32 = parts.next()?.parse().ok()?;
@@ -1899,5 +1939,85 @@ mod tests {
             bc_labels,
             vec!["0100-01-01 BC", "0050-01-01 BC", "0050-01-01"]
         );
+
+        // PostgreSQL `-infinity` / `infinity` sort at the chronological extremes.
+        let inf_rows = make_rows(vec![
+            vec![Some("infinity"), Some("3")],
+            vec![Some("2026-01-01"), Some("2")],
+            vec![Some("-infinity"), Some("1")],
+        ]);
+        let ChartDataset::Line(inf_series) = build_dataset(&date_cols, &inf_rows, &bc_cfg) else {
+            panic!("expected line");
+        };
+        let inf_labels: Vec<&str> = inf_series.points.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(inf_labels, vec!["-infinity", "2026-01-01", "infinity"]);
+
+        // Malformed UTF-8 and signed offsets must never panic or produce bad offsets.
+        let text_cols = cols(&[("ts", "VARCHAR"), ("v", "DOUBLE")]);
+        let malformed_rows = make_rows(vec![
+            vec![Some("2026-01-01 00:00:00+1é2"), Some("1")],
+            vec![Some("2026-01-01 12:00:00+🎉"), Some("2")],
+            vec![Some("2026-01-01 12:00:00+-5"), Some("3")],
+            vec![Some("2026-01-01 12:00:00+02:-30"), Some("4")],
+            vec![Some("2026-01-01 00:00:00Z"), Some("5")],
+        ]);
+        let malformed_cfg = ChartConfig::auto_detect(&text_cols, &malformed_rows);
+        assert!(parse_fixed_offset("+1é2").is_none());
+        assert!(parse_fixed_offset("+🎉").is_none());
+        assert!(parse_fixed_offset("+-5").is_none());
+        assert!(parse_fixed_offset("+02:-30").is_none());
+        let ChartDataset::Line(malformed_series) =
+            build_dataset(&text_cols, &malformed_rows, &malformed_cfg)
+        else {
+            panic!("expected line");
+        };
+        assert_eq!(malformed_series.points.len(), 5);
+        assert_eq!(malformed_series.points[0].label, "2026-01-01 00:00:00Z");
+    }
+
+    #[test]
+    fn histogram_edge_assignment_matches_bounds_and_average_avoids_sum_overflow() {
+        // 0.10, 0.18, 0.20 with 5 bins: edges are 0.10, 0.12, 0.14, 0.16, 0.18, 0.20;
+        // 0.18 equals bin 4's lower edge so it must land in bin 4 (`0.18–0.2`).
+        let columns = cols(&[("v", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("0.10")],
+            vec![Some("0.18")],
+            vec![Some("0.20")],
+        ]);
+        let cfg = ChartConfig {
+            kind: ChartKind::Histogram,
+            x_column: Some(0),
+            y_column: None,
+            aggregation: Aggregation::Count,
+            bins: BinCount::Fixed(5),
+        };
+        let ChartDataset::Histogram(series) = build_dataset(&columns, &rows, &cfg) else {
+            panic!("expected histogram");
+        };
+        assert_eq!(series.bins.len(), 5);
+        assert_eq!(series.bins[0].count, 1);
+        assert_eq!(series.bins[3].count, 0);
+        assert_eq!(series.bins[4].count, 2);
+
+        // Two `1e308` values averaged must stay finite `1e308` instead of overflowing to `inf`.
+        let group_cols = cols(&[("g", "VARCHAR"), ("v", "DOUBLE")]);
+        let big_rows = make_rows(vec![
+            vec![Some("a"), Some("1e308")],
+            vec![Some("a"), Some("1e308")],
+        ]);
+        let avg_cfg = ChartConfig {
+            kind: ChartKind::Bar,
+            x_column: Some(0),
+            y_column: Some(1),
+            aggregation: Aggregation::Average,
+            bins: BinCount::Auto,
+        };
+        let ChartDataset::Bar(bar) = build_dataset(&group_cols, &big_rows, &avg_cfg) else {
+            panic!("expected bar");
+        };
+        assert_eq!(bar.bars.len(), 1);
+        assert!(bar.bars[0].value.is_finite());
+        assert!((bar.bars[0].value - 1e308).abs() <= 1e294);
     }
 }

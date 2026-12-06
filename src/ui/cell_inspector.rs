@@ -357,7 +357,7 @@ impl CellInspectorView {
             "cell-inspector-chunk-{}-{position}",
             self.generation
         ));
-        let accessible = accessible_chunk_text(&text);
+        let accessible = text.clone();
         let selectable = SelectableText::with_handle(id, selection, text)
             .when_some(highlights, |el, styles| {
                 el.highlights(styles.iter().cloned())
@@ -1131,19 +1131,6 @@ fn truncated_header_text(
                 }),
         )
         .test_support()
-}
-
-/// Bound accessible chunk text so a huge single-line cell does not bloat
-/// accessibility queries while keeping normal cell text verbatim.
-fn accessible_chunk_text(text: &str) -> SharedString {
-    const MAX_ACCESSIBLE_CHARS: usize = 4_096;
-    let mut chars = text.chars();
-    let prefix: String = chars.by_ref().take(MAX_ACCESSIBLE_CHARS).collect();
-    if chars.next().is_some() {
-        SharedString::from(format!("{prefix}…"))
-    } else {
-        SharedString::from(prefix)
-    }
 }
 
 /// Conservative monospace column estimate for selecting candidate widest lines
