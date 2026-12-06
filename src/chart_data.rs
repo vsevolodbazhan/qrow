@@ -1337,7 +1337,7 @@ pub fn format_axis_tick(v: f64, step: f64) -> String {
     let scientific_for_step = || {
         let v_exp = abs.log10().floor();
         let step_exp = step.log10().floor();
-        let sig_decimals = ((v_exp - step_exp).max(0.0) as usize + 1).clamp(2, 12);
+        let sig_decimals = ((v_exp - step_exp).max(0.0) as usize + 1).clamp(2, 15);
         format_scientific(v, sig_decimals)
     };
     if abs >= 1e15 || step >= 1e12 || (abs < 1e-3 && step < 1e-3) {

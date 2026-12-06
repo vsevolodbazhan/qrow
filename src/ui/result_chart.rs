@@ -1081,9 +1081,11 @@ struct ScatterPlot {
     color: Hsla,
     id: Option<ElementId>,
     hover_focus: f32,
+    left_gap: f32,
 }
 
 const SCATTER_LEFT_GAP: f32 = 46.;
+const SCATTER_STEPS: usize = 4;
 const SCATTER_TOP_PAD: f32 = 10.;
 const SCATTER_RIGHT_PAD: f32 = 12.;
 const SCATTER_POINT_RADIUS: f32 = 3.5;
@@ -1091,11 +1093,14 @@ const SCATTER_HIT_RADIUS_SQ: f32 = 24. * 24.;
 
 impl ScatterPlot {
     fn new(series: ScatterSeries, color: Hsla) -> Self {
+        let y_labels = scatter_axis_tick_labels(series.y_min, series.y_max, SCATTER_STEPS, false);
+        let left_gap = scatter_left_gap_from_width(estimate_axis_labels_width(&y_labels), None);
         Self {
             series,
             color,
             id: None,
             hover_focus: 1.0,
+            left_gap,
         }
     }
 
@@ -1104,14 +1109,18 @@ impl ScatterPlot {
         self
     }
 
-    fn scales(&self, bounds: Bounds<Pixels>) -> (ScaleLinear<f64>, ScaleLinear<f64>, f32, f32) {
+    fn scales(
+        &self,
+        bounds: Bounds<Pixels>,
+        left_gap: f32,
+    ) -> (ScaleLinear<f64>, ScaleLinear<f64>, f32, f32) {
         let width = bounds.size.width.as_f32();
         let height = bounds.size.height.as_f32();
-        let plot_right = (width - SCATTER_RIGHT_PAD).max(SCATTER_LEFT_GAP + 1.);
+        let plot_right = (width - SCATTER_RIGHT_PAD).max(left_gap + 1.);
         let plot_bottom = (height - AXIS_GAP).max(SCATTER_TOP_PAD + 1.);
         // Map normalized `[0.0, 1.0]` coordinates onto pixels so extreme finite
         // spans such as `[-1e308, 1e308]` never overflow inside `ScaleLinear`.
-        let x = ScaleLinear::new(vec![0.0, 1.0], vec![SCATTER_LEFT_GAP, plot_right]);
+        let x = ScaleLinear::new(vec![0.0, 1.0], vec![left_gap, plot_right]);
         let y = ScaleLinear::new(vec![0.0, 1.0], vec![plot_bottom, SCATTER_TOP_PAD]);
         (x, y, plot_right, plot_bottom)
     }
@@ -1130,15 +1139,34 @@ impl ScatterPlot {
 
 impl Plot for ScatterPlot {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        let (x_scale, y_scale, plot_right, plot_bottom) = self.scales(bounds);
+        let steps = SCATTER_STEPS;
+        let y_tick_labels =
+            scatter_axis_tick_labels(self.series.y_min, self.series.y_max, steps, false);
+        let style = window.text_style();
+        let measured_max_w = y_tick_labels
+            .iter()
+            .map(|label| {
+                let text = SharedString::from(label.clone());
+                let run = style.to_run(text.len());
+                window
+                    .text_system()
+                    .shape_line(text, px(TEXT_SIZE), &[run], None)
+                    .width
+                    .as_f32()
+            })
+            .fold(0.0_f32, f32::max);
+        let left_gap =
+            scatter_left_gap_from_width(measured_max_w, Some(bounds.size.width.as_f32()));
+        self.left_gap = left_gap;
+
+        let (x_scale, y_scale, plot_right, plot_bottom) = self.scales(bounds, left_gap);
         let plot_bounds = Bounds {
-            origin: bounds.origin + point(px(SCATTER_LEFT_GAP), px(0.)),
-            size: size(px((plot_right - SCATTER_LEFT_GAP).max(0.)), px(plot_bottom)),
+            origin: bounds.origin + point(px(left_gap), px(0.)),
+            size: size(px((plot_right - left_gap).max(0.)), px(plot_bottom)),
         };
 
-        let steps = 4usize;
         let x_ticks: Vec<f32> = (0..=steps)
-            .map(|i| SCATTER_LEFT_GAP + (plot_right - SCATTER_LEFT_GAP) * (i as f32 / steps as f32))
+            .map(|i| left_gap + (plot_right - left_gap) * (i as f32 / steps as f32))
             .collect();
         let y_ticks: Vec<f32> = (0..=steps)
             .map(|i| SCATTER_TOP_PAD + (plot_bottom - SCATTER_TOP_PAD) * (i as f32 / steps as f32))
@@ -1148,7 +1176,7 @@ impl Plot for ScatterPlot {
         Grid::new()
             .y(y_ticks[..steps].to_vec())
             .x((1..=steps)
-                .map(|i| (plot_right - SCATTER_LEFT_GAP) * (i as f32 / steps as f32))
+                .map(|i| (plot_right - left_gap) * (i as f32 / steps as f32))
                 .collect())
             .stroke(cx.theme().border)
             .dash_array(&[px(4.), px(2.)])
@@ -1176,8 +1204,6 @@ impl Plot for ScatterPlot {
             .paint(&bounds, window, cx);
 
         // Y axis line + tick labels.
-        let y_tick_labels =
-            scatter_axis_tick_labels(self.series.y_min, self.series.y_max, steps, false);
         let y_labels = y_ticks.iter().zip(y_tick_labels).map(|(&tick, label)| {
             AxisText::new(label, px(tick), cx.theme().muted_foreground).align(TextAlign::Right)
         });
@@ -1185,7 +1211,7 @@ impl Plot for ScatterPlot {
             .stroke(cx.theme().border)
             .x_axis(false)
             .y_axis(false)
-            .y(px(SCATTER_LEFT_GAP - TEXT_GAP * 2.))
+            .y(px(left_gap - TEXT_GAP * 2.))
             .y_label(y_labels)
             .paint(&bounds, window, cx);
 
@@ -1216,14 +1242,11 @@ impl Plot for ScatterPlot {
         bounds: Bounds<Pixels>,
         _cx: &App,
     ) -> Option<TooltipState> {
-        let (x_scale, y_scale, plot_right, plot_bottom) = self.scales(bounds);
+        let left_gap = self.left_gap;
+        let (x_scale, y_scale, plot_right, plot_bottom) = self.scales(bounds, left_gap);
         let px_x = position.x.as_f32();
         let px_y = position.y.as_f32();
-        if px_x < SCATTER_LEFT_GAP
-            || px_x > plot_right
-            || px_y < SCATTER_TOP_PAD
-            || px_y > plot_bottom
-        {
+        if px_x < left_gap || px_x > plot_right || px_y < SCATTER_TOP_PAD || px_y > plot_bottom {
             return None;
         }
 
@@ -1257,7 +1280,8 @@ impl Plot for ScatterPlot {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let p = self.series.points.get(state.index)?;
-        let (_, _, plot_right, plot_bottom) = self.scales(bounds);
+        let left_gap = self.left_gap;
+        let (_, _, plot_right, plot_bottom) = self.scales(bounds, left_gap);
         let dot = *state.dots.first()?;
         Some(
             Tooltip::new(cursor, bounds.size)
@@ -1266,7 +1290,7 @@ impl Plot for ScatterPlot {
                     CrossLine::new(dot)
                         .both()
                         .span(SCATTER_TOP_PAD, (plot_bottom - SCATTER_TOP_PAD).max(0.))
-                        .h_span(SCATTER_LEFT_GAP, (plot_right - SCATTER_LEFT_GAP).max(0.)),
+                        .h_span(left_gap, (plot_right - left_gap).max(0.)),
                 )
                 .dots(Some(
                     Dot::new(dot)
@@ -1335,6 +1359,25 @@ fn scatter_axis_tick_labels(min: f64, max: f64, steps: usize, ascending: bool) -
         .collect()
 }
 
+/// Conservative width estimate for Y-axis tick labels at `TEXT_SIZE` before
+/// `paint` measures exact font metrics.
+fn estimate_axis_labels_width(labels: &[String]) -> f32 {
+    labels
+        .iter()
+        .map(|label| label.chars().count() as f32 * (TEXT_SIZE * 0.62))
+        .fold(0.0_f32, f32::max)
+}
+
+/// Reserve enough left gutter for the widest Y-axis tick label without
+/// starving the plot area on narrow panes.
+fn scatter_left_gap_from_width(max_label_width: f32, total_width: Option<f32>) -> f32 {
+    let needed = (max_label_width.ceil() + TEXT_GAP * 2. + 6.).max(SCATTER_LEFT_GAP);
+    match total_width {
+        Some(w) if w.is_finite() && w > 0.0 => needed.min((w * 0.45).max(SCATTER_LEFT_GAP)),
+        _ => needed,
+    }
+}
+
 /// Left-aligned Y-axis gutter paired with `LineChart` and `BarChart`.
 fn y_axis_gutter(y_min: f64, y_max: f64, cx: &App) -> impl IntoElement {
     let ticks = y_axis_tick_labels(y_min, y_max);
@@ -1385,7 +1428,8 @@ fn normalize_domain(v: f64, min: f64, max: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        bar_value_domain, lerp_finite, normalize_domain, remap_column, scatter_axis_tick_labels,
+        SCATTER_LEFT_GAP, bar_value_domain, estimate_axis_labels_width, lerp_finite,
+        normalize_domain, remap_column, scatter_axis_tick_labels, scatter_left_gap_from_width,
         y_axis_tick_labels,
     };
     use crate::model::Column;
@@ -1468,6 +1512,31 @@ mod tests {
             unique_epochs.len(),
             5,
             "expected 5 distinct epoch ticks, got: {epochs:?}"
+        );
+
+        // Long epoch-second Y labels expand the scatter left gap past the 46px
+        // compact default so leading digits are never clipped; short labels stay at 46px.
+        let epoch_gap =
+            scatter_left_gap_from_width(estimate_axis_labels_width(&epochs), Some(800.));
+        assert!(
+            epoch_gap > 75.0,
+            "expected wider gap for epoch labels, got {epoch_gap}"
+        );
+        let short = scatter_axis_tick_labels(0.0, 100.0, 4, false);
+        assert_eq!(
+            scatter_left_gap_from_width(estimate_axis_labels_width(&short), Some(800.)),
+            SCATTER_LEFT_GAP
+        );
+
+        // Epoch-microsecond scientific ticks keep 5 distinct labels.
+        let micros =
+            scatter_axis_tick_labels(1_700_000_000_000_000.0, 1_700_000_000_001_000.0, 4, true);
+        let unique_micros: std::collections::HashSet<&str> =
+            micros.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_micros.len(),
+            5,
+            "expected 5 distinct microsecond ticks, got: {micros:?}"
         );
     }
 }
