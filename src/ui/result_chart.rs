@@ -801,13 +801,6 @@ impl ResultChartView {
 
         // LineChart draws 4 horizontal grid steps across its plot area without
         // a left Y-axis gutter; pair it with aligned Y-axis tick labels.
-        let (y_min, y_max) = (series.y_min, series.y_max);
-        let y_ticks = (0..=4).map(move |i| {
-            let frac = i as f64 / 4.0;
-            let value = lerp_finite(y_max, y_min, frac);
-            chart_data::format_compact_number(value)
-        });
-
         h_flex()
             .id("result-chart-line")
             .test_support()
@@ -815,22 +808,7 @@ impl ResultChartView {
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .child(
-                v_flex()
-                    .h_full()
-                    .w_12()
-                    .flex_shrink_0()
-                    .pb(px(AXIS_GAP))
-                    .pt(px(4.))
-                    .justify_between()
-                    .items_end()
-                    .children(y_ticks.map(|label| {
-                        div()
-                            .text_size(px(TEXT_SIZE))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label)
-                    })),
-            )
+            .child(y_axis_gutter(series.y_min, series.y_max, cx))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
@@ -838,12 +816,13 @@ impl ResultChartView {
     fn render_bar(&self, series: &chart_data::BarSeries, cx: &App) -> AnyElement {
         let tick_margin = label_tick_margin(series.bars.len(), 10);
         let bar_color = cx.theme().chart_1;
+        let (y_min, y_max) = bar_value_domain(series.bars.iter().map(|b| b.value));
         let chart = BarChart::new(series.bars.clone())
             .id(("result-bar-chart", self.result_id))
             .name(series.value_label.clone())
             .band(|b| b.label.clone())
             .value(|b| b.value)
-            .value_axis(true)
+            .value_axis(false)
             .grid(true)
             .tick_margin(tick_margin)
             .corner_radii(Corners {
@@ -854,13 +833,15 @@ impl ResultChartView {
             })
             .fill(move |_, _, _, _| bar_color);
 
-        div()
+        h_flex()
             .id("result-chart-bar")
             .test_support()
             .size_full()
             .min_h_0()
             .min_w_0()
-            .child(chart)
+            .gap_2()
+            .child(y_axis_gutter(y_min, y_max, cx))
+            .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
 
@@ -880,12 +861,13 @@ impl ResultChartView {
     fn render_histogram(&self, series: &HistogramSeries, cx: &App) -> AnyElement {
         let tick_margin = label_tick_margin(series.bins.len(), 6);
         let bar_color = cx.theme().chart_2;
+        let (y_min, y_max) = bar_value_domain(series.bins.iter().map(|b| b.count as f64));
         let chart = BarChart::new(series.bins.clone())
             .id(("result-histogram-chart", self.result_id))
             .name("Rows")
             .band(|b| b.label.clone())
             .value(|b| b.count as f64)
-            .value_axis(true)
+            .value_axis(false)
             .grid(true)
             .tick_margin(tick_margin)
             .corner_radii(Corners {
@@ -896,13 +878,15 @@ impl ResultChartView {
             })
             .fill(move |_, _, _, _| bar_color);
 
-        div()
+        h_flex()
             .id("result-chart-histogram")
             .test_support()
             .size_full()
             .min_h_0()
             .min_w_0()
-            .child(chart)
+            .gap_2()
+            .child(y_axis_gutter(y_min, y_max, cx))
+            .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
 }
@@ -1322,6 +1306,43 @@ impl Plot for ScatterPlot {
     }
 }
 
+/// Compute the zero-inclusive value domain used by `BarChart` in `f64` so
+/// Y-axis labels stay accurate for fractional values (`0.04`) and large values
+/// (`1e40`) without narrowing through `f32`.
+fn bar_value_domain(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values.fold((0.0_f64, 0.0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)))
+}
+
+/// Format the 5 descending Y-axis tick labels (`i = 0..=4`) in `f64` using
+/// overflow-safe interpolation and compact numeric formatting.
+fn y_axis_tick_labels(y_min: f64, y_max: f64) -> [String; 5] {
+    std::array::from_fn(|i| {
+        let frac = i as f64 / 4.0;
+        let value = lerp_finite(y_max, y_min, frac);
+        chart_data::format_compact_number(value)
+    })
+}
+
+/// Left-aligned Y-axis gutter paired with `LineChart` and `BarChart`.
+fn y_axis_gutter(y_min: f64, y_max: f64, cx: &App) -> impl IntoElement {
+    let ticks = y_axis_tick_labels(y_min, y_max);
+    v_flex()
+        .h_full()
+        .w_12()
+        .flex_shrink_0()
+        .pb(px(AXIS_GAP))
+        .pt(px(4.))
+        .justify_between()
+        .items_end()
+        .children(ticks.into_iter().map(|label| {
+            div()
+                .text_size(px(TEXT_SIZE))
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(label)
+        }))
+}
+
 /// Overflow-safe linear interpolation between `a` (`t = 0`) and `b` (`t = 1`).
 fn lerp_finite(a: f64, b: f64, t: f64) -> f64 {
     if t == 0.0 {
@@ -1351,7 +1372,9 @@ fn normalize_domain(v: f64, min: f64, max: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{lerp_finite, normalize_domain, remap_column};
+    use super::{
+        bar_value_domain, lerp_finite, normalize_domain, remap_column, y_axis_tick_labels,
+    };
     use crate::model::Column;
 
     fn col(name: &str, data_type: &str) -> Column {
@@ -1386,5 +1409,23 @@ mod tests {
         assert_eq!(normalize_domain(-1e308, -1e308, 1e308), 0.0);
         assert_eq!(normalize_domain(0.0, -1e308, 1e308), 0.5);
         assert_eq!(normalize_domain(1e308, -1e308, 1e308), 1.0);
+
+        // Bar Y-axis ticks remain distinct for fractional values (`0.04`, `0.002`)
+        // and finite for values beyond `f32::MAX` (`1e40`).
+        let (lo, hi) = bar_value_domain([0.04, 0.02].into_iter());
+        assert_eq!(
+            y_axis_tick_labels(lo, hi),
+            ["0.04", "0.03", "0.02", "0.01", "0"]
+        );
+        let (lo, hi) = bar_value_domain([0.002].into_iter());
+        assert_eq!(
+            y_axis_tick_labels(lo, hi),
+            ["0.002", "0.0015", "0.001", "5e-4", "0"]
+        );
+        let (lo, hi) = bar_value_domain([1e40].into_iter());
+        let extreme_ticks = y_axis_tick_labels(lo, hi);
+        assert_eq!(extreme_ticks[0], "1e40");
+        assert_eq!(extreme_ticks[4], "0");
+        assert!(extreme_ticks.iter().all(|t| !t.contains("NaN")));
     }
 }

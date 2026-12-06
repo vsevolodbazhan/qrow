@@ -155,6 +155,8 @@ Limitations:
 - Charts plot only downloaded rows in the result preview. They do not run SQL
   or fetch remaining pages from the server.
 - **Line** charts space points equally. Gaps in time are not shown to scale.
+- **Line** charts sort ISO dates and timestamps in time order. Other date styles
+  sort as text.
 - **Line** charts downsample to at most 500 points. **Bar** charts show at most
   the top 30 categories (largest by absolute value). **Scatter** plots sample at
   most 4,000 points. The summary at the right of the controls bar (or the info

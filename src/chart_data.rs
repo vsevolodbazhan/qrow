@@ -687,7 +687,11 @@ fn build_line(
             null_rows += 1;
             continue;
         };
-        let key = x_raw.trim().to_owned();
+        let key = if x_role == ColumnRole::Categorical {
+            x_raw.to_owned()
+        } else {
+            x_raw.trim().to_owned()
+        };
         match groups.get_mut(&key) {
             Some(acc) => {
                 had_duplicates = true;
@@ -1279,17 +1283,24 @@ fn format_bin_bound(v: f64, step: f64) -> String {
         }
         return trim_trailing_zeros(format!("{v:.4}"));
     }
-    // For fractional bin widths on ordinary-magnitude endpoints, pick enough
-    // fixed decimal places to resolve `step` (switching to scientific notation
-    // only when more than 12 fixed decimals would be required).
+    // For fractional bin widths on ordinary-magnitude endpoints, start from the
+    // decimals needed to resolve `step` and add digits when the edge itself
+    // carries finer fractional precision (e.g. `0.04–0.14` with step `0.1`).
     let base_decimals = (-step.log10()).ceil().max(1.0) as usize;
     if base_decimals > 12 {
         return scientific_for_step();
     }
     let scaled = step * 10_f64.powi(base_decimals as i32);
     let extra = usize::from((scaled - scaled.round()).abs() > 1e-6);
-    let decimals = (base_decimals + extra).clamp(1, 12);
-    trim_trailing_zeros(format!("{v:.decimals$}"))
+    let min_decimals = (base_decimals + extra).clamp(1, 12);
+    for decimals in min_decimals..=12 {
+        let scale = 10_f64.powi(decimals as i32);
+        let rounded = (v * scale).round() / scale;
+        if (v - rounded).abs() <= step * 1e-4 {
+            return trim_trailing_zeros(format!("{v:.decimals$}"));
+        }
+    }
+    trim_trailing_zeros(format!("{v:.12}"))
 }
 
 /// Compact scientific notation (`1.25e-7`, `2e-18`), trimming trailing zeros
@@ -1328,8 +1339,10 @@ pub fn format_compact_number(v: f64) -> String {
         format!("{:.0}", v)
     } else if abs >= 1.0 {
         trim_trailing_zeros(format!("{:.2}", v))
-    } else {
+    } else if abs >= 0.01 {
         trim_trailing_zeros(format!("{:.3}", v))
+    } else {
+        trim_trailing_zeros(format!("{:.4}", v))
     }
 }
 
@@ -1364,7 +1377,7 @@ pub fn format_exact_number(v: f64) -> String {
 /// so Line charts sort instants accurately across DST overlaps, mixed time
 /// zones, and BC dates while keeping the original server text as the label.
 fn parse_temporal_sort_key(text: &str) -> Option<i128> {
-    use chrono::{Datelike as _, NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _};
+    use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone as _};
 
     let mut s = text.trim();
     if s.is_empty() {
@@ -1386,17 +1399,8 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
         false
     };
 
-    let apply_era = |date: NaiveDate| -> Option<NaiveDate> {
-        if !is_bc {
-            return Some(date);
-        }
-        let year = 1i32.checked_sub(date.year())?;
-        NaiveDate::from_ymd_opt(year, date.month(), date.day())
-    };
-
     if let Some((day_str, rest)) = s.split_once([' ', 'T'])
-        && let Some(raw_date) = parse_iso_date(day_str)
-        && let Some(date) = apply_era(raw_date)
+        && let Some(date) = parse_iso_date(day_str, is_bc)
     {
         let zone_at = rest
             .char_indices()
@@ -1430,9 +1434,7 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
         }
     }
 
-    if let Some(raw_date) = parse_iso_date(s)
-        && let Some(date) = apply_era(raw_date)
-    {
+    if let Some(date) = parse_iso_date(s, is_bc) {
         let utc = date.and_hms_opt(0, 0, 0)?.and_utc();
         return Some(i128::from(utc.timestamp()) * 1_000_000_000);
     }
@@ -1463,7 +1465,7 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
     None
 }
 
-fn parse_iso_date(s: &str) -> Option<chrono::NaiveDate> {
+fn parse_iso_date(s: &str, is_bc: bool) -> Option<chrono::NaiveDate> {
     let mut parts = s.split('-');
     let y_str = parts.next()?;
     let m_str = parts.next()?;
@@ -1478,11 +1480,13 @@ fn parse_iso_date(s: &str) -> Option<chrono::NaiveDate> {
     {
         return None;
     }
-    chrono::NaiveDate::from_ymd_opt(
-        y_str.parse().ok()?,
-        m_str.parse().ok()?,
-        d_str.parse().ok()?,
-    )
+    let raw_year: i32 = y_str.parse().ok()?;
+    let year = if is_bc {
+        1i32.checked_sub(raw_year)?
+    } else {
+        raw_year
+    };
+    chrono::NaiveDate::from_ymd_opt(year, m_str.parse().ok()?, d_str.parse().ok()?)
 }
 
 fn parse_fixed_offset(text: &str) -> Option<chrono::FixedOffset> {
@@ -2116,6 +2120,45 @@ mod tests {
         };
         assert_eq!(shifted.bins[0].label, "0.04–1.04");
         assert_eq!(shifted.bins[0].count, 2);
+
+        // Fractional endpoints with fractional bin width (`step = 0.1`) keep
+        // exact edge precision (`0.04–0.14`, NOT `0–0.1`).
+        let frac_shifted_rows = make_rows(vec![
+            vec![Some("0.04")],
+            vec![Some("0.13")],
+            vec![Some("1.04")],
+        ]);
+        let ChartDataset::Histogram(frac_shifted) =
+            build_dataset(&columns, &frac_shifted_rows, &ten_bins)
+        else {
+            panic!("expected histogram");
+        };
+        assert_eq!(frac_shifted.bins[0].label, "0.04–0.14");
+        assert_eq!(frac_shifted.bins[0].count, 2);
+        assert_eq!(frac_shifted.bins[9].label, "0.94–1.04");
+        assert_eq!(frac_shifted.bins[9].count, 1);
+
+        // Categorical Line charts keep whitespace-distinct categories separate.
+        let cat_cols = cols(&[("label", "VARCHAR"), ("v", "DOUBLE")]);
+        let ws_rows = make_rows(vec![
+            vec![Some(" A"), Some("1")],
+            vec![Some("A"), Some("2")],
+            vec![Some("A "), Some("3")],
+        ]);
+        let ws_cfg = ChartConfig {
+            kind: ChartKind::Line,
+            x_column: Some(0),
+            y_column: Some(1),
+            aggregation: Aggregation::Sum,
+            bins: BinCount::Auto,
+        };
+        let ChartDataset::Line(ws_line) = build_dataset(&cat_cols, &ws_rows, &ws_cfg) else {
+            panic!("expected line");
+        };
+        assert_eq!(ws_line.points.len(), 3);
+
+        // Leap-year BC date (`0001-02-29 BC` = astronomical year 0) parses cleanly.
+        assert!(parse_temporal_sort_key("0001-02-29 BC").is_some());
 
         // Subnormal endpoints stay monotonically ordered.
         let subnormal_rows = make_rows(vec![vec![Some("0")], vec![Some("3e-323")]]);
