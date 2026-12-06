@@ -1264,10 +1264,13 @@ fn format_bin_bound(v: f64, step: f64) -> String {
             } else {
                 (1_000.0, 'k')
             };
-            // Use compact notation only when a 1-decimal suffix step separates
-            // adjacent bins cleanly.
+            // Use compact notation only when a 1-decimal suffix represents the
+            // actual bin edge without rounding error relative to `step`.
             if step >= unit * 0.1 {
-                return trim_decimal(format!("{:.1}{suffix}", v / unit), suffix);
+                let rounded = ((v / unit) * 10.0).round() * (unit * 0.1);
+                if (v - rounded).abs() <= step * 1e-4 {
+                    return trim_decimal(format!("{:.1}{suffix}", v / unit), suffix);
+                }
             }
             return format_exact_number(v);
         }
@@ -1314,6 +1317,56 @@ fn format_scientific(v: f64, decimals: usize) -> String {
         format!("{}e{exp}", trim_trailing_zeros(mantissa.to_owned()))
     } else {
         raw
+    }
+}
+
+/// Axis tick label sized from the tick interval `step` so narrow ranges at
+/// larger magnitudes (e.g. `100.10–100.20`, GPS coordinates, or epoch seconds)
+/// display distinct, informative tick labels instead of colliding.
+pub fn format_axis_tick(v: f64, step: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    if !step.is_finite() || step <= 0.0 {
+        return format_compact_number(v);
+    }
+    let abs = v.abs();
+    let scientific_for_step = || {
+        let v_exp = abs.log10().floor();
+        let step_exp = step.log10().floor();
+        let sig_decimals = ((v_exp - step_exp).max(0.0) as usize + 1).clamp(2, 12);
+        format_scientific(v, sig_decimals)
+    };
+    if abs >= 1e15 || step >= 1e12 || (abs < 1e-3 && step < 1e-3) {
+        return scientific_for_step();
+    }
+    if abs >= 10_000.0 && step >= 1.0 {
+        let (unit, suffix) = if abs >= 1_000_000_000.0 {
+            (1_000_000_000.0, 'B')
+        } else if abs >= 1_000_000.0 {
+            (1_000_000.0, 'M')
+        } else {
+            (1_000.0, 'k')
+        };
+        if step >= unit * 0.1 {
+            return trim_decimal(format!("{:.1}{suffix}", v / unit), suffix);
+        }
+        return format_exact_number(v);
+    }
+    if step >= 10.0 {
+        format!("{:.0}", v)
+    } else if step >= 1.0 {
+        trim_trailing_zeros(format!("{v:.1}"))
+    } else {
+        let base_decimals = (-step.log10()).ceil().max(1.0) as usize;
+        if base_decimals > 11 {
+            return scientific_for_step();
+        }
+        let decimals = (base_decimals + 1).clamp(1, 12);
+        trim_trailing_zeros(format!("{v:.decimals$}"))
     }
 }
 
@@ -2120,6 +2173,21 @@ mod tests {
         };
         assert_eq!(shifted.bins[0].label, "0.04–1.04");
         assert_eq!(shifted.bins[0].count, 2);
+
+        // Large shifted endpoints (`10040, 10130, 11040` with 10 bins, step 100)
+        // must not round `10140` down to `10.1k` while counting `10130` inside.
+        let large_shifted_rows = make_rows(vec![
+            vec![Some("10040")],
+            vec![Some("10130")],
+            vec![Some("11040")],
+        ]);
+        let ChartDataset::Histogram(large_shifted) =
+            build_dataset(&columns, &large_shifted_rows, &ten_bins)
+        else {
+            panic!("expected histogram");
+        };
+        assert_eq!(large_shifted.bins[0].label, "10,040–10,140");
+        assert_eq!(large_shifted.bins[0].count, 2);
 
         // Fractional endpoints with fractional bin width (`step = 0.1`) keep
         // exact edge precision (`0.04–0.14`, NOT `0–0.1`).

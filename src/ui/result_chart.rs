@@ -1155,24 +1155,20 @@ impl Plot for ScatterPlot {
             .paint(&plot_bounds, window);
 
         // X axis + tick labels.
-        let x_labels = x_ticks.iter().enumerate().map(|(i, &tick)| {
-            let value = lerp_finite(
-                self.series.x_min,
-                self.series.x_max,
-                i as f64 / steps as f64,
-            );
-            let align = match i {
-                0 => TextAlign::Left,
-                n if n == steps => TextAlign::Right,
-                _ => TextAlign::Center,
-            };
-            AxisText::new(
-                chart_data::format_compact_number(value),
-                px(tick),
-                cx.theme().muted_foreground,
-            )
-            .align(align)
-        });
+        let x_tick_labels =
+            scatter_axis_tick_labels(self.series.x_min, self.series.x_max, steps, true);
+        let x_labels = x_ticks
+            .iter()
+            .zip(x_tick_labels)
+            .enumerate()
+            .map(|(i, (&tick, label))| {
+                let align = match i {
+                    0 => TextAlign::Left,
+                    n if n == steps => TextAlign::Right,
+                    _ => TextAlign::Center,
+                };
+                AxisText::new(label, px(tick), cx.theme().muted_foreground).align(align)
+            });
         PlotAxis::new()
             .stroke(cx.theme().border)
             .x(px(plot_bottom))
@@ -1180,18 +1176,10 @@ impl Plot for ScatterPlot {
             .paint(&bounds, window, cx);
 
         // Y axis line + tick labels.
-        let y_labels = y_ticks.iter().enumerate().map(|(i, &tick)| {
-            let value = lerp_finite(
-                self.series.y_max,
-                self.series.y_min,
-                i as f64 / steps as f64,
-            );
-            AxisText::new(
-                chart_data::format_compact_number(value),
-                px(tick),
-                cx.theme().muted_foreground,
-            )
-            .align(TextAlign::Right)
+        let y_tick_labels =
+            scatter_axis_tick_labels(self.series.y_min, self.series.y_max, steps, false);
+        let y_labels = y_ticks.iter().zip(y_tick_labels).map(|(&tick, label)| {
+            AxisText::new(label, px(tick), cx.theme().muted_foreground).align(TextAlign::Right)
         });
         PlotAxis::new()
             .stroke(cx.theme().border)
@@ -1323,6 +1311,30 @@ fn y_axis_tick_labels(y_min: f64, y_max: f64) -> [String; 5] {
     })
 }
 
+/// Format `steps + 1` scatter axis tick labels sized from the tick interval so
+/// narrow ranges (e.g. `100.10–100.20`, coordinates, or epoch timestamps) keep
+/// distinct, readable labels.
+fn scatter_axis_tick_labels(min: f64, max: f64, steps: usize, ascending: bool) -> Vec<String> {
+    let n = steps as f64;
+    let span = max - min;
+    let step = if span.is_finite() {
+        span / n
+    } else {
+        max / n - min / n
+    };
+    (0..=steps)
+        .map(|i| {
+            let frac = i as f64 / n;
+            let value = if ascending {
+                lerp_finite(min, max, frac)
+            } else {
+                lerp_finite(max, min, frac)
+            };
+            chart_data::format_axis_tick(value, step)
+        })
+        .collect()
+}
+
 /// Left-aligned Y-axis gutter paired with `LineChart` and `BarChart`.
 fn y_axis_gutter(y_min: f64, y_max: f64, cx: &App) -> impl IntoElement {
     let ticks = y_axis_tick_labels(y_min, y_max);
@@ -1373,7 +1385,8 @@ fn normalize_domain(v: f64, min: f64, max: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        bar_value_domain, lerp_finite, normalize_domain, remap_column, y_axis_tick_labels,
+        bar_value_domain, lerp_finite, normalize_domain, remap_column, scatter_axis_tick_labels,
+        y_axis_tick_labels,
     };
     use crate::model::Column;
 
@@ -1427,5 +1440,34 @@ mod tests {
         assert_eq!(extreme_ticks[0], "1e40");
         assert_eq!(extreme_ticks[4], "0");
         assert!(extreme_ticks.iter().all(|t| !t.contains("NaN")));
+
+        // Scatter axis ticks distinguish narrow ranges at larger magnitudes.
+        let narrow = scatter_axis_tick_labels(100.095, 100.205, 4, true);
+        let unique: std::collections::HashSet<&str> = narrow.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            5,
+            "expected 5 distinct ticks, got: {narrow:?}"
+        );
+        assert_eq!(narrow[0], "100.095");
+        assert_eq!(narrow[4], "100.205");
+
+        let coords = scatter_axis_tick_labels(55.7495, 55.7605, 4, false);
+        let unique_coords: std::collections::HashSet<&str> =
+            coords.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_coords.len(),
+            5,
+            "expected 5 distinct coordinate ticks, got: {coords:?}"
+        );
+
+        let epochs = scatter_axis_tick_labels(1_699_999_820.0, 1_700_003_780.0, 4, true);
+        let unique_epochs: std::collections::HashSet<&str> =
+            epochs.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_epochs.len(),
+            5,
+            "expected 5 distinct epoch ticks, got: {epochs:?}"
+        );
     }
 }
