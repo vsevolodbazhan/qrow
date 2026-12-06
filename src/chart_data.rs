@@ -719,31 +719,37 @@ fn build_line(
             });
             order = keyed.into_iter().map(|(_, s)| s).collect();
         }
-        ColumnRole::Numeric => order.sort_by(|a, b| {
-            let fa = parse_finite_f64(a);
-            let fb = parse_finite_f64(b);
-            match (fa, fb) {
-                (Some(a), Some(b)) => a.total_cmp(&b),
-                _ => a.cmp(b),
-            }
-        }),
+        ColumnRole::Numeric => {
+            let mut keyed: Vec<(Option<f64>, String)> = order
+                .into_iter()
+                .map(|s| (parse_finite_f64(&s), s))
+                .collect();
+            keyed.sort_by(|(ka, sa), (kb, sb)| match (ka, kb) {
+                (Some(a), Some(b)) => a.total_cmp(b).then_with(|| sa.cmp(sb)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => sa.cmp(sb),
+            });
+            order = keyed.into_iter().map(|(_, s)| s).collect();
+        }
         ColumnRole::Categorical => {}
     }
 
-    let mut points: Vec<LinePoint> = order
-        .into_iter()
-        .filter_map(|key| {
-            let acc = groups.get(&key)?;
-            let value = acc.finish(config.aggregation);
-            if !value.is_finite() {
-                return None;
-            }
-            Some(LinePoint {
-                label: shorten_label(&key),
-                value,
-            })
-        })
-        .collect();
+    let mut points: Vec<LinePoint> = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(acc) = groups.get(&key) else {
+            continue;
+        };
+        let value = acc.finish(config.aggregation);
+        if !value.is_finite() {
+            null_rows += acc.count;
+            continue;
+        }
+        points.push(LinePoint {
+            label: shorten_label(&key),
+            value,
+        });
+    }
 
     if points.is_empty() {
         return ChartDataset::Empty(EmptyReason::NoPlottableValues);
@@ -885,20 +891,21 @@ fn build_bar(columns: &[Column], rows: &Rows, config: &ChartConfig) -> ChartData
         .keys()
         .any(|k| matches!(k, CategoryKey::Value(s) if s.trim().is_empty()));
 
-    let mut bars: Vec<BarDatum> = order
-        .into_iter()
-        .filter_map(|key| {
-            let acc = groups.get(&key)?;
-            let value = acc.finish(agg);
-            if !value.is_finite() {
-                return None;
-            }
-            Some(BarDatum {
-                label: key.display_label(has_sql_null, has_empty, has_whitespace),
-                value,
-            })
-        })
-        .collect();
+    let mut bars: Vec<BarDatum> = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(acc) = groups.get(&key) else {
+            continue;
+        };
+        let value = acc.finish(agg);
+        if !value.is_finite() {
+            null_rows += acc.count;
+            continue;
+        }
+        bars.push(BarDatum {
+            label: key.display_label(has_sql_null, has_empty, has_whitespace),
+            value,
+        });
+    }
 
     if bars.is_empty() {
         return ChartDataset::Empty(EmptyReason::NoPlottableValues);
@@ -1085,9 +1092,14 @@ fn build_histogram(
                 min * (1.0 - t) + max * t
             }
         };
-        let mut edges: Vec<f64> = (0..=bin_count).map(bound).collect();
+        let mut edges: Vec<f64> = Vec::with_capacity(bin_count + 1);
+        for i in 0..=bin_count {
+            let raw = bound(i).clamp(min, max);
+            let monotonic = edges.last().map_or(raw, |&prev| raw.max(prev));
+            edges.push(monotonic);
+        }
         // Collapse consecutive identical representable f64 edges (e.g. adjacent
-        // doubles) so every bin spans a real non-empty interval.
+        // doubles or subnormals) so every bin spans a real non-empty interval.
         edges.dedup();
         let actual_bins = edges.len().saturating_sub(1);
         if actual_bins == 0 {
@@ -1255,10 +1267,17 @@ fn format_bin_bound(v: f64, step: f64) -> String {
             }
             return format_exact_number(v);
         }
-        if step.fract().abs() < 1e-9 && v.fract().abs() < 1e-9 {
+        if v.fract().abs() < 1e-9 {
             return format!("{:.0}", v);
         }
-        return trim_trailing_zeros(format!("{v:.1}"));
+        for decimals in 1..=4 {
+            let scale = 10_f64.powi(decimals as i32);
+            let rounded = (v * scale).round() / scale;
+            if (v - rounded).abs() <= step * 1e-4 {
+                return trim_trailing_zeros(format!("{v:.decimals$}"));
+            }
+        }
+        return trim_trailing_zeros(format!("{v:.4}"));
     }
     // For fractional bin widths on ordinary-magnitude endpoints, pick enough
     // fixed decimal places to resolve `step` (switching to scientific notation
@@ -1376,7 +1395,7 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
     };
 
     if let Some((day_str, rest)) = s.split_once([' ', 'T'])
-        && let Ok(raw_date) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d")
+        && let Some(raw_date) = parse_iso_date(day_str)
         && let Some(date) = apply_era(raw_date)
     {
         let zone_at = rest
@@ -1411,7 +1430,7 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
         }
     }
 
-    if let Ok(raw_date) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    if let Some(raw_date) = parse_iso_date(s)
         && let Some(date) = apply_era(raw_date)
     {
         let utc = date.and_hms_opt(0, 0, 0)?.and_utc();
@@ -1442,6 +1461,28 @@ fn parse_temporal_sort_key(text: &str) -> Option<i128> {
     }
 
     None
+}
+
+fn parse_iso_date(s: &str) -> Option<chrono::NaiveDate> {
+    let mut parts = s.split('-');
+    let y_str = parts.next()?;
+    let m_str = parts.next()?;
+    let d_str = parts.next()?;
+    if parts.next().is_some()
+        || y_str.len() < 4
+        || m_str.len() != 2
+        || d_str.len() != 2
+        || !y_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+        || !d_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    chrono::NaiveDate::from_ymd_opt(
+        y_str.parse().ok()?,
+        m_str.parse().ok()?,
+        d_str.parse().ok()?,
+    )
 }
 
 fn parse_fixed_offset(text: &str) -> Option<chrono::FixedOffset> {
@@ -1940,9 +1981,10 @@ mod tests {
             vec!["0100-01-01 BC", "0050-01-01 BC", "0050-01-01"]
         );
 
-        // PostgreSQL `-infinity` / `infinity` sort at the chronological extremes.
+        // PostgreSQL `-infinity`, 5-digit ISO years, and `infinity` sort cleanly.
         let inf_rows = make_rows(vec![
-            vec![Some("infinity"), Some("3")],
+            vec![Some("infinity"), Some("4")],
+            vec![Some("10000-01-01"), Some("3")],
             vec![Some("2026-01-01"), Some("2")],
             vec![Some("-infinity"), Some("1")],
         ]);
@@ -1950,7 +1992,10 @@ mod tests {
             panic!("expected line");
         };
         let inf_labels: Vec<&str> = inf_series.points.iter().map(|p| p.label.as_str()).collect();
-        assert_eq!(inf_labels, vec!["-infinity", "2026-01-01", "infinity"]);
+        assert_eq!(
+            inf_labels,
+            vec!["-infinity", "2026-01-01", "10000-01-01", "infinity"]
+        );
 
         // Malformed UTF-8 and signed offsets must never panic or produce bad offsets.
         let text_cols = cols(&[("ts", "VARCHAR"), ("v", "DOUBLE")]);
@@ -2019,5 +2064,67 @@ mod tests {
         assert_eq!(bar.bars.len(), 1);
         assert!(bar.bars[0].value.is_finite());
         assert!((bar.bars[0].value - 1e308).abs() <= 1e294);
+
+        // Numeric Line sorting must maintain a strict total order even when
+        // PostgreSQL `NUMERIC` values exceed `f64::MAX`.
+        let num_cols = cols(&[("x", "NUMERIC"), ("y", "DOUBLE")]);
+        let mut mixed_num_rows = Vec::new();
+        for i in 1..=25 {
+            mixed_num_rows.push(vec![Some(format!("{i}")), Some("1".to_owned())]);
+        }
+        mixed_num_rows.push(vec![
+            Some(format!("1{}", "0".repeat(350))),
+            Some("1".to_owned()),
+        ]);
+        mixed_num_rows.push(vec![
+            Some(format!("2{}", "0".repeat(350))),
+            Some("1".to_owned()),
+        ]);
+        let mixed_num_rows: Rows = mixed_num_rows.into();
+        let line_cfg = ChartConfig {
+            kind: ChartKind::Line,
+            x_column: Some(0),
+            y_column: Some(1),
+            aggregation: Aggregation::Sum,
+            bins: BinCount::Auto,
+        };
+        let ChartDataset::Line(num_line) = build_dataset(&num_cols, &mixed_num_rows, &line_cfg)
+        else {
+            panic!("expected line");
+        };
+        assert_eq!(num_line.points.len(), 27);
+        assert_eq!(num_line.points[0].label, "1");
+        assert_eq!(num_line.points[1].label, "2");
+        assert_eq!(num_line.points[9].label, "10");
+
+        // Decimal endpoints with integer bin width preserve exact fractional bounds.
+        let shifted_rows = make_rows(vec![
+            vec![Some("0.04")],
+            vec![Some("1.02")],
+            vec![Some("10.04")],
+        ]);
+        let ten_bins = ChartConfig {
+            kind: ChartKind::Histogram,
+            x_column: Some(0),
+            y_column: None,
+            aggregation: Aggregation::Count,
+            bins: BinCount::Fixed(10),
+        };
+        let ChartDataset::Histogram(shifted) = build_dataset(&columns, &shifted_rows, &ten_bins)
+        else {
+            panic!("expected histogram");
+        };
+        assert_eq!(shifted.bins[0].label, "0.04–1.04");
+        assert_eq!(shifted.bins[0].count, 2);
+
+        // Subnormal endpoints stay monotonically ordered.
+        let subnormal_rows = make_rows(vec![vec![Some("0")], vec![Some("3e-323")]]);
+        let ChartDataset::Histogram(subnormal) =
+            build_dataset(&columns, &subnormal_rows, &ten_bins)
+        else {
+            panic!("expected histogram");
+        };
+        assert!(!subnormal.bins.is_empty());
+        assert_eq!(subnormal.bins.iter().map(|b| b.count).sum::<usize>(), 2);
     }
 }

@@ -152,8 +152,17 @@ impl FormattedCell {
                 kind,
                 NestedKind::Struct | NestedKind::Map | NestedKind::Nested
             );
-            let pg_array = kind == NestedKind::Array && trimmed.starts_with('{');
-            if let Some(pretty) = pretty_nested_inner(trimmed, allow_kv, pg_array) {
+            let pg_array_delim = if kind == NestedKind::Array && trimmed.starts_with('{') {
+                let lower = data_type.trim().to_ascii_lowercase();
+                if lower == "box[]" || lower == "_box" {
+                    Some(';')
+                } else {
+                    Some(',')
+                }
+            } else {
+                None
+            };
+            if let Some(pretty) = pretty_nested_inner(trimmed, allow_kv, pg_array_delim) {
                 return Self {
                     format: DetectedFormat::Nested(kind),
                     raw: raw.to_owned(),
@@ -478,10 +487,16 @@ fn outer_delimiters_span_whole_value(trimmed: &str, open: char, close: char) -> 
 /// Returns `None` if delimiters are unbalanced, nesting exceeds the depth limit,
 /// or formatted output exceeds the formatted size limit.
 pub fn pretty_nested(input: &str) -> Option<String> {
-    pretty_nested_inner(input, true, false)
+    pretty_nested_inner(input, true, None)
 }
 
-fn pretty_nested_inner(input: &str, allow_kv: bool, pg_array: bool) -> Option<String> {
+fn pretty_nested_inner(
+    input: &str,
+    allow_kv: bool,
+    pg_array_delim: Option<char>,
+) -> Option<String> {
+    let pg_array = pg_array_delim.is_some();
+    let elem_delim = pg_array_delim.unwrap_or(',');
     let trimmed = input.trim();
     let first = trimmed.chars().next()?;
     if !matches!(first, '{' | '[' | '(') {
@@ -568,9 +583,9 @@ fn pretty_nested_inner(input: &str, allow_kv: bool, pg_array: bool) -> Option<St
                 out.push(ch);
                 at_token_start = false;
             }
-            ',' if !stack.is_empty() => {
+            c if c == elem_delim && !stack.is_empty() => {
                 trim_trailing_horizontal_ws(&mut out);
-                out.push(',');
+                out.push(c);
                 out.push('\n');
                 push_indent(&mut out, stack.len());
                 skip_horizontal_ws(&mut chars);
@@ -878,6 +893,16 @@ mod tests {
         assert_eq!(
             pg_paren_array.formatted.as_deref().unwrap(),
             "{\n  a(b),\n  foo(integer),\n  don't,\n  x[0]\n}"
+        );
+
+        let pg_box_array = FormattedCell::new(Some("{(1,2),(3,4);(5,6),(7,8)}"), "box[]");
+        assert_eq!(
+            pg_box_array.format,
+            DetectedFormat::Nested(NestedKind::Array)
+        );
+        assert_eq!(
+            pg_box_array.formatted.as_deref().unwrap(),
+            "{\n  (1,2),(3,4);\n  (5,6),(7,8)\n}"
         );
 
         let untyped_url = FormattedCell::new(Some("{https://x?a=b,https://y?c=d}"), "STRING");
