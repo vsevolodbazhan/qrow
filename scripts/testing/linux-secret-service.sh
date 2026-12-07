@@ -18,7 +18,7 @@ if [ "${1:-}" = --session ]; then
     done
     qrow_profile=default
     if [ -n "${CI:-}" ]; then qrow_profile=ci; fi
-    exec "${QROW_PYTHON:-python3}" scripts/qtest/builds.py cargo nextest run --locked --no-default-features --profile "$qrow_profile" --lib --run-ignored only -E 'test(isolated_secret_service_round_trip)'
+    exec "${QROW_PYTHON:-python3}" scripts/qtest/builds.py cargo nextest run --locked --workspace --no-default-features --profile "$qrow_profile" --lib --run-ignored only -E 'test(isolated_secret_service_round_trip)'
 fi
 qrow_secret_dir=$(mktemp -d)
 trap 'rm -rf "$qrow_secret_dir"' EXIT HUP INT TERM

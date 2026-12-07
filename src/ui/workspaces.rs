@@ -783,7 +783,7 @@ impl Qrow {
 
     fn switch_active_work_description(&self, cx: &App) -> Option<String> {
         let mut active: Vec<&'static str> = Vec::new();
-        if cx.global::<crate::export::Jobs>().active_count() > 0 {
+        if cx.global::<ExportJobs>().active_count() > 0 {
             active.push("an export");
         }
         if self.assistant_working() {
@@ -1035,7 +1035,7 @@ impl Qrow {
         //    it cannot write to the clipboard or open a dialog after switching.
         export_dialog::invalidate_copies(cx);
         if !cx
-            .global::<crate::export::Jobs>()
+            .global::<ExportJobs>()
             .cancel_current_and_wait(Duration::from_secs(2))
         {
             let _ = new_saver.stop();

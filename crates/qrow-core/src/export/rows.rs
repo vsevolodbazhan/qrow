@@ -79,7 +79,7 @@ impl Rows {
         store
     }
 
-    pub(crate) fn append_shared(&mut self, other: &Self) {
+    pub fn append_shared(&mut self, other: &Self) {
         if self.is_empty() {
             self.context = other.context.clone();
         }

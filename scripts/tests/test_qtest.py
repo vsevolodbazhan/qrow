@@ -91,7 +91,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIn("--test", unit.steps[0].command)
         for step in unit.steps:
             self.assertNotIn("--no-default-features", step.command)
-            self.assertIn("ui-test", step.command)
+            self.assertIn("qrow/ui-test", step.command)
         for name in ("clippy-app", "unit", "ui", "e2e"):
             with self.subTest(suite=name):
                 self.assertIn("linux-app-libs", catalog.SUITES[name].requires)
@@ -108,8 +108,8 @@ class CatalogTests(unittest.TestCase):
     def test_coverage_serializes_shared_budget_tests_without_changing_selection(self):
         coverage = catalog.SUITES["coverage"]
         self.assertEqual(coverage.steps[1].command, (
-            "cargo", "llvm-cov", "--locked", "--no-default-features", "--lib", "--tests",
-            "--ignore-filename-regex", "crates/qrow-thrift/src/t_c_l_i_service.rs|tests/|src/bin/",
+            "cargo", "llvm-cov", "--locked", "--workspace", "--no-default-features", "--lib", "--tests",
+            "--ignore-filename-regex", "crates/qrow-thrift/src/t_c_l_i_service.rs|crates/qrow-test-support/|tests/|src/bin/",
             "--fail-under-lines", "80", "--lcov", "--output-path", "{target}/coverage/core.lcov",
         ))
         self.assertEqual(coverage.steps[1].env, (("RUST_TEST_THREADS", "1"),))

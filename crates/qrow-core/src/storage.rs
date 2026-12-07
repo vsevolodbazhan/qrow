@@ -508,7 +508,7 @@ pub(crate) enum AtomicWriteOutcome {
 
 /// Replace `path` with `data` so that a crash leaves the old or the new file,
 /// never a partial one. Only the owner can read the file.
-pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
+pub fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
     match write_atomically_tracked(path, data)? {
         AtomicWriteOutcome::Published => Ok(()),
         AtomicWriteOutcome::PublishedDirSyncFailed(error) => Err(error),

@@ -920,7 +920,7 @@ executable in the workspace directory of a `FakeCodex`, so a test can use
 both harnesses. `claude.select(settings)` selects Claude Code. Its marker
 files work as the Codex markers do, for example `signed-out` and `release`.
 `claude.turns()` lists the messages of the turns that it ran. The unit tests
-of the [Claude Code harness](../src/assistant/claude/tests.rs) use the same
+of the [Claude Code harness](../crates/qrow-core/src/assistant/claude/tests.rs) use the same
 script.
 
 Follow these rules:

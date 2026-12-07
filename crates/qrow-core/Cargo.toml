@@ -1,0 +1,69 @@
+[package]
+name = "qrow-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+qrow-build-info = { path = "../qrow-build-info" }
+qrow-thrift = { path = "../qrow-thrift" }
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+form_urlencoded.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+httparse.workspace = true
+lz4_flex.workspace = true
+minisign-verify.workspace = true
+notify.workspace = true
+parquet.workspace = true
+postcard.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_ignored.workspace = true
+serde_json.workspace = true
+sqlformat.workspace = true
+tempfile.workspace = true
+thrift.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
+open = { version = "=5.4.4", features = ["shellexecute-on-windows"] }
+rustls-platform-verifier = "=0.7.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Unpack the Linux release archive during an update.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4", default-features = false }
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+futures-lite = "2"
+
+[dev-dependencies]
+qrow-test-support = { path = "../qrow-test-support" }
+# Signs synthetic release checksums with synthetic keys in update tests.
+minisign.workspace = true
+csv.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1139,12 +1139,7 @@ fn same_tokens(original: &str, formatted: &str) -> bool {
     same_tokens_for(original, formatted, DatabaseType::Kyuubi)
 }
 
-#[cfg_attr(not(any(feature = "ui", test)), allow(dead_code))]
-pub(crate) fn same_tokens_for(
-    original: &str,
-    formatted: &str,
-    database_type: DatabaseType,
-) -> bool {
+pub fn same_tokens_for(original: &str, formatted: &str, database_type: DatabaseType) -> bool {
     same_significant(
         &significant(original, database_type),
         &significant(formatted, database_type),

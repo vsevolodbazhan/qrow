@@ -389,6 +389,8 @@ def _drop_local_fingerprints(profile_dir: Path) -> None:
     local_prefixes = (
         "qrow-",
         "qrow_",
+        "qrow-core-",
+        "qrow_core-",
         "gpui-base-",
         "gpui-component-",
         "gpui-pre-macos-",
