@@ -550,3 +550,15 @@ fn chart_labels_follow_the_chart_font_size_setting(cx: &mut TestAppContext) {
         |window, _| f32::from(bounds_of(window, "result-chart-y-axis").size.width) > before,
     );
 }
+
+#[gpui_kit::test]
+fn hovering_a_line_chart_marks_the_point_with_a_halo_only(cx: &mut TestAppContext) {
+    let app = demo(cx);
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-line");
+    app.hover(cx, "result-chart-line");
+    app.wait_for(cx, "chart-hover-halo");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("chart-hover-dot").is_none());
+    });
+}

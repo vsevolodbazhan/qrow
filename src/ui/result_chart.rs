@@ -826,6 +826,7 @@ impl ResultChartView {
             .grid(true)
             .tick_margin(tick_margin)
             .label_font_size(self.font.size)
+            .hover_dot(false)
             .when(show_dots, |chart| chart.dot());
 
         // LineChart draws 4 horizontal grid steps across its plot area without
@@ -1379,6 +1380,7 @@ impl Plot for ScatterPlot {
                     Dot::new(dot)
                         .size(px(8.))
                         .halo(px(18. * self.hover_focus))
+                        .marker(false)
                         .stroke(cx.theme().background)
                         .fill(self.color),
                 ))

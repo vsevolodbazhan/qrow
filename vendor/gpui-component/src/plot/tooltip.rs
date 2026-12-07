@@ -6,6 +6,8 @@ use gpui_base::motion::{Transition, transition};
 
 use crate::ThemeStyled as _;
 use crate::{ActiveTheme, Colorize, StyledExt, h_flex, v_flex};
+use gpui::InteractiveElement as _;
+use gpui_base::TestSupportExt as _;
 
 #[derive(Default)]
 pub enum CrossLineAxis {
@@ -189,6 +191,8 @@ pub struct Dot {
     fill: Hsla,
     /// Diameter of the translucent ring behind the dot; `None` draws no ring.
     halo: Option<Pixels>,
+    /// Draw the dot itself. Without it only the halo marks the point.
+    marker: bool,
 }
 
 impl Dot {
@@ -199,7 +203,15 @@ impl Dot {
             stroke: gpui::transparent_black(),
             fill: gpui::transparent_black(),
             halo: None,
+            marker: true,
         }
+    }
+
+    /// Draw the dot on top of the halo. Default is true. With `false`, only
+    /// the halo marks the point, and the series line stays visible through it.
+    pub fn marker(mut self, marker: bool) -> Self {
+        self.marker = marker;
+        self
     }
 
     /// Set the size of the dot.
@@ -231,24 +243,30 @@ impl Dot {
 
 impl RenderOnce for Dot {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let border_width = px(1.);
-        let offset = self.size / 2. - border_width / 2.;
+        // The border is inside the box, so half the size centers the dot.
+        let offset = self.size / 2.;
 
-        let dot = div()
-            .absolute()
-            .w(self.size)
-            .h(self.size)
-            .rounded_full()
-            .border(border_width)
-            .border_color(self.stroke)
-            .bg(self.fill)
-            .left(self.point.x - offset)
-            .top(self.point.y - offset);
+        let dot = self.marker.then(|| {
+            div()
+                .id("chart-hover-dot")
+                .test_support()
+                .absolute()
+                .w(self.size)
+                .h(self.size)
+                .rounded_full()
+                .border(px(1.))
+                .border_color(self.stroke)
+                .bg(self.fill)
+                .left(self.point.x - offset)
+                .top(self.point.y - offset)
+        });
 
         // The ring paints first so it sits behind the dot, both centered on the
         // point.
         let halo = self.halo.map(|halo| {
             div()
+                .id("chart-hover-halo")
+                .test_support()
                 .absolute()
                 .size(halo)
                 .rounded_full()
@@ -257,7 +275,12 @@ impl RenderOnce for Dot {
                 .top(self.point.y - halo / 2.)
         });
 
-        div().absolute().top_0().left_0().children(halo).child(dot)
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .children(halo)
+            .children(dot)
     }
 }
 
