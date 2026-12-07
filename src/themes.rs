@@ -368,6 +368,23 @@ mod tests {
     }
 
     #[test]
+    fn one_dark_charts_use_its_blue() {
+        use std::rc::Rc;
+
+        let themes: ThemeSet = serde_json::from_str(QROW_THEME_SET).unwrap();
+        let config = themes
+            .themes
+            .iter()
+            .find(|theme| theme.name.as_ref() == ONE_DARK_THEME)
+            .unwrap();
+        let mut theme = Theme::default();
+        theme.apply_config(&Rc::new(config.clone()));
+        // Result charts paint with the first two chart colors.
+        assert_eq!(theme.chart_1, theme.primary);
+        assert_eq!(theme.chart_2, theme.primary);
+    }
+
+    #[test]
     fn cm_twilight_is_darker_than_one_dark_but_not_black() {
         use std::rc::Rc;
 
