@@ -99,6 +99,14 @@ class SeedUnitTests(unittest.TestCase):
             # Matching Cargo.lock wins (main_wt over other_wt).
             self.assertEqual(seed.choose_donor(dest_wt), main_wt)
 
+            # Matching Cargo.toml beats an extra profile with a different Cargo.toml.
+            (other_wt / "Cargo.lock").write_text("lock-v1\n", encoding="utf-8")
+            (other_wt / "Cargo.toml").write_text("[package]\nname='x'\nversion='0.2.0'\n", encoding="utf-8")
+            _make_fake_profile(other_wt / "target", "release")
+            self.assertEqual(seed.choose_donor(dest_wt), main_wt)
+            (other_wt / "Cargo.lock").write_text("lock-v2\n", encoding="utf-8")
+            (other_wt / "Cargo.toml").write_text("[package]\nname='x'\nversion='0.1.0'\n", encoding="utf-8")
+
             # Nested worktree inside target/ must never seed.
             nested_wt = main_wt / "target" / "qtest" / "compare" / "abc"
             nested_wt.parent.mkdir(parents=True, exist_ok=True)

@@ -292,7 +292,9 @@ def choose_donor(dest: Path, explicit_from: Path | None = None) -> Path | None:
         return None
 
     dest_lock_hash = _file_sha256(dest / "Cargo.lock")
-    candidates: list[tuple[int, int, float, Path]] = []
+    dest_toml_hash = _file_sha256(dest / "Cargo.toml")
+    dest_toolchain_hash = _file_sha256(dest / "rust-toolchain.toml")
+    candidates: list[tuple[int, int, int, int, float, int, Path]] = []
     for wt in worktrees:
         if wt == dest:
             continue
@@ -304,11 +306,18 @@ def choose_donor(dest: Path, explicit_from: Path | None = None) -> Path | None:
         if not profiles:
             continue
         lock_match = int(dest_lock_hash is not None and _file_sha256(wt / "Cargo.lock") == dest_lock_hash)
+        toml_match = int(dest_toml_hash is not None and _file_sha256(wt / "Cargo.toml") == dest_toml_hash)
+        toolchain_match = int(
+            dest_toolchain_hash is not None and _file_sha256(wt / "rust-toolchain.toml") == dest_toolchain_hash
+        )
         has_debug = int(any(p.name == "debug" for p in profiles))
-        candidates.append((lock_match, has_debug + len(profiles), _newest_profile_mtime(target), wt))
+        candidates.append(
+            (lock_match, toml_match, toolchain_match, has_debug, _newest_profile_mtime(target), len(profiles), wt)
+        )
 
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    for _, _, _, wt in candidates:
+    candidates.sort(key=lambda item: item[:-1], reverse=True)
+    for item in candidates:
+        wt = item[-1]
         with lock_cargo_target(wt / "target", exclusive=False) as acquired:
             if acquired:
                 return wt
