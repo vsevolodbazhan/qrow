@@ -522,6 +522,44 @@ fn show_in_schema_tree_selects_a_table_that_dbt_builds(cx: &mut TestAppContext) 
     });
 }
 
+#[gpui_kit::test]
+fn typed_literals_are_not_marked_as_dbt_entities(cx: &mut TestAppContext) {
+    let (app, schema) = launch_dbt(cx);
+    // Model 2 is in the dbt manifest without cached columns in the catalog.
+    let uncached_schema = dbt_manifest::model_schema(2);
+    let uncached_table = dbt_manifest::model_alias(2);
+    type_at(
+        &app,
+        cx,
+        &format!(
+            "select *\nfrom {uncached_schema}.{uncached_table}\n\
+             where pdate = date'2026-12-05'\nlimit 10;"
+        ),
+        0,
+    );
+    let marked = app
+        .qrow
+        .update(cx, |qrow, cx| qrow.dbt_marked_names(cx))
+        .unwrap();
+    assert_eq!(marked, [uncached_table.as_str(), "pdate"]);
+
+    // Also on a cached dbt table with casts and spaced typed literals.
+    type_at(
+        &app,
+        cx,
+        &format!(
+            "SELECT * FROM {schema}.{DBT_TABLE} \
+             WHERE col_001 = DATE '2026-12-05' AND id::date = date'2026-12-05'"
+        ),
+        0,
+    );
+    let marked = app
+        .qrow
+        .update(cx, |qrow, cx| qrow.dbt_marked_names(cx))
+        .unwrap();
+    assert_eq!(marked, [DBT_TABLE, "col_001", "id"]);
+}
+
 mod hover {
     //! The ⌘-hover underline and the ⌘-click of the editor, on an editor
     //! with a test definition provider.
