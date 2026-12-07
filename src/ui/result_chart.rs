@@ -1559,11 +1559,9 @@ fn scatter_x_label_stride(ticks: &[f32], widths: &[f32]) -> usize {
 }
 
 /// Width of the Y-axis gutter: the estimated width of the widest tick label,
-/// and not less than 48 px at the default 10 px labels.
+/// and not less than 48 px.
 fn y_axis_gutter_width(ticks: &[String], font_size: f32) -> f32 {
-    estimate_axis_labels_width(ticks, font_size)
-        .ceil()
-        .max(font_size * 4.8)
+    estimate_axis_labels_width(ticks, font_size).ceil().max(48.)
 }
 
 /// Overflow-safe linear interpolation between `a` (`t = 0`) and `b` (`t = 1`).

@@ -529,8 +529,16 @@ fn chart_labels_follow_the_chart_font_size_setting(cx: &mut TestAppContext) {
     app.dispatch(cx, qrow::ui::OpenSettings);
     app.fill_labelled(cx, "Search...", "chart");
     app.wait_for(cx, "setting-chart-font-size");
-    app.step(cx, "setting-chart-font-size", "increment", "11");
-    app.step(cx, "setting-chart-font-size", "increment", "12");
+    // Short labels such as "6.1M" need more than the 48 px minimum only at
+    // about 20 px.
+    for size in 11..=24 {
+        app.step(
+            cx,
+            "setting-chart-font-size",
+            "increment",
+            &size.to_string(),
+        );
+    }
     app.press(cx, "secondary-w");
     app.wait_gone(cx, "settings-content");
 
