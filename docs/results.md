@@ -119,6 +119,7 @@ overlap. The tooltip shows the label of each point or bar.
 The axis labels use **IBM Plex Sans** at 10 px by default. To change the font
 or its size, use **Settings… → Appearance → Charts**. Open charts change
 immediately. The space for the X-axis labels increases with the font size.
+The space for the Y-axis labels is as wide as the longest Y-axis label.
 
 Each result tab keeps its own chart state. Pinned result tabs keep separate
 charts. When a query runs again in the same result tab, Qrow updates the chart

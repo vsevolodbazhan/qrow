@@ -6,6 +6,8 @@ use gpui_base::motion::{Transition, transition};
 
 use crate::ThemeStyled as _;
 use crate::{ActiveTheme, Colorize, StyledExt, h_flex, v_flex};
+use gpui::InteractiveElement as _;
+use gpui_base::TestSupportExt as _;
 
 #[derive(Default)]
 pub enum CrossLineAxis {
@@ -123,6 +125,13 @@ impl CrossLine {
         };
         // The dashed hairline is a zero-width strip drawn entirely by its 1px border.
         let thickness = if self.dashed { px(0.) } else { self.thickness };
+        // Half the painted width, so the line is centered on the data point. The
+        // hairline border paints to the right of (or below) the strip's edge.
+        let half = if self.dashed {
+            px(0.5)
+        } else {
+            thickness * 0.5
+        };
         // Each axis carries its own span so a `both` crosshair can confine the vertical
         // and horizontal lines independently.
         let (start, length) = if vertical {
@@ -133,7 +142,7 @@ impl CrossLine {
 
         let el = div().absolute();
         let el = if vertical {
-            el.left(self.point.x - thickness * 0.5)
+            el.left(self.point.x - half)
                 .w(thickness)
                 .top(px(start))
                 .map(|el| match length {
@@ -141,7 +150,7 @@ impl CrossLine {
                     None => el.h_full(),
                 })
         } else {
-            el.top(self.point.y - thickness * 0.5)
+            el.top(self.point.y - half)
                 .h(thickness)
                 .left(px(start))
                 .map(|el| match length {
@@ -165,11 +174,16 @@ impl CrossLine {
 
 impl RenderOnce for CrossLine {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let vertical = self.direction.show_vertical().then(|| self.line(true, cx));
-        let horizontal = self
-            .direction
-            .show_horizontal()
-            .then(|| self.line(false, cx));
+        let vertical = self.direction.show_vertical().then(|| {
+            self.line(true, cx)
+                .id("chart-cross-line-vertical")
+                .test_support()
+        });
+        let horizontal = self.direction.show_horizontal().then(|| {
+            self.line(false, cx)
+                .id("chart-cross-line-horizontal")
+                .test_support()
+        });
 
         div()
             .size_full()
@@ -189,6 +203,8 @@ pub struct Dot {
     fill: Hsla,
     /// Diameter of the translucent ring behind the dot; `None` draws no ring.
     halo: Option<Pixels>,
+    /// Draw the dot itself. Without it only the halo marks the point.
+    marker: bool,
 }
 
 impl Dot {
@@ -199,7 +215,15 @@ impl Dot {
             stroke: gpui::transparent_black(),
             fill: gpui::transparent_black(),
             halo: None,
+            marker: true,
         }
+    }
+
+    /// Draw the dot on top of the halo. Default is true. With `false`, only
+    /// the halo marks the point, and the series line stays visible through it.
+    pub fn marker(mut self, marker: bool) -> Self {
+        self.marker = marker;
+        self
     }
 
     /// Set the size of the dot.
@@ -231,24 +255,30 @@ impl Dot {
 
 impl RenderOnce for Dot {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let border_width = px(1.);
-        let offset = self.size / 2. - border_width / 2.;
+        // The border is inside the box, so half the size centers the dot.
+        let offset = self.size / 2.;
 
-        let dot = div()
-            .absolute()
-            .w(self.size)
-            .h(self.size)
-            .rounded_full()
-            .border(border_width)
-            .border_color(self.stroke)
-            .bg(self.fill)
-            .left(self.point.x - offset)
-            .top(self.point.y - offset);
+        let dot = self.marker.then(|| {
+            div()
+                .id("chart-hover-dot")
+                .test_support()
+                .absolute()
+                .w(self.size)
+                .h(self.size)
+                .rounded_full()
+                .border(px(1.))
+                .border_color(self.stroke)
+                .bg(self.fill)
+                .left(self.point.x - offset)
+                .top(self.point.y - offset)
+        });
 
         // The ring paints first so it sits behind the dot, both centered on the
         // point.
         let halo = self.halo.map(|halo| {
             div()
+                .id("chart-hover-halo")
+                .test_support()
                 .absolute()
                 .size(halo)
                 .rounded_full()
@@ -257,7 +287,12 @@ impl RenderOnce for Dot {
                 .top(self.point.y - halo / 2.)
         });
 
-        div().absolute().top_0().left_0().children(halo).child(dot)
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .children(halo)
+            .children(dot)
     }
 }
 
@@ -575,7 +610,18 @@ impl RenderOnce for Tooltip {
             .left_0()
             .opacity(focus)
             .when_some(cross_line, |this, cross_line| this.child(cross_line))
-            .when_some(dots, |this, dots| this.children(dots))
+            .when_some(dots, |this, dots| {
+                // One scope per series, so the dots of a multi-series chart
+                // do not share the element ids of their halo and dot.
+                this.children(dots.into_iter().enumerate().map(|(ix, dot)| {
+                    div()
+                        .id(("chart-hover-point", ix))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .child(dot)
+                }))
+            })
             // Only the box is deferred: it can overflow the plot bounds and must paint above
             // sibling content, while the crosshair and dots stay in the plot's own layer so
             // they don't cover elements drawn over the plot. A deferred draw paints outside

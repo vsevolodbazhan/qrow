@@ -13,16 +13,16 @@ use crate::{
     plot::{
         Grid, PathCaches, Plot, PlotAxis, StrokeStyle,
         label::TEXT_SIZE,
-        x_axis_gap,
         scale::{Scale, ScaleLinear, ScalePoint, Sealed},
         shape::Line,
         tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState},
+        x_axis_gap,
     },
 };
 
 use super::{
-    HOVER_DOT_SIZE, VALUE_END_PAD, build_point_x_labels, value_tick_positions, fit_label_stride, hover_halo_size,
-    max_category_label_width, pointer_spring,
+    HOVER_DOT_SIZE, VALUE_END_PAD, build_point_x_labels, fit_label_stride, hover_halo_size,
+    max_category_label_width, pointer_spring, value_tick_positions,
 };
 
 /// The hover a line chart paints, sampled once per frame in [`Plot::hover`].
@@ -47,6 +47,7 @@ where
     stroke: Option<Hsla>,
     stroke_style: StrokeStyle,
     dot: bool,
+    hover_dot: bool,
     tick_margin: usize,
     label_font_size: f32,
     x_axis: bool,
@@ -70,6 +71,7 @@ where
             stroke: None,
             stroke_style: Default::default(),
             dot: false,
+            hover_dot: true,
             x: None,
             y: None,
             tick_margin: 1,
@@ -129,6 +131,13 @@ where
 
     pub fn dot(mut self) -> Self {
         self.dot = true;
+        self
+    }
+
+    /// Draw a dot on the hovered point, on top of its halo. Default is true.
+    /// With `false`, only the halo marks the hovered point.
+    pub fn hover_dot(mut self, hover_dot: bool) -> Self {
+        self.hover_dot = hover_dot;
         self
     }
 
@@ -225,12 +234,7 @@ where
                 _ => 0.,
             };
             let stride = fit_label_stride(
-                max_category_label_width(
-                    &self.data,
-                    x_fn.as_ref(),
-                    self.label_font_size,
-                    window,
-                ),
+                max_category_label_width(&self.data, x_fn.as_ref(), self.label_font_size, window),
                 spacing,
                 self.tick_margin,
             );
@@ -363,14 +367,14 @@ where
                 .gap(px(8.))
                 // Confine the crosshair to the plot area so it doesn't cross the x-axis.
                 .cross_line(
-                    CrossLine::new(point(dot.x, state.cross_line.y)).height(
-                        bounds.size.height.as_f32() - self.axis_gap(),
-                    ),
+                    CrossLine::new(point(dot.x, state.cross_line.y))
+                        .height(bounds.size.height.as_f32() - self.axis_gap()),
                 )
                 .dots(Some(
                     Dot::new(dot)
                         .size(HOVER_DOT_SIZE)
                         .halo(hover_halo_size(focus))
+                        .marker(self.hover_dot)
                         .stroke(cx.theme().background)
                         .fill(stroke),
                 ))

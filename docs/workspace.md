@@ -165,7 +165,8 @@ option. This option uses the macOS interface font.
 The theme defaults to **System**. System follows the macOS appearance and uses
 GPUI Kit's default light or dark theme. The selector also includes One Dark,
 CM Twilight, and the themes bundled from GPUI Kit. CM Twilight is darker than
-One Dark. It uses the navy and orange colors of twilight in Chiang Mai. A
+One Dark. It uses the navy and orange colors of twilight in Chiang Mai. One
+Dark draws charts in its blue. A
 selected theme takes effect immediately. The title bar of each Qrow window
 follows the theme.
 

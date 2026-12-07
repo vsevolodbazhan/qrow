@@ -525,13 +525,14 @@ fn chart_labels_follow_the_chart_font_size_setting(cx: &mut TestAppContext) {
         })
     };
     let before = width(&app, cx);
+    // The gutter is as wide as its labels: short labels such as "6.1M" leave
+    // no empty band at the left of the chart.
+    assert!(before > 10. && before < 32., "Y axis is {before} px wide");
 
     app.dispatch(cx, qrow::ui::OpenSettings);
     app.fill_labelled(cx, "Search...", "chart");
     app.wait_for(cx, "setting-chart-font-size");
-    // Short labels such as "6.1M" need more than the 48 px minimum only at
-    // about 20 px.
-    for size in 11..=24 {
+    for size in 11..=14 {
         app.step(
             cx,
             "setting-chart-font-size",
@@ -549,4 +550,25 @@ fn chart_labels_follow_the_chart_font_size_setting(cx: &mut TestAppContext) {
         Duration::from_secs(10),
         |window, _| f32::from(bounds_of(window, "result-chart-y-axis").size.width) > before,
     );
+}
+
+#[gpui_kit::test]
+fn hovering_a_line_chart_marks_the_point_with_a_halo_only(cx: &mut TestAppContext) {
+    let app = demo(cx);
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-line");
+    app.hover(cx, "result-chart-line");
+    app.wait_for(cx, "chart-hover-halo");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("chart-hover-dot").is_none());
+        // The crosshair goes through the center of the halo.
+        let halo = bounds_of(window, "chart-hover-halo");
+        let line = bounds_of(window, "chart-cross-line-vertical");
+        let center =
+            |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.x + b.size.width / 2.);
+        assert!(
+            (center(line) - center(halo)).abs() < 0.01,
+            "crosshair {line:?} is not centered on the halo {halo:?}"
+        );
+    });
 }

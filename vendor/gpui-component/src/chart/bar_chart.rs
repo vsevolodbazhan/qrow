@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    LABEL_MIN_GAP, VALUE_END_PAD, build_band_labels, value_tick_positions, clamp_centered_label_x, fit_label_stride,
-    max_category_label_width, pointer_spring,
+    LABEL_MIN_GAP, VALUE_END_PAD, build_band_labels, clamp_centered_label_x, fit_label_stride,
+    max_category_label_width, pointer_spring, value_tick_positions,
 };
 
 /// Space reserved along the band axis for the value-axis tick labels, in pixels.
@@ -955,7 +955,6 @@ fn format_tick(v: f32) -> String {
 fn label_below_zero_line(value: f32, alignment: BarAlignment) -> bool {
     (value < 0.) == (alignment == BarAlignment::Top)
 }
-
 
 #[cfg(test)]
 mod tests {
