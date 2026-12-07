@@ -185,6 +185,124 @@ fn is_dot(token: &Token<'_>) -> bool {
     token.kind == Kind::Plain && token.text == "."
 }
 
+/// Whether `tokens` starts with a string literal, including a single-letter
+/// prefix attached directly to the quote like `E'...'`, `B'...'`, `X'...'`,
+/// `N'...'`, or `R'...'`.
+fn starts_string_literal(tokens: &[Token<'_>]) -> bool {
+    match tokens {
+        [first, ..] if first.kind == Kind::String => true,
+        [prefix, string, ..]
+            if prefix.kind == Kind::Plain
+                && string.kind == Kind::String
+                && prefix.range.end == string.range.start
+                && prefix.is(&["B", "E", "N", "R", "X"]) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether `tokens[first..=last]` is the type or prefix of a literal, like
+/// `date'2026-12-05'`, `DATE '2026-12-05'`, `DATE E'2026-12-05'`,
+/// `TIMESTAMP WITH TIME ZONE '...'`, `X'ff'`, or `pg_catalog.date '...'`.
+fn is_typed_literal(tokens: &[Token<'_>], first: usize, last: usize) -> bool {
+    let next = &tokens[last + 1..];
+    if starts_string_literal(next) {
+        return true;
+    }
+    if first != last {
+        return false;
+    }
+    let token = &tokens[first];
+    let is_string_at = |index: usize| next.get(index..).is_some_and(starts_string_literal);
+    let is_word = |index: usize, words: &[&str]| next.get(index).is_some_and(|t| t.is(words));
+    (token.is(&["TIMESTAMP", "TIME"])
+        && is_word(0, &["WITH", "WITHOUT"])
+        && is_word(1, &["TIME"])
+        && is_word(2, &["ZONE"])
+        && is_string_at(3))
+        || (token.is(&["TIME"])
+            && first
+                .checked_sub(1)
+                .is_some_and(|index| tokens[index].is(&["WITH", "WITHOUT"]))
+            && is_word(0, &["ZONE"]))
+        || (token.is(&["DOUBLE"]) && is_word(0, &["PRECISION"]) && is_string_at(1))
+        || (token.is(&["CHAR", "CHARACTER", "NCHAR", "BIT"])
+            && is_word(0, &["VARYING"])
+            && is_string_at(1))
+        || (token.is(&["NATIONAL"])
+            && is_word(0, &["CHAR", "CHARACTER"])
+            && (is_string_at(1) || (is_word(1, &["VARYING"]) && is_string_at(2))))
+}
+
+/// Units of an SQL `INTERVAL` qualifier, like `YEAR TO MONTH` or `DAY TO SECOND`.
+const INTERVAL_UNITS: [&str; 6] = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND"];
+
+/// Whether `tokens[first..=last]` is a unit of an SQL `INTERVAL` qualifier,
+/// like `MONTH` in `INTERVAL '1-2' YEAR TO MONTH`, `SECOND` in
+/// `INTERVAL '1 02:03:04' DAY(2) TO SECOND`, or `YEAR` in
+/// `CAST(x AS INTERVAL YEAR TO MONTH)`.
+fn is_interval_qualifier(tokens: &[Token<'_>], first: usize, last: usize) -> bool {
+    if first != last || !tokens[first].is(&INTERVAL_UNITS) {
+        return false;
+    }
+    let next = &tokens[last + 1..];
+    if first
+        .checked_sub(1)
+        .is_some_and(|index| tokens[index].is(&["INTERVAL"]))
+        && next.first().is_some_and(|token| token.is(&["TO"]))
+        && next.get(1).is_some_and(|token| token.is(&INTERVAL_UNITS))
+    {
+        return true;
+    }
+    let Some(to) = first.checked_sub(1) else {
+        return false;
+    };
+    if !tokens[to].is(&["TO"]) {
+        return false;
+    }
+    let Some(before_to) = to.checked_sub(1) else {
+        return false;
+    };
+    if tokens[before_to].is(&INTERVAL_UNITS) {
+        return true;
+    }
+    // `DAY(2) TO SECOND`: step back across balanced parentheses to the unit.
+    if tokens[before_to].kind == Kind::Plain && tokens[before_to].text == ")" {
+        let mut depth = 0usize;
+        for index in (0..=before_to).rev() {
+            if tokens[index].kind != Kind::Plain {
+                continue;
+            }
+            match tokens[index].text {
+                ")" => depth += 1,
+                "(" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return index
+                            .checked_sub(1)
+                            .is_some_and(|unit| tokens[unit].is(&INTERVAL_UNITS));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Whether `tokens[first..]` follows `::`, as the type of a cast like
+/// `pdate::date` or `'2026-12-05'::pg_catalog.date`.
+fn after_cast_operator(tokens: &[Token<'_>], first: usize) -> bool {
+    first >= 2
+        && tokens[first - 1].kind == Kind::Plain
+        && tokens[first - 1].text == ":"
+        && tokens[first - 2].kind == Kind::Plain
+        && tokens[first - 2].text == ":"
+        && tokens[first - 2].range.end == tokens[first - 1].range.start
+}
+
 /// The definition at byte `offset` of `sql`, in the statement `statement`.
 pub(super) fn definition_in(
     sql: &str,
@@ -317,6 +435,16 @@ fn definition_at(
         .get(last + 1)
         .is_some_and(|token| token.kind == Kind::Plain && token.text == "(")
         && !previous.is_some_and(|token| token.is(&["INTO"]))
+    {
+        return None;
+    }
+    // A typed or prefixed literal, like `date'2026-12-05'`, `DATE '2026-12-05'`,
+    // `TIMESTAMP WITH TIME ZONE '...'`, `X'ff'`, or `pg_catalog.date '...'`,
+    // an `INTERVAL` field qualifier like `YEAR TO MONTH`, or the type of a
+    // `::` cast like `pdate::date`.
+    if is_typed_literal(tokens, first, last)
+        || is_interval_qualifier(tokens, first, last)
+        || after_cast_operator(tokens, first)
     {
         return None;
     }
