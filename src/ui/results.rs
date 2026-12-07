@@ -569,24 +569,26 @@ impl Results {
                 if csv.separator == csv::Separator::Tab {
                     csv.separator = csv::Separator::Comma;
                 }
-                Settings {
-                    format: Format::Csv,
-                    csv,
-                    ..self.export.clone()
-                }
+                let mut settings = self.export.clone();
+                settings.format = Format::Csv;
+                settings.csv = csv;
+                settings
             }
-            CopyFormat::Tsv => Settings {
-                csv: csv::Preset::Tsv.options(),
-                ..Settings::default()
-            },
-            CopyFormat::Markdown => Settings {
-                format: Format::Markdown,
-                ..self.export.clone()
-            },
-            CopyFormat::Json => Settings {
-                format: Format::Json,
-                ..self.export.clone()
-            },
+            CopyFormat::Tsv => {
+                let mut settings = Settings::default();
+                settings.csv = csv::Preset::Tsv.options();
+                settings
+            }
+            CopyFormat::Markdown => {
+                let mut settings = self.export.clone();
+                settings.format = Format::Markdown;
+                settings
+            }
+            CopyFormat::Json => {
+                let mut settings = self.export.clone();
+                settings.format = Format::Json;
+                settings
+            }
         })
     }
 
@@ -594,14 +596,12 @@ impl Results {
     /// aligned table, independent of the saved Markdown options.
     fn copy_options(&self) -> Option<crate::export::Settings> {
         match self.copy_format {
-            CopyFormat::Markdown => Some(crate::export::Settings {
-                format: crate::export::Format::Markdown,
-                markdown: crate::export::markdown::Options {
-                    pretty: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
+            CopyFormat::Markdown => {
+                let mut settings = crate::export::Settings::default();
+                settings.format = crate::export::Format::Markdown;
+                settings.markdown.pretty = true;
+                Some(settings)
+            }
             format => self.copy_as_options(format),
         }
     }

@@ -1,29 +1,14 @@
-pub mod activity;
+pub use qrow_core::{
+    activity, assistant, build_info, catalog, chart_data, completion, connector, dbt, export,
+    external_auth, logs, model, oidc, pagination, sql, storage, sync, tls, update, worker,
+};
+
 #[cfg(feature = "ui")]
 mod assets;
-pub mod assistant;
-pub use qrow_build_info as build_info;
-pub mod catalog;
-pub mod chart_data;
-pub mod completion;
-pub mod connector;
-pub mod dbt;
-pub mod export;
-pub mod external_auth;
-pub mod logs;
-pub mod model;
-pub mod oidc;
-pub mod pagination;
-pub mod sql;
-pub mod storage;
-mod sync;
 #[cfg(feature = "ui")]
 mod themes;
-pub mod tls;
 #[cfg(feature = "ui")]
 pub mod ui;
-pub mod update;
-pub mod worker;
 
 #[cfg(test)]
 mod build_info_tests {

@@ -26,6 +26,7 @@ Everyday use:
   ./qtest run --changed    the suites that your changed files affect
   ./qtest list             suites, groups, and what each one needs
   ./qtest doctor           missing tools, with the fix for each one
+  ./qtest seed             clone a warm sibling worktree's Cargo target (CoW)
   ./qtest fixture up       keep the test servers running between runs
   ./qtest compare main     compare performance with another revision
   ./qtest help TOPIC       a section of docs/testing.md
@@ -181,6 +182,10 @@ def command_doctor(args):
     report = [{"requirement": name, "ok": fix is None, "fix": fix,
                "suites": [suite.name for suite in suites if name in suite.requires]}
               for name, fix in results.items()]
+    if any("cargo" in suite.requires for suite in suites):
+        sccache_fix = runner.check_requirement("sccache", options)
+        report.append({"requirement": "sccache", "ok": sccache_fix is None, "fix": sccache_fix,
+                       "suites": ["build cache (optional)"], "optional": True})
     # A suite of another platform, which only a selector can name.
     elsewhere = [suite for suite in suites if catalog.HOST not in suite.platforms]
     for systems in sorted({suite.platforms for suite in elsewhere}):
@@ -191,11 +196,16 @@ def command_doctor(args):
         print(json.dumps(report, indent=2))
     else:
         for entry in report:
-            mark = "ok     " if entry["ok"] else "MISSING"
+            if entry["ok"]:
+                mark = "ok     "
+            elif entry.get("optional"):
+                mark = "opt    "
+            else:
+                mark = "MISSING"
             print(f"{mark} {entry['requirement']:<16} ({', '.join(entry['suites'])})")
             if entry["fix"]:
                 print(f"        {entry['fix']}")
-    return EXIT_PASSED if all(entry["ok"] for entry in report) else EXIT_MISSING
+    return EXIT_PASSED if all(entry["ok"] or entry.get("optional") for entry in report) else EXIT_MISSING
 
 
 def command_install(args):
@@ -434,6 +444,30 @@ def command_verify(args):
     return EXIT_PASSED
 
 
+def command_seed(args):
+    import seed
+    result = seed.seed_worktree(
+        ROOT,
+        donor=args.donor,
+        force=args.force,
+        respect_env=args.donor is None and not args.force,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif not args.quiet:
+        status = result["status"]
+        if status == "seeded":
+            profiles = ", ".join(result["profiles"])
+            print(
+                f"[qtest] Seeded target ({profiles}) from {result['donor']} in {result['duration_s']:.1f}s "
+                f"({result['synced_files']} unchanged files aligned).",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[qtest] Seed {status}: {result.get('reason', '')}", file=sys.stderr)
+    return EXIT_FAILED if result["status"] == "failed" else EXIT_PASSED
+
+
 COMMANDS = {
     "plan": command_plan,
     "execute": command_execute,
@@ -444,6 +478,7 @@ COMMANDS = {
     "hook": command_hook,
     "doctor": command_doctor,
     "install": command_install,
+    "seed": command_seed,
     "new": command_new,
     "artifacts": command_artifacts,
     "fixture": command_fixture,
@@ -513,6 +548,18 @@ def parser():
 
     install = commands.add_parser("install", help="Install the pinned Cargo tools.")
     install.add_argument("tools", nargs="*", help=f"Default: {', '.join(catalog.TOOLS)}.")
+
+    seeding = commands.add_parser(
+        "seed",
+        help="Seed this worktree's Cargo target directory from a warm sibling worktree (CoW).",
+        description="Clone Cargo profile directories from an idle sibling worktree using APFS or "
+                    "Linux reflink copy-on-write, invalidate qrow-build-info, and align mtimes "
+                    "of byte-identical files.",
+    )
+    seeding.add_argument("--from", dest="donor", type=Path, default=None, help="Explicit donor worktree path.")
+    seeding.add_argument("--force", action="store_true", help="Replace existing profile directories in target/.")
+    seeding.add_argument("--quiet", action="store_true", help="Print nothing unless seeding fails.")
+    seeding.add_argument("--json", action="store_true", help="Print JSON.")
 
     new = commands.add_parser("new", help="Add a test from the template.")
     new.add_argument("layer", choices=list(TEMPLATES), help="Test layer.")

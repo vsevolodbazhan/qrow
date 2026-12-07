@@ -2,6 +2,7 @@
 
 use super::super::*;
 use super::{KYUUBI, NOW, catalog};
+use std::collections::BTreeMap;
 
 /// The definition at the `|` in `sql`, with the default schema `avia`, and
 /// the SQL without the mark.
@@ -499,4 +500,249 @@ fn every_name_with_a_definition_in_the_text() {
         .collect();
     // Not the function, the alias after AS, or the alias in FROM.
     assert_eq!(origins, ["b", "status", "avia", "bookings"]);
+}
+
+#[test]
+fn typed_literals_and_cast_types_have_no_definition() {
+    // A table without cached columns would otherwise treat any bare word as one
+    // of its columns.
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE pdate = da|te'2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE pdate = DA|TE '2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE pdate = da|te /* c */ '2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE ts = time|stamp'2026-12-05 00:00:00'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE ts = TIME|STAMP WITH TIME ZONE '2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE ts = TIMESTAMP WITH TI|ME ZONE '2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE ts = TIMESTAMP WITH TIME ZO|NE '2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets(
+            "SELECT * FROM avia.fare_rules WHERE ts = TIME|STAMP WITHOUT TIME ZONE '2026-12-05'"
+        ),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = DOU|BLE PRECISION '1.5'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = CHARA|CTER VARYING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = CH|AR VARYING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = CHAR VAR|YING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = NCH|AR VARYING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = NATI|ONAL CHAR 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = NATIONAL CH|AR 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = NATI|ONAL CHARACTER VARYING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = NATIONAL CHARA|CTER VARYING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = NATIONAL CHARACTER VAR|YING 'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE x = B|IT VARYING '0101'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE raw = |X'deadbeef' AND pat = r'abc'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE raw = X'deadbeef' AND pat = |r'abc'"),
+        []
+    );
+    // Schema-qualified typed literals and `::` casts.
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE pdate = pg|_catalog.date '2026-12-05'"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE pdate = pg_catalog.da|te '2026-12-05'"),
+        []
+    );
+    assert_eq!(targets("SELECT pdate::da|te FROM avia.fare_rules"), []);
+    assert_eq!(
+        targets("SELECT pdate::pg|_catalog.date FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT pdate::pg_catalog.da|te FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT CAST(ts AS TIMESTAMP WITH TI|ME ZONE) FROM avia.fare_rules"),
+        []
+    );
+    // Interval field qualifiers (`YEAR TO MONTH`, `DAY(2) TO SECOND`).
+    assert_eq!(
+        targets("SELECT INTERVAL '1-2' YE|AR TO MONTH FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT INTERVAL '1-2' YEAR TO MON|TH FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT INTERVAL '1 02:03:04' DAY(2) TO SEC|OND FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT CAST(x AS INTERVAL YE|AR TO MONTH) FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT CAST(x AS INTERVAL YEAR TO MON|TH) FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(
+        targets("SELECT CAST(x AS INTERVAL YE|AR) FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(targets("SELECT x::interval ye|ar FROM avia.fare_rules"), []);
+    // Real columns after `SIMILAR TO` or inside `INTERVAL col DAY` still resolve.
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE name SIMILAR TO mon|th"),
+        [column("fare_rules", "month", false)]
+    );
+    assert_eq!(
+        targets("SELECT INTERVAL d|ay DAY FROM avia.fare_rules"),
+        [column("fare_rules", "day", false)]
+    );
+    // Postgres dollar-quoted typed literals and `E'...'` (both standalone and
+    // after simple, schema-qualified, and multiword types).
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE pdate = da|te $$2026-12-05$$",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE raw = |E'hello\\n'",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE pdate = DA|TE E'2026-12-05'",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE pdate = pg|_catalog.date E'2026-12-05'",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE pdate = pg_catalog.da|te E'2026-12-05'",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE ts = TIME|STAMP WITH TIME ZONE E'2026-12-05'",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    assert_eq!(
+        at(
+            "SELECT * FROM avia.fare_rules WHERE x = NATI|ONAL CHARACTER VARYING E'abc'",
+            DatabaseType::Postgres,
+        )
+        .1,
+        None
+    );
+    // Real columns around typed literals and casts still resolve.
+    assert_eq!(
+        targets("SELECT * FROM avia.fare_rules WHERE pda|te = date'2026-12-05'"),
+        [column("fare_rules", "pdate", false)]
+    );
+    assert_eq!(
+        targets("SELECT pda|te::date FROM avia.fare_rules"),
+        [column("fare_rules", "pdate", false)]
+    );
+    // Even when the table has a column literally named `date`, the literal's
+    // `date` is skipped while the column reference still resolves.
+    let mut with_date = catalog(NOW);
+    with_date.apply_columns(
+        "avia",
+        Some("fare_rules"),
+        BTreeMap::from([(
+            "fare_rules".into(),
+            vec![
+                CatalogColumn {
+                    name: "date".into(),
+                    data_type: "DATE".into(),
+                    comment: None,
+                },
+                CatalogColumn {
+                    name: "pdate".into(),
+                    data_type: "DATE".into(),
+                    comment: None,
+                },
+            ],
+        )]),
+        NOW,
+    );
+    let sql = "SELECT * FROM avia.fare_rules WHERE date = date'2026-12-05' AND pdate = '2026-12-05'::date";
+    let origins: Vec<&str> = definitions(sql, KYUUBI, Some(&with_date), "avia")
+        .iter()
+        .map(|definition| &sql[definition.origin.clone()])
+        .collect();
+    assert_eq!(origins, ["avia", "fare_rules", "date", "pdate"]);
 }

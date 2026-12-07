@@ -554,14 +554,14 @@ file. It removes this file when the window closes.
 
 ## Design
 
-The [workspace model](../src/model.rs) holds saved data separately from live
+The [workspace model](../crates/qrow-core/src/model.rs) holds saved data separately from live
 sessions, results, and Logs history.
-[Workspace export](../src/model/workspace_export.rs) serializes and validates
+[Workspace export](../crates/qrow-core/src/model/workspace_export.rs) serializes and validates
 portable `.qrow-workspace.json` files with an explicit field whitelist and
-assigns new identifiers on import. [Storage](../src/storage.rs) manages
+assigns new identifiers on import. [Storage](../crates/qrow-core/src/storage.rs) manages
 `settings.json`, `workspaces.json`, machine-local `window.json`, and each
-workspace's lock and background saver through [DataStore](../src/storage/store.rs)
-and the sequential [migration pipeline](../src/storage/migrations.rs). Storage
+workspace's lock and background saver through [DataStore](../crates/qrow-core/src/storage/store.rs)
+and the sequential [migration pipeline](../crates/qrow-core/src/storage/migrations.rs). Storage
 claims an operating-system lock before it loads a writable workspace and holds
 that lock until the saver stops or the window switches to another workspace.
 Storage records the paths of fields that the model does not know, and puts them

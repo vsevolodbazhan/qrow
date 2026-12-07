@@ -31,7 +31,7 @@ pub fn row_count_label(rows: u64) -> String {
     }
 }
 
-pub(crate) fn timestamp_label(timestamp: SystemTime) -> String {
+pub fn timestamp_label(timestamp: SystemTime) -> String {
     let seconds = timestamp
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()

@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class AssistantFixtureTests(unittest.TestCase):
     def test_enabled_assistant_fixture_accepts_the_current_sharing_notice(self):
-        model = (ROOT / "src/model.rs").read_text()
+        model = (ROOT / "crates/qrow-core/src/model.rs").read_text()
         driver = (ROOT / "tests/desktop/Driver.swift").read_text()
         current = re.search(r"pub const ASSISTANT_DATA_SHARING_NOTICE_VERSION: u32 = (\d+);", model)
         accepted = re.findall(r'"data_sharing_notice_version": (\d+)', driver)

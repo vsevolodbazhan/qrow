@@ -63,7 +63,19 @@ impl ResultSource {
     }
 }
 
-impl Global for export::Jobs {}
+/// GPUI global wrapper around [`export::Jobs`].
+#[derive(Default)]
+pub struct ExportJobs(pub export::Jobs);
+
+impl std::ops::Deref for ExportJobs {
+    type Target = export::Jobs;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Global for ExportJobs {}
 
 struct ExportDialog {
     source: Arc<Snapshot>,
@@ -483,7 +495,7 @@ impl ExportDialog {
         let cancel = self.cancel.clone();
         let source = self.source.clone();
         let options = self.settings.clone();
-        let jobs = cx.global::<export::Jobs>().clone();
+        let jobs = cx.global::<ExportJobs>().0.clone();
         let directory = self
             .settings
             .directory
@@ -1293,7 +1305,7 @@ pub(super) fn copy_format(
     let request = CopyRequest::new(cx);
     let format = options.format;
     let cancel = Arc::new(AtomicBool::new(false));
-    let jobs = cx.global::<export::Jobs>();
+    let jobs = cx.global::<ExportJobs>();
     let guard = match profile {
         Some((id, limit)) => jobs.register_for_profile(cancel.clone(), None, id, limit),
         None => Ok(jobs.register(cancel.clone())),

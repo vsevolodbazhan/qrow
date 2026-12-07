@@ -1,7 +1,7 @@
 use super::*;
 #[test]
 fn formats_real_trino_cost_queries() {
-    let sql = include_str!("../../tests/fixtures/trino-format.sql");
+    let sql = include_str!("../../../../tests/fixtures/trino-format.sql");
     let ranges = statement_ranges_for(sql, DatabaseType::Trino);
     assert_eq!(ranges.len(), 3);
     for range in ranges {
