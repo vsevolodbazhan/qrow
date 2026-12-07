@@ -766,6 +766,44 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(json.loads(out), [{"requirement": "platform", "ok": False, "suites": ["elsewhere"],
                                             "fix": f"Run this suite on {catalog.PLATFORM_NAMES[other]}."}])
 
+    def test_doctor_reports_optional_sccache_without_failing_exit_code(self):
+        cargo_suite = catalog.Suite("fake-cargo", "Fake Cargo suite.", ("cargo", "uv"), (), platforms=(catalog.HOST,))
+        non_cargo = catalog.Suite("fake-script", "Fake non-Cargo suite.", ("uv",), (), platforms=(catalog.HOST,))
+        with patch.dict(catalog.SUITES, {"fake-cargo": cargo_suite, "fake-script": non_cargo}):
+            # Missing optional sccache alone still passes.
+            with patch.object(runner, "check_requirement",
+                              side_effect=lambda name, opts: catalog.REQUIREMENTS["sccache"] if name == "sccache" else None):
+                code, out, _ = self.call("doctor", "--json", "fake-cargo")
+            self.assertEqual(code, runner.EXIT_PASSED)
+            entries = {item["requirement"]: item for item in json.loads(out)}
+            self.assertTrue(entries["cargo"]["ok"])
+            self.assertFalse(entries["sccache"]["ok"])
+            self.assertTrue(entries["sccache"]["optional"])
+            self.assertEqual(entries["sccache"]["fix"], catalog.REQUIREMENTS["sccache"])
+
+            # Installed sccache reports ok.
+            with patch.object(runner, "check_requirement", return_value=None):
+                code, out, _ = self.call("doctor", "--json", "fake-cargo")
+            self.assertEqual(code, runner.EXIT_PASSED)
+            entries = {item["requirement"]: item for item in json.loads(out)}
+            self.assertTrue(entries["sccache"]["ok"])
+            self.assertTrue(entries["sccache"]["optional"])
+
+            # Missing required tool alongside missing optional sccache still fails with EXIT_MISSING.
+            with patch.object(runner, "check_requirement",
+                              side_effect=lambda name, opts: None if name == "cargo" else catalog.REQUIREMENTS[name]):
+                code, out, _ = self.call("doctor", "--json", "fake-cargo")
+            self.assertEqual(code, runner.EXIT_MISSING)
+            entries = {item["requirement"]: item for item in json.loads(out)}
+            self.assertFalse(entries["uv"]["ok"])
+            self.assertFalse(entries["sccache"]["ok"])
+
+            # Non-Cargo selector omits sccache completely.
+            with patch.object(runner, "check_requirement", return_value=None):
+                code, out, _ = self.call("doctor", "--json", "fake-script")
+            self.assertEqual(code, runner.EXIT_PASSED)
+            self.assertNotIn("sccache", {item["requirement"] for item in json.loads(out)})
+
     def test_usage_errors_exit_with_two(self):
         self.assertEqual(self.call("run", "nosuch")[0], runner.EXIT_USAGE)
         self.assertEqual(self.call("run", "ui/bad filter")[0], runner.EXIT_USAGE)

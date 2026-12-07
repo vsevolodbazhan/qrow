@@ -182,6 +182,104 @@ opt-level = 2
 debug = false
 incremental = false
 
+# `[profile.dev.package."*"]` takes precedence over `[profile.dev.build-override]`
+# in Cargo, so without explicit overrides Cargo optimizes build-only crates and
+# proc-macros at level 2. sccache cannot cache proc-macros, and these crates are
+# not on hot runtime paths (on Linux `oo7`/`zvariant` also links `syn` for
+# secret-store schema helpers), so keep them unoptimized in dev builds.
+[profile.dev.package.async-trait]
+opt-level = 0
+
+[profile.dev.package.bindgen]
+opt-level = 0
+
+[profile.dev.package.cbindgen]
+opt-level = 0
+
+[profile.dev.package.clang-sys]
+opt-level = 0
+
+[profile.dev.package.der_derive]
+opt-level = 0
+
+[profile.dev.package.derive_more-impl]
+opt-level = 0
+
+[profile.dev.package.displaydoc]
+opt-level = 0
+
+[profile.dev.package.enum-iterator-derive]
+opt-level = 0
+
+[profile.dev.package.futures-macro]
+opt-level = 0
+
+[profile.dev.package.gpui-component-macros]
+opt-level = 0
+
+[profile.dev.package.gpui-pre-derive-refineable]
+opt-level = 0
+
+[profile.dev.package.gpui-pre-macros]
+opt-level = 0
+
+[profile.dev.package.gpui-pre-util-macros]
+opt-level = 0
+
+[profile.dev.package.pin-project-internal]
+opt-level = 0
+
+[profile.dev.package.prettyplease]
+opt-level = 0
+
+[profile.dev.package.rust-embed-impl]
+opt-level = 0
+
+[profile.dev.package.rust-i18n-macro]
+opt-level = 0
+
+[profile.dev.package.schemars_derive]
+opt-level = 0
+
+[profile.dev.package.serde_derive]
+opt-level = 0
+
+[profile.dev.package.serde_derive_internals]
+opt-level = 0
+
+[profile.dev.package.serde_repr]
+opt-level = 0
+
+[profile.dev.package.strum_macros]
+opt-level = 0
+
+[profile.dev.package.syn]
+opt-level = 0
+
+[profile.dev.package.synstructure]
+opt-level = 0
+
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+
+[profile.dev.package.tokio-macros]
+opt-level = 0
+
+[profile.dev.package.tracing-attributes]
+opt-level = 0
+
+[profile.dev.package.yoke-derive]
+opt-level = 0
+
+[profile.dev.package.zerocopy-derive]
+opt-level = 0
+
+[profile.dev.package.zerofrom-derive]
+opt-level = 0
+
+[profile.dev.package.zerovec-derive]
+opt-level = 0
+
 # Performance probes build like the release, without link-time optimization,
 # so that they compile faster.
 [profile.perf]

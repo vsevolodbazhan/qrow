@@ -67,35 +67,39 @@ The suites with servers run only when you select them.
 
 ### Reuse builds across worktrees
 
-Each worktree has its own `target` directory. Without a build cache, the first
-build in a new worktree compiles all dependencies again. `./qtest install`
-installs [sccache](https://github.com/mozilla/sccache), and qtest then uses it
-for its builds. The cache is in the sccache folder of your user account, so all
-checkouts share it. [Check prerequisites](testing.md#check-prerequisites)
-tells when qtest does not use it.
+Each worktree has its own `target` directory. Without reuse, the first build in a new worktree compiles all dependencies again.
 
-qtest runs sccache in client-side mode (`SCCACHE_CLIENT_SIDE=1`). Each
-compilation runs in the process that Cargo starts. Thus memory limits that you
-set on a build also apply to the compilations.
+On macOS Apple File System (APFS) and Linux filesystems with reflink support, Qrow clones Cargo profile directories (`debug`, `release`, `perf`) from an idle sibling worktree with copy-on-write (`cp -cR` on macOS, `cp --reflink=always -a` on Linux). The clone takes a few seconds and uses almost no extra disk space. Every worktree keeps its own isolated `target` directory.
 
-Plain `cargo` commands do not use the cache. To use it for them too, set these
-variables in your shell profile:
+Worktree seeding runs in three ways:
+
+- `.githooks/post-checkout` seeds a brand-new worktree automatically when `git worktree add` runs (requires `sh scripts/hooks/install.sh`).
+- `./qtest` seeds a fresh worktree automatically before its first Cargo build.
+- `./qtest seed` seeds the current worktree manually (`--from PATH` picks a donor worktree, `--force` replaces existing profile directories).
+
+Seeding prevents stale build outputs:
+
+- Seeding takes shared non-blocking locks on the donor Cargo lock files (`target/.cargo-lock` and each profile's `.cargo-lock`, `.cargo-build-lock`, and `.cargo-artifact-lock`) and skips worktrees with an active Cargo build.
+- Seeding takes exclusive non-blocking locks on the destination Cargo lock files before replacing profiles so `--force` does not conflict with a running `cargo` build.
+- Seeding stages all donor profiles before installing any of them. If a destination keeps other profiles during `--force`, seeding drops local workspace and `vendor/` fingerprints in those retained profiles before aligning file times.
+- Seeding deletes `qrow-build-info` fingerprints and build outputs in the cloned profiles so the new worktree records its own Git commit.
+- Seeding compares source, configuration, `vendor/`, and asset files byte-for-byte with the donor. Identical files receive the donor file time so Cargo reuses unchanged crates. Differing files receive a newer file time than the cloned fingerprints so Cargo compiles them again, even on an older commit.
+- Seeding skips runs when `CI`, `CARGO_TARGET_DIR`, or `QROW_NO_TARGET_SEED=1` is set, or when the filesystem does not support copy-on-write clones.
+
+For filesystems without copy-on-write cloning, or when `Cargo.lock` changes across worktrees, `./qtest install` also installs [sccache](https://github.com/mozilla/sccache), and qtest uses it for its builds. The cache is in the sccache folder of your user account, so all checkouts share it. [Check prerequisites](testing.md#check-prerequisites) tells when qtest does not use it.
+
+qtest runs sccache in client-side mode (`SCCACHE_CLIENT_SIDE=1`). Each compilation runs in the process that Cargo starts. Thus memory limits that you set on a build also apply to the compilations.
+
+Plain `cargo` commands do not use sccache unless you configure it. To use sccache for plain `cargo` commands too, set these variables in your shell profile:
 
 ```sh
 export RUSTC_WRAPPER=sccache
 export SCCACHE_CLIENT_SIDE=1
 ```
 
-sccache does not cache the crates that Cargo builds incrementally: the workspace
-crates (`qrow` and the crates in `crates/`). It also does not cache procedural macros,
-build scripts, or links. Dependency crates (including `vendor/`) build with
-`incremental = false` in dev profiles so sccache can cache them across worktrees. In a
-different worktree, crates whose build inputs contain the worktree path can miss the
-cache.
+sccache does not cache crates that Cargo builds incrementally (`qrow` and the crates in `crates/`). It also does not cache procedural macros, build scripts, or links. In a different worktree, `vendor/` crates and crates whose build inputs contain the worktree path can miss the sccache cache.
 
-Do not set one `CARGO_TARGET_DIR` for many worktrees. Cargo compares file
-times to find changed files, so a worktree can use the build of the `qrow`
-crate or the `vendor/` crates from a different worktree.
+Do not set one `CARGO_TARGET_DIR` for many worktrees. Cargo compares file times to find changed files, so a worktree can use the build of the `qrow` crate or the `vendor/` crates from a different worktree.
 
 ## Check the native UI
 
@@ -173,9 +177,11 @@ The release profile optimizes Qrow at level 2, keeps most dependencies at size
 level `s` to stay within the macOS package budget, and optimizes hot compute
 and serialization crates at level 3. Both the release and `perf` profiles use
 16 code generation units; `perf` and `bench` disable link-time optimization to
-compile faster. Debug and test builds keep line tables for Qrow and optimize
-dependencies at level 2 without incremental compilation, so `sccache` can cache
-vendored crates. The UI tests run about 5 times faster and the E2E tests 3
+compile faster. Debug and test builds keep line tables for Qrow and optimize runtime
+dependencies at level 2 without incremental compilation. Build-only
+dependencies and procedural macros stay unoptimized (`opt-level = 0`) because
+they do not run at application runtime and `sccache` does not cache procedural
+macros. The UI tests run about 5 times faster and the E2E tests 3
 times faster. The first build after a dependency change takes longer. Later
 builds compile only Qrow, as before.
 

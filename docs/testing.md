@@ -13,6 +13,7 @@ Run from the repository root:
 ./qtest run --changed    # the suites that your changed files affect
 ./qtest list             # suites, groups, and what each one needs
 ./qtest doctor           # missing tools, with the fix for each one
+./qtest seed             # clone a warm sibling worktree's Cargo target (CoW)
 ./qtest fixture up       # keep the test servers running between runs
 ./qtest help TOPIC       # one section of this page
 ```
@@ -433,8 +434,9 @@ sccache in these conditions:
 - No sccache 0.19.0 or newer is on `PATH` or in the Cargo `bin` directory.
 
 To turn the cache off, set `RUSTC_WRAPPER` to an empty value. `./qtest doctor`
-does not check sccache. Run `./qtest install sccache` to install it or to see
-that it is installed.
+reports `sccache` as an optional build cache for Cargo suites and does not fail
+its exit code when `sccache` is missing. Run `./qtest install sccache` to
+install it or to verify that it is installed.
 
 Install the script linters separately:
 
