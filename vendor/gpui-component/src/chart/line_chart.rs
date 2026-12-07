@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    HOVER_DOT_SIZE, build_point_x_labels, fit_label_stride, hover_halo_size,
+    HOVER_DOT_SIZE, VALUE_END_PAD, build_point_x_labels, fit_label_stride, hover_halo_size,
     max_category_label_width, pointer_spring,
 };
 
@@ -191,7 +191,7 @@ where
         if y_domain.iter().all(|v| v.is_zero()) {
             y_domain.push(Y::one());
         }
-        let y = ScaleLinear::new(y_domain, vec![height, 10.]);
+        let y = ScaleLinear::new(y_domain, vec![height, VALUE_END_PAD]);
 
         Some((x, y))
     }

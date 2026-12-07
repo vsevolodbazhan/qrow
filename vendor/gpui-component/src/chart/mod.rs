@@ -28,6 +28,11 @@ use crate::{
     },
 };
 
+/// The space between the far end of the value axis of a `LineChart` or a
+/// vertical `BarChart` and the edge of the chart, in pixels. See
+/// [`BarChart::value_end_padding`] for when a bar chart reserves more.
+pub const VALUE_END_PAD: f32 = 10.;
+
 /// The smallest horizontal space between two adjacent category labels.
 pub(crate) const LABEL_MIN_GAP: f32 = 8.;
 

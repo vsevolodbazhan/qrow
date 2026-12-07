@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    LABEL_MIN_GAP, build_band_labels, clamp_centered_label_x, fit_label_stride,
+    LABEL_MIN_GAP, VALUE_END_PAD, build_band_labels, clamp_centered_label_x, fit_label_stride,
     max_category_label_width, pointer_spring,
 };
 
@@ -224,6 +224,29 @@ where
             self.label_font_size = font_size;
         }
         self
+    }
+
+    /// The space between the far end of the value axis of a vertical chart
+    /// and the edge of the chart. It is [`VALUE_END_PAD`], or room for the
+    /// category labels when some bars grow toward the far end (negative bars
+    /// of a bottom-aligned chart), because their labels go there.
+    pub fn value_end_padding(&self) -> f32 {
+        if self.alignment.is_horizontal() || !self.label_axis {
+            return VALUE_END_PAD;
+        }
+        let Some(value_fn) = self.value.as_ref() else {
+            return VALUE_END_PAD;
+        };
+        let far_side_below = self.alignment == BarAlignment::Top;
+        let far_labels = self.data.iter().any(|d| {
+            let value = value_fn(d).to_f32().unwrap_or(0.);
+            label_below_zero_line(value, self.alignment) == far_side_below
+        });
+        if far_labels {
+            x_axis_gap(self.label_font_size).max(VALUE_END_PAD)
+        } else {
+            VALUE_END_PAD
+        }
     }
 
     /// The height of the category label band of a vertical chart.
@@ -430,6 +453,7 @@ where
         let total_width = bounds.size.width.as_f32();
         let total_height = bounds.size.height.as_f32();
         let axis_gap = self.axis_gap();
+        let end_pad = self.value_end_padding();
         let alignment = self.alignment;
         let is_horizontal = alignment.is_horizontal();
 
@@ -458,11 +482,11 @@ where
         let (range, baseline) = match alignment {
             BarAlignment::Bottom => {
                 let baseline = value_dim - axis_gap;
-                (vec![baseline, 10.], baseline)
+                (vec![baseline, end_pad], baseline)
             }
             BarAlignment::Top => {
                 let baseline = axis_gap;
-                (vec![baseline, value_dim - 10.], baseline)
+                (vec![baseline, value_dim - end_pad], baseline)
             }
             BarAlignment::Left => {
                 let baseline = band_gap;
@@ -603,8 +627,8 @@ where
 
         // Far edge of the value axis in pixel space (opposite the baseline).
         let far = match alignment {
-            BarAlignment::Bottom => 10.,
-            BarAlignment::Top => value_dim - 10.,
+            BarAlignment::Bottom => end_pad,
+            BarAlignment::Top => value_dim - end_pad,
             BarAlignment::Left => value_dim - value_end_gap,
             BarAlignment::Right => value_end_gap,
         };

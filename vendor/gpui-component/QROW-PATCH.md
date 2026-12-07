@@ -260,6 +260,11 @@ with the other GPUI crates as one set.
   vertical chart. These charts reserve `x_axis_gap(font_size)` below the plot
   (the gap, the label, and a 4 px margin, at least `AXIS_GAP`), so the band is
   20 px at the default 10 px. Horizontal `BarChart` labels, the value axis,
-  `AreaChart`, and `CandlestickChart` keep `TEXT_SIZE` and `AXIS_GAP`. Qrow
-  sets the size from its chart font setting; its `result_chart` unit and UI
-  tests check the band and the label room.
+  `AreaChart`, and `CandlestickChart` keep `TEXT_SIZE` and `AXIS_GAP`.
+  `VALUE_END_PAD` (10 px) is the space above the highest value of a
+  `LineChart` or vertical `BarChart`. `BarChart::value_end_padding` returns
+  it, or `x_axis_gap` when a bar grows toward the far end, because the label
+  of that bar goes there. Before, such labels were painted outside the
+  chart bounds. Qrow sets the size from its chart font setting and aligns
+  its Y-axis labels with these values; its `result_chart` unit and UI tests
+  check the band, the padding, and the label room.

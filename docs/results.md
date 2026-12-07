@@ -112,8 +112,8 @@ Use the chart controls bar to change the chart type (**Line**, **Bar**,
 **Scatter**, or **Histogram**), select the columns, choose an aggregation
 (**Sum**, **Average**, **Count**, **Min**, or **Max**), or choose the histogram
 bin count (**Auto**, **10 bins**, **20 bins**, or **30 bins**). Point to the
-chart to see values in a tooltip. When the chart is narrow, **Line**, **Bar**,
-and **Histogram** charts show fewer X-axis labels, so the labels do not
+chart to see values in a tooltip. When the chart is narrow or short, or the
+labels are large, charts show fewer axis labels, so the labels do not
 overlap. The tooltip shows the label of each point or bar.
 
 The axis labels use **IBM Plex Sans** at 10 px by default. To change the font

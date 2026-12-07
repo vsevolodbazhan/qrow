@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, FocusableExt as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    chart::{BarChart, LineChart},
+    chart::{BarChart, LineChart, VALUE_END_PAD},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     plot::{
@@ -841,7 +841,7 @@ impl ResultChartView {
                 series.y_min,
                 series.y_max,
                 self.font.size,
-                cx,
+                VALUE_END_PAD,
             ))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
@@ -867,6 +867,7 @@ impl ResultChartView {
                 bottom_right: px(0.),
             })
             .fill(move |_, _, _, _| bar_color);
+        let end_pad = chart.value_end_padding();
 
         h_flex()
             .id("result-chart-bar")
@@ -875,7 +876,7 @@ impl ResultChartView {
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .child(y_axis_gutter(y_min, y_max, self.font.size, cx))
+            .child(y_axis_gutter(y_min, y_max, self.font.size, end_pad))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
@@ -913,6 +914,7 @@ impl ResultChartView {
                 bottom_right: px(0.),
             })
             .fill(move |_, _, _, _| bar_color);
+        let end_pad = chart.value_end_padding();
 
         h_flex()
             .id("result-chart-histogram")
@@ -921,7 +923,7 @@ impl ResultChartView {
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .child(y_axis_gutter(y_min, y_max, self.font.size, cx))
+            .child(y_axis_gutter(y_min, y_max, self.font.size, end_pad))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
@@ -1119,6 +1121,9 @@ struct ScatterPlot {
     id: Option<ElementId>,
     hover_focus: f32,
     y_tick_labels: Vec<String>,
+    x_tick_labels: Vec<String>,
+    /// Paint every n-th X-axis label, so that the labels do not overlap.
+    x_label_stride: usize,
     left_gap: f32,
     /// Size of the axis labels.
     font_size: f32,
@@ -1136,6 +1141,8 @@ impl ScatterPlot {
         let font_size = font_size.as_f32();
         let y_tick_labels =
             scatter_axis_tick_labels(series.y_min, series.y_max, SCATTER_STEPS, false);
+        let x_tick_labels =
+            scatter_axis_tick_labels(series.x_min, series.x_max, SCATTER_STEPS, true);
         let left_gap = scatter_left_gap_from_width(
             estimate_axis_labels_width(&y_tick_labels, font_size),
             None,
@@ -1146,6 +1153,8 @@ impl ScatterPlot {
             id: None,
             hover_focus: 1.0,
             y_tick_labels,
+            x_tick_labels,
+            x_label_stride: 1,
             left_gap,
             font_size,
         }
@@ -1172,6 +1181,13 @@ impl ScatterPlot {
         (x, y, plot_right, plot_bottom)
     }
 
+    /// The X position of each X-axis tick.
+    fn x_ticks(&self, left_gap: f32, plot_right: f32) -> Vec<f32> {
+        (0..=SCATTER_STEPS)
+            .map(|i| left_gap + (plot_right - left_gap) * (i as f32 / SCATTER_STEPS as f32))
+            .collect()
+    }
+
     fn point_pos(
         &self,
         point_data: &ScatterPoint,
@@ -1192,21 +1208,27 @@ impl Plot for ScatterPlot {
         _cx: &mut App,
     ) -> Vec<AnyElement> {
         let style = window.text_style();
+        let font_size = px(self.font_size);
+        let measure = |label: &String| {
+            let text = SharedString::from(label.clone());
+            let run = style.to_run(text.len());
+            window
+                .text_system()
+                .shape_line(text, font_size, &[run], None)
+                .width
+                .as_f32()
+        };
         let measured_max_w = self
             .y_tick_labels
             .iter()
-            .map(|label| {
-                let text = SharedString::from(label.clone());
-                let run = style.to_run(text.len());
-                window
-                    .text_system()
-                    .shape_line(text, px(self.font_size), &[run], None)
-                    .width
-                    .as_f32()
-            })
+            .map(measure)
             .fold(0.0_f32, f32::max);
+        let x_widths: Vec<f32> = self.x_tick_labels.iter().map(measure).collect();
         self.left_gap =
             scatter_left_gap_from_width(measured_max_w, Some(bounds.size.width.as_f32()));
+        let (_, _, plot_right, _) = self.scales(bounds, self.left_gap);
+        self.x_label_stride =
+            scatter_x_label_stride(&self.x_ticks(self.left_gap, plot_right), &x_widths);
         vec![]
     }
 
@@ -1220,9 +1242,7 @@ impl Plot for ScatterPlot {
             size: size(px((plot_right - left_gap).max(0.)), px(plot_bottom)),
         };
 
-        let x_ticks: Vec<f32> = (0..=steps)
-            .map(|i| left_gap + (plot_right - left_gap) * (i as f32 / steps as f32))
-            .collect();
+        let x_ticks = self.x_ticks(left_gap, plot_right);
         let y_ticks: Vec<f32> = (0..=steps)
             .map(|i| SCATTER_TOP_PAD + (plot_bottom - SCATTER_TOP_PAD) * (i as f32 / steps as f32))
             .collect();
@@ -1238,12 +1258,12 @@ impl Plot for ScatterPlot {
             .paint(&plot_bounds, window);
 
         // X axis + tick labels.
-        let x_tick_labels =
-            scatter_axis_tick_labels(self.series.x_min, self.series.x_max, steps, true);
+        let stride = self.x_label_stride;
         let x_labels = x_ticks
             .iter()
-            .zip(x_tick_labels)
+            .zip(self.x_tick_labels.iter().cloned())
             .enumerate()
+            .filter(|(i, _)| i % stride == 0)
             .map(|(i, (&tick, label))| {
                 let align = match i {
                     0 => TextAlign::Left,
@@ -1441,29 +1461,99 @@ fn scatter_left_gap_from_width(max_label_width: f32, total_width: Option<f32>) -
     }
 }
 
-/// Y-axis gutter paired with `LineChart` and `BarChart`. Its width and
-/// bottom space follow the label font size, so larger labels do not clip
-/// and the lowest label stays level with the X axis.
-fn y_axis_gutter(y_min: f64, y_max: f64, font_size: Pixels, cx: &App) -> impl IntoElement {
-    let ticks = y_axis_tick_labels(y_min, y_max);
+/// Y-axis gutter paired with `LineChart` and `BarChart`. Its width follows
+/// the label font size, so larger labels do not clip. `end_pad` is the
+/// space the chart keeps above its highest tick.
+fn y_axis_gutter(y_min: f64, y_max: f64, font_size: Pixels, end_pad: f32) -> impl IntoElement {
+    let labels = y_axis_tick_labels(y_min, y_max);
     let font_size = font_size.as_f32();
-    v_flex()
+    div()
         .id("result-chart-y-axis")
         .test_support()
         .h_full()
-        .w(px(y_axis_gutter_width(&ticks, font_size)))
+        .w(px(y_axis_gutter_width(&labels, font_size)))
         .flex_shrink_0()
-        .pb(px(x_axis_gap(font_size)))
-        .pt(px(4.))
-        .justify_between()
-        .items_end()
-        .children(ticks.into_iter().map(move |label| {
-            div()
-                .text_size(px(font_size))
-                .whitespace_nowrap()
-                .text_color(cx.theme().muted_foreground)
-                .child(label)
-        }))
+        .child(YAxisLabels {
+            labels,
+            font_size,
+            end_pad,
+        })
+}
+
+/// The Y-axis tick labels of a `LineChart` or a `BarChart`. Each label is
+/// centered on a tick of the chart's grid: the charts divide the space
+/// between `end_pad` and the X axis into four equal steps.
+#[derive(IntoPlot)]
+struct YAxisLabels {
+    labels: [String; 5],
+    font_size: f32,
+    end_pad: f32,
+}
+
+impl YAxisLabels {
+    /// The Y position of each tick, from the highest value down.
+    fn ticks(&self, height: f32) -> [f32; 5] {
+        let bottom = (height - x_axis_gap(self.font_size)).max(self.end_pad);
+        std::array::from_fn(|i| self.end_pad + (bottom - self.end_pad) * i as f32 / 4.)
+    }
+}
+
+impl Plot for YAxisLabels {
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let ticks = self.ticks(bounds.size.height.as_f32());
+        let stride = y_label_stride(ticks[1] - ticks[0], self.font_size);
+        let color = cx.theme().muted_foreground;
+        let font_size = px(self.font_size);
+        let labels = ticks
+            .into_iter()
+            .zip(self.labels.iter().cloned())
+            .enumerate()
+            .filter(|(i, _)| i % stride == 0)
+            .map(|(_, (tick, label))| {
+                AxisText::new(label, px(tick), color)
+                    .font_size(font_size)
+                    .align(TextAlign::Right)
+            });
+        PlotAxis::new()
+            .x_axis(false)
+            .y_axis(false)
+            .y(bounds.size.width - px(TEXT_GAP))
+            .y_label(labels)
+            .paint(&bounds, window, cx);
+    }
+}
+
+/// Show every label, every second label, or only the first and the last, so
+/// that labels `font_size` high at ticks `step` apart do not overlap.
+fn y_label_stride(step: f32, font_size: f32) -> usize {
+    let needed = font_size + TEXT_GAP * 2.;
+    if step >= needed {
+        1
+    } else if step * 2. >= needed {
+        2
+    } else {
+        4
+    }
+}
+
+/// The stride of the scatter X-axis labels: show every label, every second
+/// label, or only the first and the last, so that adjacent labels keep
+/// `LABEL_GAP` between them. The first label starts at its tick, the last
+/// ends at its tick, and the others are centered on their ticks.
+fn scatter_x_label_stride(ticks: &[f32], widths: &[f32]) -> usize {
+    const LABEL_GAP: f32 = 8.;
+    let last = ticks.len().saturating_sub(1);
+    let span = |i: usize| match i {
+        0 => (ticks[i], ticks[i] + widths[i]),
+        i if i == last => (ticks[i] - widths[i], ticks[i]),
+        _ => (ticks[i] - widths[i] / 2., ticks[i] + widths[i] / 2.),
+    };
+    let fits = |stride: usize| {
+        let kept: Vec<usize> = (0..=last).filter(|i| i % stride == 0).collect();
+        kept.windows(2)
+            .all(|pair| span(pair[0]).1 + LABEL_GAP <= span(pair[1]).0)
+    };
+    [1, 2].into_iter().find(|&s| fits(s)).unwrap_or(last.max(1))
 }
 
 /// Width of the Y-axis gutter: the estimated width of the widest tick label,
@@ -1504,12 +1594,13 @@ fn normalize_domain(v: f64, min: f64, max: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        SCATTER_LEFT_GAP, bar_value_domain, estimate_axis_labels_width, lerp_finite,
+        SCATTER_LEFT_GAP, YAxisLabels, bar_value_domain, estimate_axis_labels_width, lerp_finite,
         normalize_domain, remap_column, scatter_axis_tick_labels, scatter_left_gap_from_width,
-        y_axis_gutter_width, y_axis_tick_labels,
+        scatter_x_label_stride, y_axis_gutter_width, y_axis_tick_labels, y_label_stride,
     };
     use crate::model::Column;
     use gpui_kit::component::plot::{X_LABEL_GAP, label::TEXT_SIZE, x_axis_gap};
+    use gpui_kit::px;
 
     fn col(name: &str, data_type: &str) -> Column {
         Column {
@@ -1634,6 +1725,97 @@ mod tests {
         assert!(y_axis_gutter_width(&ticks, 20.) >= widest * 20. * 0.62);
     }
 
+    #[test]
+    fn y_axis_labels_sit_on_the_chart_ticks() {
+        use gpui_kit::component::chart::VALUE_END_PAD;
+        for font_size in [TEXT_SIZE, 16., 32.] {
+            let labels = YAxisLabels {
+                labels: y_axis_tick_labels(0.0, 100.0),
+                font_size,
+                end_pad: VALUE_END_PAD,
+            };
+            let ticks = labels.ticks(300.);
+            // The highest tick is at the far end of the chart's value scale and
+            // the lowest is on the X axis, as in `LineChart` and `BarChart`.
+            assert_eq!(ticks[0], VALUE_END_PAD);
+            assert_eq!(ticks[4], 300. - x_axis_gap(font_size));
+            assert!((ticks[2] - (ticks[0] + ticks[4]) / 2.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn crowded_y_axis_labels_thin_out() {
+        assert_eq!(y_label_stride(40., 10.), 1);
+        assert_eq!(y_label_stride(40., 32.), 1);
+        assert_eq!(y_label_stride(20., 32.), 2);
+        assert_eq!(y_label_stride(10., 32.), 4);
+    }
+
+    #[test]
+    fn crowded_scatter_x_labels_thin_out() {
+        let ticks = [0., 150., 300., 450., 600.];
+        assert_eq!(scatter_x_label_stride(&ticks, &[60.; 5]), 1);
+        assert_eq!(scatter_x_label_stride(&ticks, &[140.; 5]), 2);
+        assert_eq!(scatter_x_label_stride(&ticks, &[290.; 5]), 4);
+    }
+
+    #[test]
+    fn bar_chart_keeps_room_for_labels_above_the_zero_line() {
+        use gpui_kit::component::chart::{BarChart, VALUE_END_PAD};
+        let chart = |values: &[f64], size: f32| {
+            BarChart::new(values.to_vec())
+                .band(|v| format!("{v}"))
+                .value(|v| *v)
+                .label_font_size(px(size))
+                .value_end_padding()
+        };
+        // Positive bars put every label below the zero line.
+        assert_eq!(chart(&[1., 2.], 32.), VALUE_END_PAD);
+        // A negative bar puts its label above the zero line, so the chart
+        // keeps the gap and the label above the plot.
+        assert_eq!(chart(&[-1., -2.], 32.), x_axis_gap(32.));
+        assert!(chart(&[-1., 2.], TEXT_SIZE) >= X_LABEL_GAP + TEXT_SIZE);
+    }
+
+    #[gpui_kit::test]
+    fn scatter_x_labels_thin_out_at_large_font_sizes(cx: &mut gpui_kit::TestAppContext) {
+        use super::ScatterPlot;
+        use crate::chart_data::{ScatterPoint, ScatterSeries};
+        use gpui_kit::component::plot::Plot as _;
+        use gpui_kit::{Bounds, Hsla, point, size};
+
+        let series = ScatterSeries {
+            points: vec![ScatterPoint {
+                x: 1_700_000_000.0,
+                y: 1.0,
+                row_index: 0,
+            }],
+            x_label: "ts".into(),
+            y_label: "y".into(),
+            x_min: 1_700_000_000.0,
+            x_max: 1_700_100_000.0,
+            y_min: 0.0,
+            y_max: 1.0,
+            total_rows: 1,
+            valid_points: 1,
+            null_rows: 0,
+            sampled: false,
+        };
+        let bounds = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(600.), px(300.)),
+        };
+        let (_, window_cx) = cx.add_window_view(|_, _| gpui_kit::Empty);
+        window_cx.update(|window, cx| {
+            let mut small = ScatterPlot::new(series.clone(), Hsla::black(), px(TEXT_SIZE));
+            let _ = small.prepaint(bounds, window, cx);
+            assert_eq!(small.x_label_stride, 1);
+            let mut large = ScatterPlot::new(series, Hsla::black(), px(32.));
+            let _ = large.prepaint(bounds, window, cx);
+            assert!(large.x_label_stride > 1, "labels overlap at 32 px");
+        });
+    }
+
     #[gpui_kit::test]
     fn scatter_prepaint_aligns_hover_hit_testing_with_painted_points_on_narrow_panes(
         cx: &mut gpui_kit::TestAppContext,
@@ -1641,7 +1823,7 @@ mod tests {
         use super::ScatterPlot;
         use crate::chart_data::{ScatterPoint, ScatterSeries};
         use gpui_kit::component::plot::Plot as _;
-        use gpui_kit::{Bounds, Hsla, point, px, size};
+        use gpui_kit::{Bounds, Hsla, point, size};
 
         let series = ScatterSeries {
             points: vec![
