@@ -560,5 +560,14 @@ fn hovering_a_line_chart_marks_the_point_with_a_halo_only(cx: &mut TestAppContex
     app.wait_for(cx, "chart-hover-halo");
     app.update(cx, |window, _| {
         assert!(window.try_find("chart-hover-dot").is_none());
+        // The crosshair goes through the center of the halo.
+        let halo = bounds_of(window, "chart-hover-halo");
+        let line = bounds_of(window, "chart-cross-line-vertical");
+        let center =
+            |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.x + b.size.width / 2.);
+        assert!(
+            (center(line) - center(halo)).abs() < 0.01,
+            "crosshair {line:?} is not centered on the halo {halo:?}"
+        );
     });
 }

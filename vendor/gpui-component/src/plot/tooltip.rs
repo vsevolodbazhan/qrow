@@ -125,6 +125,13 @@ impl CrossLine {
         };
         // The dashed hairline is a zero-width strip drawn entirely by its 1px border.
         let thickness = if self.dashed { px(0.) } else { self.thickness };
+        // Half the painted width, so the line is centered on the data point. The
+        // hairline border paints to the right of (or below) the strip's edge.
+        let half = if self.dashed {
+            px(0.5)
+        } else {
+            thickness * 0.5
+        };
         // Each axis carries its own span so a `both` crosshair can confine the vertical
         // and horizontal lines independently.
         let (start, length) = if vertical {
@@ -135,7 +142,7 @@ impl CrossLine {
 
         let el = div().absolute();
         let el = if vertical {
-            el.left(self.point.x - thickness * 0.5)
+            el.left(self.point.x - half)
                 .w(thickness)
                 .top(px(start))
                 .map(|el| match length {
@@ -143,7 +150,7 @@ impl CrossLine {
                     None => el.h_full(),
                 })
         } else {
-            el.top(self.point.y - thickness * 0.5)
+            el.top(self.point.y - half)
                 .h(thickness)
                 .left(px(start))
                 .map(|el| match length {
@@ -167,11 +174,16 @@ impl CrossLine {
 
 impl RenderOnce for CrossLine {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let vertical = self.direction.show_vertical().then(|| self.line(true, cx));
-        let horizontal = self
-            .direction
-            .show_horizontal()
-            .then(|| self.line(false, cx));
+        let vertical = self.direction.show_vertical().then(|| {
+            self.line(true, cx)
+                .id("chart-cross-line-vertical")
+                .test_support()
+        });
+        let horizontal = self.direction.show_horizontal().then(|| {
+            self.line(false, cx)
+                .id("chart-cross-line-horizontal")
+                .test_support()
+        });
 
         div()
             .size_full()
