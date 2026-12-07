@@ -1594,6 +1594,7 @@ fn command_keywords(id: &str) -> &'static str {
         "save_as_sql_file" => "write file export sql",
         "toggle_results" => "hide show bottom panel",
         "transpose_result" => "pivot rotate rows columns",
+        "toggle_chart" => "chart plot graph line bar scatter histogram visualize",
         "show_connections" => "sidebar catalog schema tree",
         "show_sign_ins" => "sidebar auth oauth accounts",
         "toggle_sidebar" => "hide show left panel",

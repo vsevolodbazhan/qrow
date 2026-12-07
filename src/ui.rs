@@ -19,6 +19,7 @@ mod motion;
 mod output;
 mod palette;
 mod profile_view;
+mod result_chart;
 mod result_tabs;
 mod result_toolbar;
 mod results;
@@ -109,6 +110,7 @@ actions!(
         MinimizeAssistant,
         ToggleResults,
         TransposeResult,
+        ToggleChart,
         ToggleActivity,
         OpenAbout,
         OpenSettings,
@@ -245,6 +247,7 @@ fn set_menus(cx: &mut App, assistant_enabled: bool) {
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Toggle results", ToggleResults),
         MenuItem::action("Transpose result", TransposeResult),
+        MenuItem::action("Toggle chart", ToggleChart),
         MenuItem::separator(),
     ];
     if assistant_enabled {
@@ -503,6 +506,15 @@ impl Tab {
             .unwrap_or_else(|| &self.results[0])
     }
 
+    fn shown_result_mut(&mut self) -> &mut ResultTab {
+        let active = self.active_result;
+        if let Some(pos) = self.results.iter().position(|result| result.id == active) {
+            &mut self.results[pos]
+        } else {
+            &mut self.results[0]
+        }
+    }
+
     /// The result tab that receives the rows of the worker.
     fn live_result(&self) -> Option<&ResultTab> {
         self.live.and_then(|id| self.result(id))
@@ -681,6 +693,11 @@ struct ResultTab {
     /// The connection that ran the statement.
     profile: Option<Profile>,
     table: Entity<TableState<Results>>,
+    /// Whether this result tab currently shows the Chart view instead of the
+    /// result table.
+    chart_open: bool,
+    /// Lazily created chart view for this result tab.
+    chart: Option<Entity<result_chart::ResultChartView>>,
     elapsed: Option<Duration>,
     /// The cursor closed before the server sent all rows.
     unfetched: bool,
@@ -697,6 +714,8 @@ impl ResultTab {
             sql: None,
             profile: None,
             table,
+            chart_open: false,
+            chart: None,
             elapsed: None,
             unfetched: false,
             complete: false,

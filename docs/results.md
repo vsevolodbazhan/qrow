@@ -93,11 +93,54 @@ Selection and copy follow the layout on the screen. See
 [Select and copy cells](#select-and-copy-cells). Exports always use the
 standard layout.
 
+## Chart a result
+
+Each result tab can switch between the result table and a lightweight chart.
+Click **Show chart** in the result toolbar, select **View → Toggle chart**, or
+run **Toggle Chart** from the Command Palette. Click **Show table** to go back
+to the table.
+
+Qrow chooses a default chart type and default columns from the result schema:
+
+- A temporal column and a numeric column open a **Line** chart.
+- A categorical column and a numeric column open a **Bar** chart.
+- Two or more numeric columns open a **Scatter** plot.
+- One numeric column opens a **Histogram**.
+- A result with no numeric columns opens a **Bar** chart of row counts.
+
+Use the chart controls bar to change the chart type (**Line**, **Bar**,
+**Scatter**, or **Histogram**), select the columns, choose an aggregation
+(**Sum**, **Average**, **Count**, **Min**, or **Max**), or choose the histogram
+bin count (**Auto**, **10 bins**, **20 bins**, or **30 bins**). Point to the
+chart to see values in a tooltip. When the chart is narrow, **Line**, **Bar**,
+and **Histogram** charts show fewer X-axis labels, so the labels do not
+overlap. The tooltip shows the label of each point or bar.
+
+Each result tab keeps its own chart state. Pinned result tabs keep separate
+charts. When a query runs again in the same result tab, Qrow updates the chart
+from the new rows.
+
+Limitations:
+
+- Charts plot only downloaded rows in the result preview. They do not run SQL
+  or fetch remaining pages from the server.
+- **Line** charts space points equally. Gaps in time are not shown to scale.
+- **Line** charts sort ISO dates and timestamps in time order. Other date styles
+  sort as text.
+- **Line** charts downsample to at most 500 points. **Bar** charts show at most
+  the top 30 categories (largest by absolute value). **Scatter** plots sample at
+  most 4,000 points. The summary at the right of the controls bar (or the info
+  button at narrow widths) reports sampling, category caps, and skipped `NULL`
+  or non-numeric rows.
+- Chart settings stay in memory and do not save to the workspace.
+
 ## Browse and copy
 
 Each page contains up to 1,000 rows. **Next page** fetches another page when needed.
 The bar above the table shows neutral tags for the visible row range,
-downloaded row count, column count, and query duration. **Loaded** counts the
+downloaded row count, column count, and query duration. In Chart view, the bar
+hides the table page range and page buttons and shows the downloaded row count,
+column count, and query duration. **Loaded** counts the
 rows in the preview. It does not give the total number of rows on the server.
 The tag tooltips use the same names as the rows in **Result Details**:
 **Visible Rows**, **Loaded Rows**, **Columns**, and **Query Duration**.
