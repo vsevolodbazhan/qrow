@@ -266,6 +266,20 @@ def _find_profile_dirs(target_dir):
     return profiles
 
 
+def _iter_build_script_outputs(entry):
+    direct = entry / "output"
+    if direct.is_file():
+        yield direct
+    if not entry.is_dir():
+        return
+    for unit in sorted(entry.iterdir()):
+        if not unit.is_dir() or unit.name == "out":
+            continue
+        for candidate in (unit / "output", unit / "run" / "output"):
+            if candidate.is_file():
+                yield candidate
+
+
 def _snapshot_watched_registry_crates(root, target_dir):
     """Copy registry crates watched via rerun-if-changed by cached local crates."""
     snapshot_root = target_dir / REGISTRY_SRC_DIR
@@ -287,22 +301,20 @@ def _snapshot_watched_registry_crates(root, target_dir):
             pkg = match["pkg"] if match else entry.name
             if pkg not in local_names:
                 continue
-            output_file = entry / "output"
-            if not output_file.is_file():
-                continue
-            for line in output_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                hit = RERUN_IF_CHANGED.match(line.strip())
-                if not hit:
-                    continue
-                watched_path = Path(hit.group(1).strip())
-                if not watched_path.is_absolute():
-                    continue
-                try:
-                    rel = watched_path.resolve().relative_to(reg_src)
-                except (OSError, ValueError):
-                    continue
-                if len(rel.parts) >= 2:
-                    watched_crates.add((rel.parts[0], rel.parts[1]))
+            for output_file in _iter_build_script_outputs(entry):
+                for line in output_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    hit = RERUN_IF_CHANGED.match(line.strip())
+                    if not hit:
+                        continue
+                    watched_path = Path(hit.group(1).strip())
+                    if not watched_path.is_absolute():
+                        continue
+                    try:
+                        rel = watched_path.resolve().relative_to(reg_src)
+                    except (OSError, ValueError):
+                        continue
+                    if len(rel.parts) >= 2:
+                        watched_crates.add((rel.parts[0], rel.parts[1]))
 
     recorded = {}
     for index_name, crate_dir_name in sorted(watched_crates):

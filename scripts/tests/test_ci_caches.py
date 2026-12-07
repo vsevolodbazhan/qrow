@@ -201,11 +201,18 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
             self.assertTrue(key1.startswith(restore1))
             self.assertTrue(key2.startswith(restore2))
 
+    @staticmethod
+    def _copy_repo_toolchain(root):
+        toolchain = rust_cache.ROOT / "rust-toolchain.toml"
+        if toolchain.is_file():
+            shutil.copy2(toolchain, root / "rust-toolchain.toml")
+
     def test_cargo_soundness_reuses_unchanged_vendor_crate_and_rebuilds_modified_one(self):
         if not shutil.which("cargo"):
             self.skipTest("cargo is required")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            self._copy_repo_toolchain(root)
             (root / "vendor/dep/src").mkdir(parents=True)
             (root / "vendor/dep/Cargo.toml").write_text(
                 '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2024"\n'
@@ -240,20 +247,22 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
             # Simulate clock skew where a changed file's mtime falls strictly
             # between the earlier source mtime and the later Cargo fingerprint
             # timestamp (Finding 1 regression).
-            fp_mtimes = [
-                path.stat().st_mtime_ns
-                for path in (root / "target/debug/.fingerprint").rglob("*")
+            fp_files = [
+                path
+                for meta in (root / "target/debug/.fingerprint", root / "target/debug/build")
+                if meta.is_dir()
+                for path in meta.rglob("*")
                 if path.is_file()
             ]
-            max_fp_ns = max(fp_mtimes)
+            self.assertTrue(fp_files)
+            max_fp_ns = max(path.stat().st_mtime_ns for path in fp_files)
             source_ns = dep_lib.stat().st_mtime_ns
             between_ns = source_ns + max(1, (max_fp_ns - source_ns) // 2)
             if between_ns >= max_fp_ns:
                 # Ensure a clear gap between source_ns and max_fp_ns.
                 future_fp = source_ns + 10_000_000_000
-                for path in (root / "target/debug/.fingerprint").rglob("*"):
-                    if path.is_file():
-                        os.utime(path, ns=(future_fp, future_fp))
+                for path in fp_files:
+                    os.utime(path, ns=(future_fp, future_fp))
                 between_ns = source_ns + 5_000_000_000
             dep_lib.write_text("pub fn value() -> u32 { 42 }\n")
             os.utime(dep_lib, ns=(between_ns, between_ns))
@@ -279,6 +288,7 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
             (watched_reg.parents[1] / ".cargo-ok").write_text('{"v":1}')
 
             (root / "vendor/dep/src").mkdir(parents=True)
+            self._copy_repo_toolchain(root)
             (root / "vendor/dep/assets").mkdir(parents=True)
             (root / "vendor/dep/assets/a.txt").write_text("hello\n")
             (root / "vendor/dep/Cargo.toml").write_text(
@@ -321,6 +331,60 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
                 rebuild = subprocess.run(["cargo", "build"], cwd=root, env=env, capture_output=True, text=True, check=True)
                 self.assertNotIn("Compiling dep", rebuild.stderr)
                 self.assertIn("Compiling qrow", rebuild.stderr)
+            finally:
+                if old_cargo_home is None:
+                    os.environ.pop("CARGO_HOME", None)
+                else:
+                    os.environ["CARGO_HOME"] = old_cargo_home
+
+    def test_unit_based_cargo_layout_prunes_snapshots_and_invalidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            root = tmp / "proj"
+            cargo_home = tmp / "cargo-home"
+            watched = cargo_home / "registry/src/index.example-00000000/fake-assets-0.1.0/assets"
+            ignored = cargo_home / "registry/src/index.example-00000000/ignored-0.1.0/assets"
+            watched.mkdir(parents=True)
+            ignored.mkdir(parents=True)
+            (watched / "icon.svg").write_text("<svg/>\n")
+            (ignored / "other.svg").write_text("<svg/>\n")
+
+            (root / "vendor/dep/src").mkdir(parents=True)
+            (root / "vendor/dep/Cargo.toml").write_text('[package]\nname = "dep"\nversion = "0.1.0"\n')
+            dep_lib = root / "vendor/dep/src/lib.rs"
+            dep_lib.write_text("pub fn v() -> u32 { 1 }\n")
+
+            target = root / "target"
+            (target / "debug/build/qrow/0123456789abcdef/out").mkdir(parents=True)
+            (target / "debug/build/qrow/0123456789abcdef/out/libqrow.rlib").write_bytes(b"q")
+            (target / "debug/build/dep/fedcba9876543210/run").mkdir(parents=True)
+            (target / "debug/build/dep/fedcba9876543210/run/output").write_text(
+                f"cargo:rerun-if-changed={watched.resolve().as_posix()}\n"
+            )
+            # Files inside OUT_DIR (`out/`) must not be read as build-script directives.
+            (target / "debug/build/dep/out").mkdir(parents=True)
+            (target / "debug/build/dep/out/output").write_text(
+                f"cargo:rerun-if-changed={ignored.resolve().as_posix()}\n"
+            )
+
+            old_cargo_home = os.environ.get("CARGO_HOME")
+            os.environ["CARGO_HOME"] = str(cargo_home)
+            try:
+                rust_cache.prune(root, target, keep_profiles=())
+                self.assertFalse((target / "debug/build/qrow").exists())
+                self.assertTrue((target / "debug/build/dep").exists())
+
+                shutil.rmtree(cargo_home / "registry")
+                stats = rust_cache.restore_mtimes(root, target)
+                self.assertEqual(stats["registry_restored"], 1)
+                self.assertTrue((watched / "icon.svg").is_file())
+                self.assertFalse((ignored / "other.svg").exists())
+
+                dep_lib.write_text("pub fn v() -> u32 { 2 }\n")
+                stats2 = rust_cache.restore_mtimes(root, target)
+                self.assertEqual(stats2["touched"], 1)
+                self.assertGreaterEqual(stats2["invalidated"], 1)
+                self.assertFalse((target / "debug/build/dep").exists())
             finally:
                 if old_cargo_home is None:
                     os.environ.pop("CARGO_HOME", None)
