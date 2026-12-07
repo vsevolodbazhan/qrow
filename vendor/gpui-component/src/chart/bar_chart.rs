@@ -11,11 +11,12 @@ use num_traits::{Num, ToPrimitive};
 use crate::{
     ActiveTheme,
     plot::{
-        AXIS_GAP, AxisLabelSide, AxisText, Grid, Plot, PlotAxis, PlotLabel,
+        AxisLabelSide, AxisText, Grid, Plot, PlotAxis, PlotLabel, X_LABEL_GAP,
         label::{TEXT_GAP, TEXT_SIZE, Text, measure_text_width},
         scale::{Scale, ScaleBand, ScaleLinear, Sealed},
         shape::{Bar, BarAlignment},
         tooltip::{CrossLine, PlotHover, Tooltip, TooltipState},
+        x_axis_gap,
     },
 };
 
@@ -26,7 +27,7 @@ use super::{
 
 /// Space reserved along the band axis for the value-axis tick labels, in pixels.
 ///
-/// Like [`AXIS_GAP`] this is a fixed budget rather than a measured one: the band
+/// Like [`crate::plot::AXIS_GAP`] this is a fixed budget rather than a measured one: the band
 /// scale is also rebuilt during hit-testing, where no [`Window`] is available to
 /// shape text. Values wider than this (very large numbers) will overflow it.
 const VALUE_AXIS_GAP: f32 = 32.;
@@ -58,6 +59,7 @@ where
     fill_gradient:
         Option<Rc<dyn Fn(&T, RangeInclusive<f32>, &dyn Fn(f32) -> f32) -> [LinearColorStop; 2]>>,
     tick_margin: usize,
+    label_font_size: f32,
     label: Option<Rc<dyn Fn(&T) -> SharedString>>,
     label_axis: bool,
     value_axis: bool,
@@ -89,6 +91,7 @@ where
             fill: None,
             fill_gradient: None,
             tick_margin: 1,
+            label_font_size: TEXT_SIZE,
             label: None,
             label_axis: true,
             value_axis: false,
@@ -211,6 +214,25 @@ where
     pub fn tick_margin(mut self, tick_margin: usize) -> Self {
         self.tick_margin = tick_margin;
         self
+    }
+
+    /// Set the font size of the category labels of a vertical chart. The
+    /// space for the labels grows with it. Default is [`TEXT_SIZE`].
+    pub fn label_font_size(mut self, font_size: impl Into<Pixels>) -> Self {
+        let font_size = font_size.into().as_f32();
+        if font_size.is_finite() && font_size > 0. {
+            self.label_font_size = font_size;
+        }
+        self
+    }
+
+    /// The height of the category label band of a vertical chart.
+    fn axis_gap(&self) -> f32 {
+        if self.label_axis {
+            x_axis_gap(self.label_font_size)
+        } else {
+            0.
+        }
     }
 
     pub fn label<S>(mut self, label: impl Fn(&T) -> S + 'static) -> Self
@@ -356,7 +378,7 @@ where
             };
             (start, length)
         } else {
-            let axis_gap = if self.label_axis { AXIS_GAP } else { 0. };
+            let axis_gap = self.axis_gap();
             let length = bounds.size.height.as_f32() - axis_gap;
             let start = if matches!(self.alignment, BarAlignment::Top) {
                 axis_gap
@@ -407,7 +429,7 @@ where
 
         let total_width = bounds.size.width.as_f32();
         let total_height = bounds.size.height.as_f32();
-        let axis_gap = if self.label_axis { AXIS_GAP } else { 0. };
+        let axis_gap = self.axis_gap();
         let alignment = self.alignment;
         let is_horizontal = alignment.is_horizontal();
 
@@ -503,7 +525,12 @@ where
                     // Thin the labels so that they do not overlap at the
                     // current width, and keep the edge labels inside the chart.
                     let stride = fit_label_stride(
-                        max_category_label_width(&self.data, band_fn.as_ref(), window),
+                        max_category_label_width(
+                            &self.data,
+                            band_fn.as_ref(),
+                            self.label_font_size,
+                            window,
+                        ),
                         band_scale.step(),
                         self.tick_margin,
                     );
@@ -522,13 +549,14 @@ where
                             continue;
                         };
                         let value = value_fn(d).to_f32().unwrap_or(0.);
+                        let font_size = self.label_font_size;
                         let label_y = if label_below_zero_line(value, alignment) {
-                            zero_pixel + TEXT_GAP
+                            zero_pixel + X_LABEL_GAP
                         } else {
-                            zero_pixel - TEXT_GAP - TEXT_SIZE
+                            zero_pixel - X_LABEL_GAP - font_size
                         };
                         let text: SharedString = band_fn(d).into();
-                        let width = measure_text_width(&text, px(TEXT_SIZE), window);
+                        let width = measure_text_width(&text, px(font_size), window);
                         let center = clamp_centered_label_x(
                             band_x + band_offset + band_width / 2.,
                             width,
@@ -544,6 +572,7 @@ where
                                 point(px(center), px(label_y)),
                                 cx.theme().muted_foreground,
                             )
+                            .font_size(px(font_size))
                             .align(TextAlign::Center),
                         );
                     }

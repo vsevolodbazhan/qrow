@@ -222,6 +222,9 @@ pub struct Settings {
     pub logs_font_family: String,
     pub logs_font_size: f32,
     pub logs_line_height: f32,
+    /// Font of the axis labels in Result Charts.
+    pub chart_font_family: String,
+    pub chart_font_size: f32,
     pub assistant_font_family: String,
     pub assistant_font_size: f32,
     pub assistant_line_height: f32,
@@ -267,6 +270,8 @@ impl Default for Settings {
             logs_font_family: MONOSPACE_FONT_FAMILY.into(),
             logs_font_size: 13.,
             logs_line_height: 1.2,
+            chart_font_family: INTERFACE_FONT_FAMILY.into(),
+            chart_font_size: 10.,
             assistant_font_family: INTERFACE_FONT_FAMILY.into(),
             assistant_font_size: 14.,
             assistant_line_height: 1.6,
@@ -385,6 +390,18 @@ impl Settings {
         self.logs_line_height = self
             .logs_line_height
             .clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+
+        self.chart_font_family = self.chart_font_family.trim().into();
+        if self.chart_font_family.is_empty() {
+            self.chart_font_family = Self::default().chart_font_family;
+        }
+        if !self.chart_font_size.is_finite() {
+            self.chart_font_size = Self::default().chart_font_size;
+        }
+        self.chart_font_size = self
+            .chart_font_size
+            .round()
+            .clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
 
         self.assistant_font_family = self.assistant_font_family.trim().into();
         if self.assistant_font_family.is_empty() {

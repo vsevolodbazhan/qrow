@@ -16,10 +16,11 @@ use gpui_kit::component::{
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     plot::{
-        AXIS_GAP, AxisText, Grid, IntoPlot, Plot, PlotAxis,
+        AxisText, Grid, IntoPlot, Plot, PlotAxis,
         label::{TEXT_GAP, TEXT_SIZE},
         scale::{Scale, ScaleLinear},
         tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState},
+        x_axis_gap,
     },
     popover::Popover,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
@@ -61,6 +62,22 @@ impl SelectItem for ColumnChoice {
     }
 }
 
+/// The font of the axis labels of a chart. The size includes the UI scale.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ChartFont {
+    pub(super) family: SharedString,
+    pub(super) size: Pixels,
+}
+
+impl Default for ChartFont {
+    fn default() -> Self {
+        Self {
+            family: crate::model::INTERFACE_FONT_FAMILY.into(),
+            size: px(TEXT_SIZE),
+        }
+    }
+}
+
 /// Per-result-tab interactive chart view.
 pub(super) struct ResultChartView {
     result_id: u64,
@@ -97,6 +114,7 @@ pub(super) struct ResultChartView {
     y_select: Entity<SelectState<SearchableVec<ColumnChoice>>>,
     agg_select: Entity<SelectState<SearchableVec<String>>>,
     bins_select: Entity<SelectState<SearchableVec<String>>>,
+    font: ChartFont,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,6 +122,7 @@ impl ResultChartView {
     pub(super) fn new(
         result_id: u64,
         table: Entity<TableState<Results>>,
+        font: ChartFont,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -266,10 +285,19 @@ impl ResultChartView {
             y_select,
             agg_select,
             bins_select,
+            font,
             _subscriptions: subscriptions,
         };
         view.sync_pickers(window, cx);
         view
+    }
+
+    /// Use a new label font, for example after a change in Settings.
+    pub(super) fn set_font(&mut self, font: ChartFont, cx: &mut Context<Self>) {
+        if self.font != font {
+            self.font = font;
+            cx.notify();
+        }
     }
 
     /// Update visibility when toggling between Chart and Table views. Reopening
@@ -797,6 +825,7 @@ impl ResultChartView {
             .linear()
             .grid(true)
             .tick_margin(tick_margin)
+            .label_font_size(self.font.size)
             .when(show_dots, |chart| chart.dot());
 
         // LineChart draws 4 horizontal grid steps across its plot area without
@@ -808,7 +837,12 @@ impl ResultChartView {
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .child(y_axis_gutter(series.y_min, series.y_max, cx))
+            .child(y_axis_gutter(
+                series.y_min,
+                series.y_max,
+                self.font.size,
+                cx,
+            ))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
@@ -825,6 +859,7 @@ impl ResultChartView {
             .value_axis(false)
             .grid(true)
             .tick_margin(tick_margin)
+            .label_font_size(self.font.size)
             .corner_radii(Corners {
                 top_left: px(3.),
                 top_right: px(3.),
@@ -840,13 +875,13 @@ impl ResultChartView {
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .child(y_axis_gutter(y_min, y_max, cx))
+            .child(y_axis_gutter(y_min, y_max, self.font.size, cx))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
 
     fn render_scatter(&self, series: &ScatterSeries, cx: &App) -> AnyElement {
-        let plot = ScatterPlot::new(series.clone(), cx.theme().chart_1)
+        let plot = ScatterPlot::new(series.clone(), cx.theme().chart_1, self.font.size)
             .id(("result-scatter-chart", self.result_id));
         div()
             .id("result-chart-scatter")
@@ -870,6 +905,7 @@ impl ResultChartView {
             .value_axis(false)
             .grid(true)
             .tick_margin(tick_margin)
+            .label_font_size(self.font.size)
             .corner_radii(Corners {
                 top_left: px(2.),
                 top_right: px(2.),
@@ -885,7 +921,7 @@ impl ResultChartView {
             .min_h_0()
             .min_w_0()
             .gap_2()
-            .child(y_axis_gutter(y_min, y_max, cx))
+            .child(y_axis_gutter(y_min, y_max, self.font.size, cx))
             .child(div().flex_1().h_full().min_w_0().min_h_0().child(chart))
             .into_any_element()
     }
@@ -916,6 +952,7 @@ impl Render for ResultChartView {
                     .min_h_0()
                     .min_w_0()
                     .p_4()
+                    .font_family(self.font.family.clone())
                     .child(self.render_canvas(cx)),
             )
     }
@@ -1083,6 +1120,8 @@ struct ScatterPlot {
     hover_focus: f32,
     y_tick_labels: Vec<String>,
     left_gap: f32,
+    /// Size of the axis labels.
+    font_size: f32,
 }
 
 const SCATTER_LEFT_GAP: f32 = 46.;
@@ -1093,11 +1132,14 @@ const SCATTER_POINT_RADIUS: f32 = 3.5;
 const SCATTER_HIT_RADIUS_SQ: f32 = 24. * 24.;
 
 impl ScatterPlot {
-    fn new(series: ScatterSeries, color: Hsla) -> Self {
+    fn new(series: ScatterSeries, color: Hsla, font_size: Pixels) -> Self {
+        let font_size = font_size.as_f32();
         let y_tick_labels =
             scatter_axis_tick_labels(series.y_min, series.y_max, SCATTER_STEPS, false);
-        let left_gap =
-            scatter_left_gap_from_width(estimate_axis_labels_width(&y_tick_labels), None);
+        let left_gap = scatter_left_gap_from_width(
+            estimate_axis_labels_width(&y_tick_labels, font_size),
+            None,
+        );
         Self {
             series,
             color,
@@ -1105,6 +1147,7 @@ impl ScatterPlot {
             hover_focus: 1.0,
             y_tick_labels,
             left_gap,
+            font_size,
         }
     }
 
@@ -1121,7 +1164,7 @@ impl ScatterPlot {
         let width = bounds.size.width.as_f32();
         let height = bounds.size.height.as_f32();
         let plot_right = (width - SCATTER_RIGHT_PAD).max(left_gap + 1.);
-        let plot_bottom = (height - AXIS_GAP).max(SCATTER_TOP_PAD + 1.);
+        let plot_bottom = (height - x_axis_gap(self.font_size)).max(SCATTER_TOP_PAD + 1.);
         // Map normalized `[0.0, 1.0]` coordinates onto pixels so extreme finite
         // spans such as `[-1e308, 1e308]` never overflow inside `ScaleLinear`.
         let x = ScaleLinear::new(vec![0.0, 1.0], vec![left_gap, plot_right]);
@@ -1157,7 +1200,7 @@ impl Plot for ScatterPlot {
                 let run = style.to_run(text.len());
                 window
                     .text_system()
-                    .shape_line(text, px(TEXT_SIZE), &[run], None)
+                    .shape_line(text, px(self.font_size), &[run], None)
                     .width
                     .as_f32()
             })
@@ -1207,7 +1250,9 @@ impl Plot for ScatterPlot {
                     n if n == steps => TextAlign::Right,
                     _ => TextAlign::Center,
                 };
-                AxisText::new(label, px(tick), cx.theme().muted_foreground).align(align)
+                AxisText::new(label, px(tick), cx.theme().muted_foreground)
+                    .font_size(px(self.font_size))
+                    .align(align)
             });
         PlotAxis::new()
             .stroke(cx.theme().border)
@@ -1222,6 +1267,7 @@ impl Plot for ScatterPlot {
                 .zip(self.y_tick_labels.iter().cloned())
                 .map(|(&tick, label)| {
                     AxisText::new(label, px(tick), cx.theme().muted_foreground)
+                        .font_size(px(self.font_size))
                         .align(TextAlign::Right)
                 });
         PlotAxis::new()
@@ -1376,12 +1422,12 @@ fn scatter_axis_tick_labels(min: f64, max: f64, steps: usize, ascending: bool) -
         .collect()
 }
 
-/// Conservative width estimate for Y-axis tick labels at `TEXT_SIZE` before
+/// Conservative width estimate for Y-axis tick labels at `font_size` before
 /// `paint` measures exact font metrics.
-fn estimate_axis_labels_width(labels: &[String]) -> f32 {
+fn estimate_axis_labels_width(labels: &[String], font_size: f32) -> f32 {
     labels
         .iter()
-        .map(|label| label.chars().count() as f32 * (TEXT_SIZE * 0.62))
+        .map(|label| label.chars().count() as f32 * (font_size * 0.62))
         .fold(0.0_f32, f32::max)
 }
 
@@ -1395,24 +1441,37 @@ fn scatter_left_gap_from_width(max_label_width: f32, total_width: Option<f32>) -
     }
 }
 
-/// Left-aligned Y-axis gutter paired with `LineChart` and `BarChart`.
-fn y_axis_gutter(y_min: f64, y_max: f64, cx: &App) -> impl IntoElement {
+/// Y-axis gutter paired with `LineChart` and `BarChart`. Its width and
+/// bottom space follow the label font size, so larger labels do not clip
+/// and the lowest label stays level with the X axis.
+fn y_axis_gutter(y_min: f64, y_max: f64, font_size: Pixels, cx: &App) -> impl IntoElement {
     let ticks = y_axis_tick_labels(y_min, y_max);
+    let font_size = font_size.as_f32();
     v_flex()
+        .id("result-chart-y-axis")
+        .test_support()
         .h_full()
-        .w_12()
+        .w(px(y_axis_gutter_width(&ticks, font_size)))
         .flex_shrink_0()
-        .pb(px(AXIS_GAP))
+        .pb(px(x_axis_gap(font_size)))
         .pt(px(4.))
         .justify_between()
         .items_end()
-        .children(ticks.into_iter().map(|label| {
+        .children(ticks.into_iter().map(move |label| {
             div()
-                .text_size(px(TEXT_SIZE))
+                .text_size(px(font_size))
                 .whitespace_nowrap()
                 .text_color(cx.theme().muted_foreground)
                 .child(label)
         }))
+}
+
+/// Width of the Y-axis gutter: the estimated width of the widest tick label,
+/// and not less than 48 px at the default 10 px labels.
+fn y_axis_gutter_width(ticks: &[String], font_size: f32) -> f32 {
+    estimate_axis_labels_width(ticks, font_size)
+        .ceil()
+        .max(font_size * 4.8)
 }
 
 /// Overflow-safe linear interpolation between `a` (`t = 0`) and `b` (`t = 1`).
@@ -1447,9 +1506,10 @@ mod tests {
     use super::{
         SCATTER_LEFT_GAP, bar_value_domain, estimate_axis_labels_width, lerp_finite,
         normalize_domain, remap_column, scatter_axis_tick_labels, scatter_left_gap_from_width,
-        y_axis_tick_labels,
+        y_axis_gutter_width, y_axis_tick_labels,
     };
     use crate::model::Column;
+    use gpui_kit::component::plot::{X_LABEL_GAP, label::TEXT_SIZE, x_axis_gap};
 
     fn col(name: &str, data_type: &str) -> Column {
         Column {
@@ -1534,14 +1594,14 @@ mod tests {
         // Long epoch-second Y labels expand the scatter left gap past the 46px
         // compact default so leading digits are never clipped; short labels stay at 46px.
         let epoch_gap =
-            scatter_left_gap_from_width(estimate_axis_labels_width(&epochs), Some(800.));
+            scatter_left_gap_from_width(estimate_axis_labels_width(&epochs, TEXT_SIZE), Some(800.));
         assert!(
             epoch_gap > 75.0,
             "expected wider gap for epoch labels, got {epoch_gap}"
         );
         let short = scatter_axis_tick_labels(0.0, 100.0, 4, false);
         assert_eq!(
-            scatter_left_gap_from_width(estimate_axis_labels_width(&short), Some(800.)),
+            scatter_left_gap_from_width(estimate_axis_labels_width(&short, TEXT_SIZE), Some(800.)),
             SCATTER_LEFT_GAP
         );
 
@@ -1555,6 +1615,23 @@ mod tests {
             5,
             "expected 5 distinct microsecond ticks, got: {micros:?}"
         );
+    }
+
+    #[test]
+    fn axis_space_follows_the_label_font_size() {
+        // The band below the X axis holds the gap above the labels and the
+        // labels, at every size, and is not less than the vendor default.
+        for size in [TEXT_SIZE, 12., 16., 24., 32.] {
+            assert!(x_axis_gap(size) >= X_LABEL_GAP + size);
+            assert!(x_axis_gap(size) >= gpui_kit::component::plot::AXIS_GAP);
+        }
+        assert!(x_axis_gap(16.) > x_axis_gap(12.));
+
+        let ticks = y_axis_tick_labels(0.0, 1_000_000.0);
+        assert_eq!(y_axis_gutter_width(&["1".into()], TEXT_SIZE), 48.);
+        assert!(y_axis_gutter_width(&ticks, 20.) > y_axis_gutter_width(&ticks, TEXT_SIZE));
+        let widest = ticks.iter().map(|t| t.chars().count()).max().unwrap() as f32;
+        assert!(y_axis_gutter_width(&ticks, 20.) >= widest * 20. * 0.62);
     }
 
     #[gpui_kit::test]
@@ -1590,7 +1667,7 @@ mod tests {
             null_rows: 0,
             sampled: false,
         };
-        let mut plot = ScatterPlot::new(series, Hsla::black());
+        let mut plot = ScatterPlot::new(series, Hsla::black(), px(10.));
         // Narrow 220 px plot forces `left_gap` clamping (`220 * 0.45 = 99 px`),
         // which is much smaller than the uncapped ~128 px estimate from `new`.
         let bounds = Bounds {

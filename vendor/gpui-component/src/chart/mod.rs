@@ -23,7 +23,7 @@ use crate::{
     ActiveTheme,
     plot::{
         AxisText,
-        label::{TEXT_SIZE, measure_text_width},
+        label::measure_text_width,
         scale::{Scale, ScaleBand, ScalePoint},
     },
 };
@@ -40,6 +40,7 @@ const LABEL_MEASURE_SAMPLE: usize = 64;
 pub(crate) fn max_category_label_width<T, X>(
     data: &[T],
     x_fn: &dyn Fn(&T) -> X,
+    font_size: f32,
     window: &mut Window,
 ) -> f32
 where
@@ -64,7 +65,7 @@ where
         }
         last_ix = ix;
         let text: SharedString = x_fn(&data[ix]).into();
-        widest = widest.max(measure_text_width(&text, px(TEXT_SIZE), window));
+        widest = widest.max(measure_text_width(&text, px(font_size), window));
     }
     widest
 }
@@ -128,6 +129,7 @@ pub(crate) fn build_point_x_labels<T, X>(
     x_fn: &dyn Fn(&T) -> X,
     x_scale: &ScalePoint<X>,
     tick_margin: usize,
+    font_size: f32,
     color: Hsla,
 ) -> Vec<AxisText>
 where
@@ -148,7 +150,9 @@ where
                     _ => TextAlign::Center,
                 };
                 // Call x_fn again to get an owned value for the label text.
-                AxisText::new(x_fn(d).into(), x_tick, color).align(align)
+                AxisText::new(x_fn(d).into(), x_tick, color)
+                    .font_size(px(font_size))
+                    .align(align)
             })
         })
         .collect()

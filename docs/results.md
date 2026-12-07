@@ -116,6 +116,10 @@ chart to see values in a tooltip. When the chart is narrow, **Line**, **Bar**,
 and **Histogram** charts show fewer X-axis labels, so the labels do not
 overlap. The tooltip shows the label of each point or bar.
 
+The axis labels use **IBM Plex Sans** at 10 px by default. To change the font
+or its size, use **Settings… → Appearance → Charts**. Open charts change
+immediately. The space for the X-axis labels increases with the font size.
+
 Each result tab keeps its own chart state. Pinned result tabs keep separate
 charts. When a query runs again in the same result tab, Qrow updates the chart
 from the new rows.
@@ -132,7 +136,8 @@ Limitations:
   most 4,000 points. The summary at the right of the controls bar (or the info
   button at narrow widths) reports sampling, category caps, and skipped `NULL`
   or non-numeric rows.
-- Chart settings stay in memory and do not save to the workspace.
+- The chart type, column, aggregation, and bin choices stay in memory and do
+  not save to the workspace.
 
 ## Browse and copy
 

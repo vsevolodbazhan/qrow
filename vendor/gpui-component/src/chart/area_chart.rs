@@ -198,6 +198,7 @@ where
                 x_fn.as_ref(),
                 &x,
                 self.tick_margin,
+                crate::plot::label::TEXT_SIZE,
                 cx.theme().muted_foreground,
             );
             axis = axis.x(height).x_label(labels);

@@ -513,3 +513,32 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
     app.dispatch(cx, qrow::ui::NextResultTab);
     app.wait_gone(cx, "result-chart-view");
 }
+
+#[gpui_kit::test]
+fn chart_labels_follow_the_chart_font_size_setting(cx: &mut TestAppContext) {
+    let app = demo(cx);
+    app.click(cx, "toggle-chart");
+    app.wait_for(cx, "result-chart-y-axis");
+    let width = |app: &TestApp, cx: &mut TestAppContext| {
+        app.update(cx, |window, _| {
+            f32::from(bounds_of(window, "result-chart-y-axis").size.width)
+        })
+    };
+    let before = width(&app, cx);
+
+    app.dispatch(cx, qrow::ui::OpenSettings);
+    app.fill_labelled(cx, "Search...", "chart");
+    app.wait_for(cx, "setting-chart-font-size");
+    app.step(cx, "setting-chart-font-size", "increment", "11");
+    app.step(cx, "setting-chart-font-size", "increment", "12");
+    app.press(cx, "secondary-w");
+    app.wait_gone(cx, "settings-content");
+
+    // The open chart takes the new size: its Y-axis labels need more room.
+    app.wait_until(
+        cx,
+        "a wider Y axis",
+        Duration::from_secs(10),
+        |window, _| f32::from(bounds_of(window, "result-chart-y-axis").size.width) > before,
+    );
+}

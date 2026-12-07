@@ -249,3 +249,17 @@ with the other GPUI crates as one set.
   histogram bin labels overlapped in narrow panes and the last label was
   clipped at the right edge. The unit tests in `src/chart/mod.rs` check the
   stride and the edge clamp.
+- `src/plot/axis.rs`, `src/plot/mod.rs`, `src/chart/mod.rs`,
+  `src/chart/bar_chart.rs`, `src/chart/line_chart.rs`, and
+  `src/chart/area_chart.rs`: X-axis labels start `X_LABEL_GAP` (6 px) from
+  the axis line on both sides of the line. Before, the labels of a vertical
+  `BarChart` started 2 px from the line and touched it. `PlotAxis` places
+  labels above the line and Y-axis labels with the font size of each
+  `AxisText`, not with `TEXT_SIZE`. `LineChart::label_font_size` and
+  `BarChart::label_font_size` set the size of the category labels of a
+  vertical chart. These charts reserve `x_axis_gap(font_size)` below the plot
+  (the gap, the label, and a 4 px margin, at least `AXIS_GAP`), so the band is
+  20 px at the default 10 px. Horizontal `BarChart` labels, the value axis,
+  `AreaChart`, and `CandlestickChart` keep `TEXT_SIZE` and `AXIS_GAP`. Qrow
+  sets the size from its chart font setting; its `result_chart` unit and UI
+  tests check the band and the label room.

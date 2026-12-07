@@ -633,8 +633,9 @@ impl Qrow {
         let table = result.table.clone();
         let next_open = !result.chart_open;
         if next_open && result.chart.is_none() {
+            let font = self.chart_font();
             let chart =
-                cx.new(|cx| result_chart::ResultChartView::new(result_id, table, window, cx));
+                cx.new(|cx| result_chart::ResultChartView::new(result_id, table, font, window, cx));
             self.tabs[self.active].shown_result_mut().chart = Some(chart);
         } else if let Some(chart) = result.chart.clone() {
             chart.update(cx, |view, cx| view.set_visible(next_open, window, cx));
