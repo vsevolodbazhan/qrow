@@ -557,12 +557,12 @@ history is separate and is also not restored after application restart.
 
 ## Design
 
-The [worker](../src/worker.rs) bounds fetching and storage. The
-[HiveServer2 connector](../src/connector/hive.rs) uses an empty fetch to confirm
+The [worker](../crates/qrow-core/src/worker.rs) bounds fetching and storage. The
+[HiveServer2 connector](../crates/qrow-core/src/connector/hive.rs) uses an empty fetch to confirm
 the end of results. Some servers report `hasMoreRows` incorrectly, so that field
 alone cannot safely determine whether fetching is complete.
 
-[Pagination](../src/pagination.rs) selects a range of downloaded rows. The
+[Pagination](../crates/qrow-core/src/pagination.rs) selects a range of downloaded rows. The
 [results UI](../src/ui/results.rs) owns rendering, selection, scrolling, and
 clipboard behavior. It virtualizes both rows and columns to keep wide result
 sets responsive. Table overlays and scrollbars stay inside the table container.

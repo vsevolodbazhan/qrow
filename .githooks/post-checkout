@@ -1,0 +1,26 @@
+#!/bin/sh
+# Seed a brand-new worktree's Cargo target directory from a warm sibling
+# worktree using copy-on-write cloning (APFS on macOS, reflink on Linux).
+set -eu
+prev="${1:-}"
+branch_checkout="${3:-0}"
+zeros=0000000000000000000000000000000000000000
+
+# Only run on an initial worktree checkout, never on normal branch switches.
+if [ "$prev" != "$zeros" ] || [ "$branch_checkout" != "1" ]; then
+    exit 0
+fi
+if [ -n "${CI:-}" ] || [ -n "${QROW_NO_TARGET_SEED:-}" ] || [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    exit 0
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    exit 0
+fi
+
+repository="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "$repository" ] || [ ! -f "$repository/scripts/qtest/seed.py" ]; then
+    exit 0
+fi
+
+# Best-effort: never fail a Git worktree checkout if seeding cannot run.
+python3 "$repository/scripts/qtest/seed.py" --quiet || true

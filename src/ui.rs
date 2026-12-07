@@ -13,6 +13,7 @@ mod dbt_details;
 mod demo;
 mod environment;
 mod export_dialog;
+pub use export_dialog::ExportJobs;
 mod format_sql;
 mod log_row;
 mod motion;
@@ -166,7 +167,7 @@ pub fn init(cx: &mut App) {
     if let Err(error) = cx.text_system().add_fonts(crate::assets::fonts()) {
         eprintln!("Could not load the bundled fonts: {error:#}");
     }
-    cx.set_global(crate::export::Jobs::default());
+    cx.set_global(ExportJobs::default());
     themes::init(cx);
     // Wide result sets need a persistent, discoverable horizontal scrollbar.
     Theme::set_scrollbar_mode(gpui_kit::component::scroll::ScrollbarMode::Always, cx);
@@ -1812,7 +1813,7 @@ impl Qrow {
         }
         self.finished = true;
         self.flush_window_bounds(true, cx);
-        cx.global::<crate::export::Jobs>().cancel();
+        cx.global::<ExportJobs>().cancel();
         self.sign_in_ui.cancel_all();
         self.assistant_state.save_transcripts = None;
         self.save_transcripts(None);
@@ -1866,7 +1867,7 @@ impl Qrow {
         }
         self.catalog.wait_for_shutdown(deadline);
         if !cx
-            .global::<crate::export::Jobs>()
+            .global::<ExportJobs>()
             .cancel_and_wait(Duration::from_secs(2))
         {
             eprintln!("An export destination did not stop before the shutdown deadline");
@@ -1875,7 +1876,7 @@ impl Qrow {
     fn active_work_description(&self, cx: &App) -> Option<&'static str> {
         let assistant = self.assistant_working();
         let query = self.tabs.iter().any(|tab| tab.busy);
-        if cx.global::<crate::export::Jobs>().active_count() > 0 {
+        if cx.global::<ExportJobs>().active_count() > 0 {
             return Some(if assistant || query {
                 "Exports and other work are still running. Quit now to stop them?"
             } else {
@@ -1942,7 +1943,7 @@ impl Qrow {
                                     let _ = quit_anyway.update(cx, |this, cx| {
                                         this.quit_warning_open = false;
                                         this.quit_work_confirmed = true;
-                                        cx.global::<crate::export::Jobs>().cancel();
+                                        cx.global::<ExportJobs>().cancel();
                                         this.request_quit(window, cx);
                                     });
                                 }),

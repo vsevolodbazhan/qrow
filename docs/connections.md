@@ -1418,51 +1418,51 @@ can leave a healthy session available for the next query.
 
 ## Design
 
-The [worker](../src/worker.rs) owns session work for each tab. Credential access
+The [worker](../crates/qrow-core/src/worker.rs) owns session work for each tab. Credential access
 and network calls run on background threads. The
-[HiveServer2 connector](../src/connector/hive.rs) sends profile parameters when
+[HiveServer2 connector](../crates/qrow-core/src/connector/hive.rs) sends profile parameters when
 opening a session, then selects the initial database.
-The [Postgres connector](../src/connector/postgres.rs) opens the specified
+The [Postgres connector](../crates/qrow-core/src/connector/postgres.rs) opens the specified
 database, then applies the session settings.
 
-[Idle maintenance](../src/worker/lifecycle.rs) waits for a command or the next
+[Idle maintenance](../crates/qrow-core/src/worker/lifecycle.rs) waits for a command or the next
 session deadline. A lifecycle update wakes the worker so it can recalculate the
 next deadline. It does not require continuous UI polling. The keep-alive uses a
 separate operation in the same session so it can preserve the result cursor.
 
-The [catalog worker](../src/catalog/worker.rs) of each connection owns its
+The [catalog worker](../crates/qrow-core/src/catalog/worker.rs) of each connection owns its
 schema copy. It loads the copy from disk, runs the queued refreshes in one
 session, and saves the copy after each refresh. Qrow sends names to the server
 as given. HiveServer2 reads `_` in a name as a pattern, so the worker removes
 the rows of other names. Refresh requests that wait are merged: a schema
 refresh includes the refreshes of its tables.
 
-The [dbt worker](../src/dbt/worker.rs) keeps one index for each manifest. It
+The [dbt worker](../crates/qrow-core/src/dbt/worker.rs) keeps one index for each manifest. It
 parses one manifest at a time in the background, with typed structures that
 skip the parts that Qrow does not use, like macros. The index keeps the
 position of each SQL text in the manifest, not the SQL. For automatic refresh,
 the worker watches the folder of the manifest with FSEvents, because dbt can
 replace the file, and it does not poll. See the
-[parser](../src/dbt/manifest.rs) and the [saved form](../src/dbt/saved.rs).
+[parser](../crates/qrow-core/src/dbt/manifest.rs) and the [saved form](../crates/qrow-core/src/dbt/saved.rs).
 
-[Credential storage](../src/storage.rs) uses the service identifier
+[Credential storage](../crates/qrow-core/src/storage.rs) uses the service identifier
 `io.qrow.connection`, keyed by profile UUID. Keeping that identifier stable
 preserves access to existing passwords. Direct OpenID Connect tokens use the separate
 service `io.qrow.sign-in`, keyed by sign-in UUID. Each record holds the
 issuer, client, subject, and token requirements of its tokens.
 
-The [direct OpenID Connect service](../src/oidc/service.rs) is shared by all tabs. It runs
+The [direct OpenID Connect service](../crates/qrow-core/src/oidc/service.rs) is shared by all tabs. It runs
 one refresh at a time for each sign-in, and discards a result that arrives
-after a sign-out or removal. The [browser flow](../src/oidc/flow.rs) uses
+after a sign-out or removal. The [browser flow](../crates/qrow-core/src/oidc/flow.rs) uses
 discovery, PKCE with `S256`, a new `state` and `nonce` for each attempt, and a
 callback listener bound to `127.0.0.1` that closes after the attempt. The
-[ID token check](../src/oidc/jwt.rs) verifies the signature (RS256, PS256, or
+[ID token check](../crates/qrow-core/src/oidc/jwt.rs) verifies the signature (RS256, PS256, or
 ES256), issuer, audience, expiry, and nonce. The worker asks for credentials
 before each new session.
 
-The [external authentication service](../src/external_auth.rs) shares in-memory
+The [external authentication service](../crates/qrow-core/src/external_auth.rs) shares in-memory
 tokens and authentication work for Trino connections. The
-[Trino challenge adapter](../src/connector/trino/external.rs) follows the
+[Trino challenge adapter](../crates/qrow-core/src/connector/trino/external.rs) follows the
 [upstream Trino client protocol](https://github.com/trinodb/trino/tree/483/client/trino-client/src/main/java/io/trino/client/auth/external).
 
 ## Windows credentials

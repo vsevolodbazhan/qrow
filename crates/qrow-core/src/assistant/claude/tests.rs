@@ -14,7 +14,7 @@ impl Fixture {
         let script = directory.path().join("fake-claude.py");
         std::fs::write(
             &script,
-            include_str!("../../../tests/desktop/fake-claude.py"),
+            include_str!("../../../../../tests/desktop/fake-claude.py"),
         )
         .unwrap();
         let state = directory.path().join("state");

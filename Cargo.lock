@@ -5558,19 +5558,58 @@ dependencies = [
  "anyhow",
  "async-channel",
  "base64",
+ "csv",
+ "embed-resource",
+ "form_urlencoded",
+ "futures-util",
+ "gpui-kit",
+ "httparse",
+ "lsp-types",
+ "lz4_flex",
+ "minisign",
+ "parquet",
+ "proptest",
+ "qrow-core",
+ "qrow-test-support",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thrift",
+ "tokio",
+ "tokio-postgres",
+ "tree-sitter-sequel",
+ "unicode-segmentation",
+ "unicode-width",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "qrow-build-info"
+version = "0.7.0"
+
+[[package]]
+name = "qrow-core"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64",
  "chrono",
  "chrono-tz",
  "csv",
- "embed-resource",
  "flate2",
  "form_urlencoded",
  "fs2",
  "futures-lite",
  "futures-util",
- "gpui-kit",
  "httparse",
  "keyring",
- "lsp-types",
  "lz4_flex",
  "minisign",
  "minisign-verify",
@@ -5600,17 +5639,12 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
- "tree-sitter-sequel",
  "unicode-segmentation",
  "unicode-width",
  "url",
  "uuid",
  "zeroize",
 ]
-
-[[package]]
-name = "qrow-build-info"
-version = "0.7.0"
 
 [[package]]
 name = "qrow-test-support"
