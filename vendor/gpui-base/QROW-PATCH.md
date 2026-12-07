@@ -195,3 +195,11 @@ as one unit.
   messages as inline reference chips. The test
   `inline_text_plugin_splits_plain_text_but_skips_code_spans` in
   `src/text/format/markdown.rs` checks the parser hook.
+- `src/text/inline.rs`: a triple click selects the whole text run also when
+  the pointer is past the end of a wrapped line, where the layout has no
+  character under it. Before, `selection_for_multi_click` needed a character
+  under the pointer for every kind, so a triple click in the empty space after
+  the last line of a wrapped assistant message selected nothing. A double click
+  still needs a character under the pointer. The Qrow UI test
+  `assistant_selection::a_triple_click_after_the_last_line_selects_the_message`
+  checks it.
