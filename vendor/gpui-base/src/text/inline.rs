@@ -1067,13 +1067,16 @@ fn selection_for_multi_click(
         return None;
     }
 
-    let offset = text_layout.index_for_position(pos).ok()?;
-
     match kind {
-        TextViewMultiClickKind::Word => word_range_at(text, offset),
+        // A word needs a character under the pointer.
+        TextViewMultiClickKind::Word => {
+            word_range_at(text, text_layout.index_for_position(pos).ok()?)
+        }
         // Known limitation: a paragraph maps to a single Inline run here. When a
         // paragraph embeds an inline image it is split into multiple Inline runs,
         // so triple-click only selects the run on the clicked side of the image.
+        // The whole run, also from past the end of a wrapped line, where the
+        // layout has no character under the pointer.
         TextViewMultiClickKind::Paragraph | TextViewMultiClickKind::Line => {
             (!text.is_empty()).then_some(0..text.len())
         }
