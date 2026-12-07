@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    LABEL_MIN_GAP, VALUE_END_PAD, build_band_labels, clamp_centered_label_x, fit_label_stride,
+    LABEL_MIN_GAP, VALUE_END_PAD, build_band_labels, value_tick_positions, clamp_centered_label_x, fit_label_stride,
     max_category_label_width, pointer_spring,
 };
 
@@ -402,11 +402,15 @@ where
             (start, length)
         } else {
             let axis_gap = self.axis_gap();
-            let length = bounds.size.height.as_f32() - axis_gap;
+            // The band at the far end holds category labels when it is wider
+            // than the default padding, so it is not part of the bars.
+            let end_pad = self.value_end_padding();
+            let far_band = if end_pad > VALUE_END_PAD { end_pad } else { 0. };
+            let length = (bounds.size.height.as_f32() - axis_gap - far_band).max(0.);
             let start = if matches!(self.alignment, BarAlignment::Top) {
                 axis_gap
             } else {
-                0.
+                far_band
             };
             (start, length)
         }
@@ -952,16 +956,6 @@ fn label_below_zero_line(value: f32, alignment: BarAlignment) -> bool {
     (value < 0.) == (alignment == BarAlignment::Top)
 }
 
-/// Tick positions along the value axis, dividing it into `steps` even intervals.
-///
-/// Runs from `far` (the value domain's maximum) through `baseline` (its minimum)
-/// inclusive, so the result holds `steps + 1` positions and the last one is the
-/// baseline.
-fn value_tick_positions(far: f32, baseline: f32, steps: usize) -> Vec<f32> {
-    (0..=steps)
-        .map(|i| far + (baseline - far) * i as f32 / steps as f32)
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {

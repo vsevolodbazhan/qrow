@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    HOVER_DOT_SIZE, VALUE_END_PAD, build_point_x_labels, fit_label_stride, hover_halo_size,
+    HOVER_DOT_SIZE, VALUE_END_PAD, build_point_x_labels, value_tick_positions, fit_label_stride, hover_halo_size,
     max_category_label_width, pointer_spring,
 };
 
@@ -246,10 +246,13 @@ where
         }
         axis.paint(&bounds, window, cx);
 
-        // Draw grid
+        // Draw grid at the ticks of the value scale, without the line at the
+        // baseline.
         if self.grid {
+            let mut ticks = value_tick_positions(VALUE_END_PAD, height, 4);
+            ticks.pop();
             Grid::new()
-                .y((0..=3).map(|i| height * i as f32 / 4.0).collect())
+                .y(ticks)
                 .stroke(cx.theme().border)
                 .dash_array(&[px(4.), px(2.)])
                 .paint(&bounds, window);

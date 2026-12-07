@@ -265,6 +265,9 @@ with the other GPUI crates as one set.
   `LineChart` or vertical `BarChart`. `BarChart::value_end_padding` returns
   it, or `x_axis_gap` when a bar grows toward the far end, because the label
   of that bar goes there. Before, such labels were painted outside the
-  chart bounds. Qrow sets the size from its chart font setting and aligns
+  chart bounds. That band does not open the tooltip. `value_tick_positions`
+  moved to `src/chart/mod.rs` and is public. `LineChart` draws its grid at
+  these positions, from `VALUE_END_PAD` to the X axis; before, its grid
+  started at the top edge and did not match its value scale. Qrow sets the size from its chart font setting and aligns
   its Y-axis labels with these values; its `result_chart` unit and UI tests
   check the band, the padding, and the label room.

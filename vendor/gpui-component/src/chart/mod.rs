@@ -33,6 +33,17 @@ use crate::{
 /// [`BarChart::value_end_padding`] for when a bar chart reserves more.
 pub const VALUE_END_PAD: f32 = 10.;
 
+/// Tick positions along the value axis, dividing it into `steps` even intervals.
+///
+/// Runs from `far` (the value domain's maximum) through `baseline` (its minimum)
+/// inclusive, so the result holds `steps + 1` positions and the last one is the
+/// baseline.
+pub fn value_tick_positions(far: f32, baseline: f32, steps: usize) -> Vec<f32> {
+    (0..=steps)
+        .map(|i| far + (baseline - far) * i as f32 / steps as f32)
+        .collect()
+}
+
 /// The smallest horizontal space between two adjacent category labels.
 pub(crate) const LABEL_MIN_GAP: f32 = 8.;
 

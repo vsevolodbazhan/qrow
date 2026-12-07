@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::component::{
     ActiveTheme as _, FocusableExt as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    chart::{BarChart, LineChart, VALUE_END_PAD},
+    chart::{BarChart, LineChart, VALUE_END_PAD, value_tick_positions},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
     plot::{
@@ -1491,10 +1491,11 @@ struct YAxisLabels {
 }
 
 impl YAxisLabels {
-    /// The Y position of each tick, from the highest value down.
-    fn ticks(&self, height: f32) -> [f32; 5] {
+    /// The Y position of each tick, from the highest value down. These are
+    /// the grid lines of the chart.
+    fn ticks(&self, height: f32) -> Vec<f32> {
         let bottom = (height - x_axis_gap(self.font_size)).max(self.end_pad);
-        std::array::from_fn(|i| self.end_pad + (bottom - self.end_pad) * i as f32 / 4.)
+        value_tick_positions(self.end_pad, bottom, 4)
     }
 }
 
@@ -1523,21 +1524,19 @@ impl Plot for YAxisLabels {
     }
 }
 
-/// Show every label, every second label, or only the first and the last, so
-/// that labels `font_size` high at ticks `step` apart do not overlap.
+/// Show every label, every second label, only the first and the last, or
+/// only the first, so that labels `font_size` high at ticks `step` apart do
+/// not overlap.
 fn y_label_stride(step: f32, font_size: f32) -> usize {
     let needed = font_size + TEXT_GAP * 2.;
-    if step >= needed {
-        1
-    } else if step * 2. >= needed {
-        2
-    } else {
-        4
-    }
+    [1, 2, 4]
+        .into_iter()
+        .find(|&stride| step * stride as f32 >= needed)
+        .unwrap_or(5)
 }
 
 /// The stride of the scatter X-axis labels: show every label, every second
-/// label, or only the first and the last, so that adjacent labels keep
+/// label, only the first and the last, or only the first, so that labels keep
 /// `LABEL_GAP` between them. The first label starts at its tick, the last
 /// ends at its tick, and the others are centered on their ticks.
 fn scatter_x_label_stride(ticks: &[f32], widths: &[f32]) -> usize {
@@ -1553,7 +1552,10 @@ fn scatter_x_label_stride(ticks: &[f32], widths: &[f32]) -> usize {
         kept.windows(2)
             .all(|pair| span(pair[0]).1 + LABEL_GAP <= span(pair[1]).0)
     };
-    [1, 2].into_iter().find(|&s| fits(s)).unwrap_or(last.max(1))
+    [1, 2, last.max(1)]
+        .into_iter()
+        .find(|&s| fits(s))
+        .unwrap_or(last + 1)
 }
 
 /// Width of the Y-axis gutter: the estimated width of the widest tick label,
@@ -1727,7 +1729,7 @@ mod tests {
 
     #[test]
     fn y_axis_labels_sit_on_the_chart_ticks() {
-        use gpui_kit::component::chart::VALUE_END_PAD;
+        use gpui_kit::component::chart::{VALUE_END_PAD, value_tick_positions};
         for font_size in [TEXT_SIZE, 16., 32.] {
             let labels = YAxisLabels {
                 labels: y_axis_tick_labels(0.0, 100.0),
@@ -1735,6 +1737,10 @@ mod tests {
                 end_pad: VALUE_END_PAD,
             };
             let ticks = labels.ticks(300.);
+            assert_eq!(
+                ticks,
+                value_tick_positions(VALUE_END_PAD, 300. - x_axis_gap(font_size), 4)
+            );
             // The highest tick is at the far end of the chart's value scale and
             // the lowest is on the X axis, as in `LineChart` and `BarChart`.
             assert_eq!(ticks[0], VALUE_END_PAD);
@@ -1749,6 +1755,10 @@ mod tests {
         assert_eq!(y_label_stride(40., 32.), 1);
         assert_eq!(y_label_stride(20., 32.), 2);
         assert_eq!(y_label_stride(10., 32.), 4);
+        // When even the first and the last labels overlap, only one shows.
+        assert_eq!(y_label_stride(4.5, 32.), 5);
+        let kept = (0..5).filter(|i| i % y_label_stride(4.5, 32.) == 0).count();
+        assert_eq!(kept, 1);
     }
 
     #[test]
@@ -1757,6 +1767,9 @@ mod tests {
         assert_eq!(scatter_x_label_stride(&ticks, &[60.; 5]), 1);
         assert_eq!(scatter_x_label_stride(&ticks, &[140.; 5]), 2);
         assert_eq!(scatter_x_label_stride(&ticks, &[290.; 5]), 4);
+        // Two labels wider than half the axis cannot both show.
+        let short = [0., 75., 150., 225., 300.];
+        assert_eq!(scatter_x_label_stride(&short, &[180.; 5]), 5);
     }
 
     #[test]
@@ -1775,6 +1788,37 @@ mod tests {
         // keeps the gap and the label above the plot.
         assert_eq!(chart(&[-1., -2.], 32.), x_axis_gap(32.));
         assert!(chart(&[-1., 2.], TEXT_SIZE) >= X_LABEL_GAP + TEXT_SIZE);
+    }
+
+    #[gpui_kit::test]
+    fn negative_bar_labels_do_not_open_the_tooltip(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::chart::BarChart;
+        use gpui_kit::component::plot::Plot as _;
+        use gpui_kit::{Bounds, point, size};
+
+        let chart = BarChart::new(vec![-5.0_f64])
+            .band(|v| format!("{v}"))
+            .value(|v| *v)
+            .label_font_size(px(32.));
+        let bounds = Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(600.), px(300.)),
+        };
+        let pad = chart.value_end_padding();
+        cx.update(|cx| {
+            // The category label of the bar is in the band above the zero line.
+            assert!(
+                chart
+                    .tooltip_state(point(px(300.), px(pad / 2.)), bounds, cx)
+                    .is_none()
+            );
+            // The bar itself opens the tooltip.
+            assert!(
+                chart
+                    .tooltip_state(point(px(300.), px(pad + 40.)), bounds, cx)
+                    .is_some()
+            );
+        });
     }
 
     #[gpui_kit::test]
