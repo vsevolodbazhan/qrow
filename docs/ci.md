@@ -184,9 +184,12 @@ The local cache actions store only Cargo's pruned `target/` directory. They
 keep external crates, vendored crates under `vendor/`, `qrow-thrift`, and
 `qrow-test-support`, and drop final binaries, test executables, incremental
 state, and per-commit crates (`qrow`, `qrow-core`, `qrow-build-info`). On
-restore, the cache script aligns file timestamps only for byte-identical files
-in `vendor/`, `crates/qrow-thrift`, and `crates/qrow-test-support`, and pushes
-changed files newer than cached timestamps. The cache key separates the Rust
+restore, the cache script restores any registry crate directory watched by a
+cached local build script (such as `gpui-kit-assets`), aligns file and
+directory timestamps only for byte-identical files in `vendor/`,
+`crates/qrow-thrift`, and `crates/qrow-test-support`, pushes changed files
+newer than all cached target timestamps, and invalidates fingerprints of any
+changed local crate. The cache key separates the Rust
 toolchain hash from the manifest, lockfile, and `vendor/` hash, so `Cargo.toml`
 or `Cargo.lock` changes restore the previous toolchain cache instead of
 compiling from the start.

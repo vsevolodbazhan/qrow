@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
 """Key, prune, and mtime-align CI Rust build caches.
 
-This cache stores only Cargo's cleaned `target/` directory, keeping external
+This cache stores Cargo's cleaned `target/` directory, keeping external
 dependencies, vendored crates under `vendor/`, `qrow-thrift`, and
 `qrow-test-support` while dropping final binaries, test executables,
 incremental state, and crates that change on every commit (`qrow`,
 `qrow-core`, `qrow-build-info`).
 
 On save, `prune` writes `target/.qrow-cache-mtimes.json` with `(sha256,
-mtime_ns)` for every file in the cached local directories (`vendor/`,
-`crates/qrow-thrift/`, `crates/qrow-test-support/`). On restore,
-`restore-mtimes` restores the recorded `mtime_ns` only for byte-identical files
-and pushes differing or newly added files strictly newer than the recorded
-timestamps so Cargo always recompiles changed inputs even across runner clock
-skew.
+mtime_ns)` for every file (and directory mtimes) in the cached local
+directories (`vendor/`, `crates/qrow-thrift/`, `crates/qrow-test-support/`),
+plus the maximum mtime across `target/` fingerprints/artifacts. It also
+snapshots any crates.io registry package directory watched via
+`cargo:rerun-if-changed=` by a cached local crate's build script (for example
+`gpui-kit-assets` watched by `vendor/gpui-component/build.rs`) into
+`target/.qrow-cache-registry-src/`.
+
+On restore, `restore-mtimes` restores watched registry packages into
+`$CARGO_HOME/registry/src/` with their recorded timestamps, aligns local file
+and directory mtimes only for byte-identical files, pushes differing or newly
+added files strictly newer than all cached target/fingerprint timestamps, and
+invalidates fingerprints of any local crate with changed, added, or deleted
+files.
 """
 import argparse
 import hashlib
@@ -26,9 +34,11 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 MTIMES_FILE = ".qrow-cache-mtimes.json"
+REGISTRY_SRC_DIR = ".qrow-cache-registry-src"
 CACHE_PREFIX = "v1-rust"
 
 # Local source trees whose compiled artifacts stay in the CI cache.
@@ -106,6 +116,11 @@ KEEP_DEP_SUFFIXES = (
 
 HASHED_NAME = re.compile(r"^(?:lib)?(?P<stem>.+)-[0-9a-f]{16}(?:\..+)?$")
 FINGERPRINT_NAME = re.compile(r"^(?P<pkg>.+)-[0-9a-f]{16}$")
+RERUN_IF_CHANGED = re.compile(r"^cargo:(?::)?rerun-if-changed=(.+)$")
+
+
+def cargo_home():
+    return Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo")).resolve()
 
 
 def runner_os():
@@ -143,6 +158,37 @@ def iter_tracked_files(root, directories):
                 path = Path(current) / name
                 if path.is_file() and not path.is_symlink():
                     yield path
+
+
+def iter_tracked_dirs(root, directories):
+    for relative in directories:
+        base = root / relative
+        if not base.is_dir():
+            continue
+        for current, dirs, _ in os.walk(base):
+            dirs.sort()
+            dirs[:] = [name for name in dirs if name not in (".git", "target", "__pycache__")]
+            yield Path(current)
+
+
+def local_packages(root):
+    """Map cached local package root relative posix paths to their Cargo package names."""
+    mapping = {}
+    for relative in CACHED_LOCAL_DIRS:
+        base = root / relative
+        if not base.is_dir():
+            continue
+        for manifest in sorted(base.rglob("Cargo.toml")):
+            if any(part in (".git", "target") for part in manifest.parts):
+                continue
+            try:
+                data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            name = data.get("package", {}).get("name")
+            if name:
+                mapping[manifest.parent.relative_to(root).as_posix()] = name
+    return mapping
 
 
 def compute_rustc_hash(root, rust_target=""):
@@ -184,41 +230,267 @@ def cache_keys(shared_key, root=ROOT, keep_profiles=(), rust_target=""):
     return prefix + deps_hash, prefix
 
 
+def _max_mtime_ns(directory):
+    maximum = 0
+    if not directory.is_dir():
+        return maximum
+    for current, dirs, files in os.walk(directory):
+        for name in files:
+            path = Path(current) / name
+            try:
+                mtime = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if mtime > maximum:
+                maximum = mtime
+    return maximum
+
+
+def _find_profile_dirs(target_dir):
+    profiles = []
+    if not target_dir.is_dir():
+        return profiles
+
+    def visit(directory):
+        for child in sorted(directory.iterdir()):
+            if child.name in ("CACHEDIR.TAG", MTIMES_FILE, REGISTRY_SRC_DIR):
+                continue
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if _is_profile_dir(child):
+                profiles.append(child)
+            else:
+                visit(child)
+
+    visit(target_dir)
+    return profiles
+
+
+def _snapshot_watched_registry_crates(root, target_dir):
+    """Copy registry crates watched via rerun-if-changed by cached local crates."""
+    snapshot_root = target_dir / REGISTRY_SRC_DIR
+    _rm(snapshot_root)
+    local_names = set(local_packages(root).values())
+    if not local_names:
+        return {}
+    reg_src = cargo_home() / "registry" / "src"
+    if not reg_src.is_dir():
+        return {}
+
+    watched_crates = set()
+    for profile in _find_profile_dirs(target_dir):
+        build_dir = profile / "build"
+        if not build_dir.is_dir():
+            continue
+        for entry in build_dir.iterdir():
+            match = FINGERPRINT_NAME.fullmatch(entry.name)
+            pkg = match["pkg"] if match else entry.name
+            if pkg not in local_names:
+                continue
+            output_file = entry / "output"
+            if not output_file.is_file():
+                continue
+            for line in output_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                hit = RERUN_IF_CHANGED.match(line.strip())
+                if not hit:
+                    continue
+                watched_path = Path(hit.group(1).strip())
+                if not watched_path.is_absolute():
+                    continue
+                try:
+                    rel = watched_path.resolve().relative_to(reg_src)
+                except (OSError, ValueError):
+                    continue
+                if len(rel.parts) >= 2:
+                    watched_crates.add((rel.parts[0], rel.parts[1]))
+
+    recorded = {}
+    for index_name, crate_dir_name in sorted(watched_crates):
+        source = reg_src / index_name / crate_dir_name
+        if not source.is_dir():
+            continue
+        key = f"{index_name}/{crate_dir_name}"
+        dest = snapshot_root / index_name / crate_dir_name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, dest)
+        files = {}
+        dirs = {}
+        for current, subdirs, filenames in os.walk(source):
+            current_path = Path(current)
+            rel_dir = current_path.relative_to(source).as_posix()
+            dirs[rel_dir] = current_path.stat().st_mtime_ns
+            for name in filenames:
+                file_path = current_path / name
+                if file_path.is_file() and not file_path.is_symlink():
+                    files[file_path.relative_to(source).as_posix()] = file_path.stat().st_mtime_ns
+        recorded[key] = {"files": files, "dirs": dirs}
+    return recorded
+
+
+def _restore_watched_registry_crates(target_dir, registry_records):
+    snapshot_root = target_dir / REGISTRY_SRC_DIR
+    if not snapshot_root.is_dir() or not registry_records:
+        return 0
+    reg_src = cargo_home() / "registry" / "src"
+    restored = 0
+    for key, meta in registry_records.items():
+        source = snapshot_root / key
+        if not source.is_dir():
+            continue
+        dest = reg_src / key
+        if dest.exists():
+            _rm(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, dest)
+        for rel_file, mtime_ns in meta.get("files", {}).items():
+            file_path = dest / rel_file
+            if file_path.is_file():
+                os.utime(file_path, ns=(int(mtime_ns), int(mtime_ns)))
+        # Restore directory mtimes bottom-up so child updates do not clobber parent mtimes.
+        dirs = meta.get("dirs", {})
+        for rel_dir in sorted(dirs, key=lambda item: (0 if item == "." else len(Path(item).parts)), reverse=True):
+            dir_path = dest if rel_dir == "." else dest / rel_dir
+            if dir_path.is_dir():
+                mtime_ns = int(dirs[rel_dir])
+                os.utime(dir_path, ns=(mtime_ns, mtime_ns))
+        restored += 1
+    return restored
+
+
+def _invalidate_packages(target_dir, package_names):
+    if not package_names or not target_dir.is_dir():
+        return 0
+    invalidated = 0
+    for profile in _find_profile_dirs(target_dir):
+        for meta_name in (".fingerprint", "build"):
+            meta = profile / meta_name
+            if not meta.is_dir():
+                continue
+            for child in list(meta.iterdir()):
+                match = FINGERPRINT_NAME.fullmatch(child.name)
+                pkg = match["pkg"] if match else child.name
+                if pkg in package_names:
+                    _rm(child)
+                    invalidated += 1
+    return invalidated
+
+
 def record_mtimes(root, target_dir):
     entries = {}
     for path in iter_tracked_files(root, CACHED_LOCAL_DIRS):
         rel = path.relative_to(root).as_posix()
         entries[rel] = [sha256_file(path), path.stat().st_mtime_ns]
+    dirs = {}
+    for path in iter_tracked_dirs(root, CACHED_LOCAL_DIRS):
+        rel = path.relative_to(root).as_posix()
+        dirs[rel] = path.stat().st_mtime_ns
+    registry_records = _snapshot_watched_registry_crates(root, target_dir)
+    target_max = max(time.time_ns(), _max_mtime_ns(target_dir))
     target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / MTIMES_FILE).write_text(
-        json.dumps({"schema": 1, "files": entries}, sort_keys=True, separators=(",", ":")) + "\n",
+        json.dumps(
+            {
+                "schema": 2,
+                "target_max_mtime_ns": target_max,
+                "files": entries,
+                "dirs": dirs,
+                "registry_src": registry_records,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n",
         encoding="utf-8",
     )
     return len(entries)
 
 
+def _owning_package(rel_path, packages):
+    """Return the deepest local package name containing `rel_path`, or None."""
+    best_prefix = ""
+    best_name = None
+    for prefix, name in packages.items():
+        if rel_path == prefix or rel_path.startswith(prefix + "/"):
+            if len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                best_name = name
+    return best_name
+
+
 def restore_mtimes(root, target_dir):
     manifest_path = target_dir / MTIMES_FILE
     if not manifest_path.is_file():
-        return {"aligned": 0, "touched": 0}
+        return {"aligned": 0, "touched": 0, "invalidated": 0, "registry_restored": 0}
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
     recorded = data.get("files", {})
-    max_mtime = max((item[1] for item in recorded.values()), default=0)
-    newer_ns = max(time.time_ns(), max_mtime + 1_000_000_000)
+    recorded_dirs = data.get("dirs", {})
+    registry_restored = _restore_watched_registry_crates(target_dir, data.get("registry_src", {}))
+
+    max_source_mtime = max((int(item[1]) for item in recorded.values()), default=0)
+    ceiling_ns = max(
+        time.time_ns(),
+        int(data.get("target_max_mtime_ns", 0)),
+        _max_mtime_ns(target_dir),
+        max_source_mtime,
+    )
+    # Push changed/new files strictly above every cached fingerprint and target
+    # artifact timestamp so Cargo always recompiles even under runner clock skew.
+    newer_ns = ceiling_ns + 2_000_000_000
+
+    packages = local_packages(root)
+    dirty_packages = set()
+    dirty_dirs = set()
+    seen_files = set()
     aligned = 0
     touched = 0
+
     for path in iter_tracked_files(root, CACHED_LOCAL_DIRS):
         rel = path.relative_to(root).as_posix()
+        seen_files.add(rel)
         entry = recorded.get(rel)
         if entry and sha256_file(path) == entry[0]:
             mtime_ns = int(entry[1])
             os.utime(path, ns=(mtime_ns, mtime_ns))
             aligned += 1
         else:
-            if path.stat().st_mtime_ns <= max_mtime:
-                os.utime(path, ns=(newer_ns, newer_ns))
-                touched += 1
-    return {"aligned": aligned, "touched": touched}
+            os.utime(path, ns=(newer_ns, newer_ns))
+            touched += 1
+            owner = _owning_package(rel, packages)
+            if owner:
+                dirty_packages.add(owner)
+            parent = Path(rel).parent
+            while str(parent) not in ("", "."):
+                dirty_dirs.add(parent.as_posix())
+                parent = parent.parent
+
+    # Any deleted file also dirties its owning package and ancestor directories.
+    for missing in set(recorded) - seen_files:
+        owner = _owning_package(missing, packages)
+        if owner:
+            dirty_packages.add(owner)
+        parent = Path(missing).parent
+        while str(parent) not in ("", "."):
+            dirty_dirs.add(parent.as_posix())
+            parent = parent.parent
+
+    # Restore directory mtimes bottom-up for clean directories so directory-watching
+    # build scripts stay fresh; push dirty directories above ceiling_ns.
+    all_dirs = sorted(iter_tracked_dirs(root, CACHED_LOCAL_DIRS), key=lambda p: len(p.parts), reverse=True)
+    for dir_path in all_dirs:
+        rel_dir = dir_path.relative_to(root).as_posix()
+        if rel_dir in dirty_dirs:
+            os.utime(dir_path, ns=(newer_ns, newer_ns))
+        elif rel_dir in recorded_dirs:
+            mtime_ns = int(recorded_dirs[rel_dir])
+            os.utime(dir_path, ns=(mtime_ns, mtime_ns))
+
+    invalidated = _invalidate_packages(target_dir, dirty_packages)
+    return {
+        "aligned": aligned,
+        "touched": touched,
+        "invalidated": invalidated,
+        "registry_restored": registry_restored,
+    }
 
 
 def _rm(path):
@@ -264,7 +536,7 @@ def _clean_profile_dir(profile_dir):
 
 def _walk_target(directory, keep_profiles, is_root=True):
     for child in list(directory.iterdir()):
-        if is_root and child.name in ("CACHEDIR.TAG", MTIMES_FILE):
+        if is_root and child.name in ("CACHEDIR.TAG", MTIMES_FILE, REGISTRY_SRC_DIR):
             continue
         if is_root and child.name in NON_CARGO_TARGET_ENTRIES:
             _rm(child)
@@ -317,7 +589,12 @@ def main():
     elif args.command == "restore-mtimes":
         target_dir = args.target_dir or (ROOT / "target")
         stats = restore_mtimes(ROOT, target_dir)
-        print(f"Aligned {stats['aligned']} cached local files ({stats['touched']} pushed newer).", file=sys.stderr)
+        print(
+            f"Aligned {stats['aligned']} cached local files "
+            f"({stats['touched']} pushed newer, {stats['invalidated']} fingerprints invalidated, "
+            f"{stats['registry_restored']} watched registry crates restored).",
+            file=sys.stderr,
+        )
     elif args.command == "prune":
         profiles = tuple(args.keep_profiles.split())
         stats = prune(ROOT, args.target_dir, profiles)

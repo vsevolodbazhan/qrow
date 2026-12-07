@@ -237,17 +237,95 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
             out1 = subprocess.run([str(root / "target/debug/qrow")], capture_output=True, text=True, check=True).stdout
             self.assertEqual(out1.strip(), "41")
 
-            # Now modify the vendored crate and even give it an older timestamp (clock skew).
+            # Simulate clock skew where a changed file's mtime falls strictly
+            # between the earlier source mtime and the later Cargo fingerprint
+            # timestamp (Finding 1 regression).
+            fp_mtimes = [
+                path.stat().st_mtime_ns
+                for path in (root / "target/debug/.fingerprint").rglob("*")
+                if path.is_file()
+            ]
+            max_fp_ns = max(fp_mtimes)
+            source_ns = dep_lib.stat().st_mtime_ns
+            between_ns = source_ns + max(1, (max_fp_ns - source_ns) // 2)
+            if between_ns >= max_fp_ns:
+                # Ensure a clear gap between source_ns and max_fp_ns.
+                future_fp = source_ns + 10_000_000_000
+                for path in (root / "target/debug/.fingerprint").rglob("*"):
+                    if path.is_file():
+                        os.utime(path, ns=(future_fp, future_fp))
+                between_ns = source_ns + 5_000_000_000
             dep_lib.write_text("pub fn value() -> u32 { 42 }\n")
-            old_ns = dep_lib.stat().st_mtime_ns - 60_000_000_000
-            os.utime(dep_lib, ns=(old_ns, old_ns))
+            os.utime(dep_lib, ns=(between_ns, between_ns))
             stats2 = rust_cache.restore_mtimes(root, root / "target")
             self.assertEqual(stats2["touched"], 1)
+            self.assertGreaterEqual(stats2["invalidated"], 1)
 
             rebuild2 = subprocess.run(["cargo", "build"], cwd=root, env=env, capture_output=True, text=True, check=True)
             self.assertIn("Compiling dep", rebuild2.stderr)
             out2 = subprocess.run([str(root / "target/debug/qrow")], capture_output=True, text=True, check=True).stdout
             self.assertEqual(out2.strip(), "42")
+
+    def test_cargo_soundness_preserves_watched_local_and_registry_directories(self):
+        if not shutil.which("cargo"):
+            self.skipTest("cargo is required")
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            root = tmp / "proj"
+            cargo_home = tmp / "cargo-home"
+            watched_reg = cargo_home / "registry/src/index.example-00000000/fake-assets-0.1.0/assets/icons"
+            watched_reg.mkdir(parents=True)
+            (watched_reg / "icon.svg").write_text("<svg/>\n")
+            (watched_reg.parents[1] / ".cargo-ok").write_text('{"v":1}')
+
+            (root / "vendor/dep/src").mkdir(parents=True)
+            (root / "vendor/dep/assets").mkdir(parents=True)
+            (root / "vendor/dep/assets/a.txt").write_text("hello\n")
+            (root / "vendor/dep/Cargo.toml").write_text(
+                '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2024"\n'
+            )
+            (root / "vendor/dep/build.rs").write_text(
+                'fn main() {\n'
+                f'    println!("cargo:rerun-if-changed={watched_reg.resolve().as_posix()}");\n'
+                '    println!("cargo:rerun-if-changed=assets");\n'
+                '    println!("cargo:rerun-if-changed=build.rs");\n'
+                '}\n'
+            )
+            (root / "vendor/dep/src/lib.rs").write_text("pub fn value() -> u32 { 7 }\n")
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "qrow"\nversion = "0.1.0"\nedition = "2024"\n'
+                '[dependencies]\ndep = { path = "vendor/dep" }\n'
+            )
+            (root / "src/main.rs").write_text('fn main() { println!("{}", dep::value()); }\n')
+
+            excluded_env = {"RUSTC_WRAPPER", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"}
+            env = {key: value for key, value in os.environ.items() if key not in excluded_env}
+            env["CARGO_HOME"] = str(cargo_home)
+
+            subprocess.run(["cargo", "build"], cwd=root, env=env, capture_output=True, text=True, check=True)
+            old_cargo_home = os.environ.get("CARGO_HOME")
+            os.environ["CARGO_HOME"] = str(cargo_home)
+            try:
+                rust_cache.prune(root, root / "target", keep_profiles=())
+                # Simulate a clean CI runner: wipe CARGO_HOME/registry and set newer checkout mtimes.
+                shutil.rmtree(cargo_home / "registry")
+                future_ns = (root / "vendor/dep/assets/a.txt").stat().st_mtime_ns + 10_000_000_000
+                for p in list((root / "vendor").rglob("*")) + [root / "vendor"]:
+                    os.utime(p, ns=(future_ns, future_ns))
+
+                stats = rust_cache.restore_mtimes(root, root / "target")
+                self.assertEqual(stats["registry_restored"], 1)
+                self.assertTrue((watched_reg / "icon.svg").is_file())
+
+                rebuild = subprocess.run(["cargo", "build"], cwd=root, env=env, capture_output=True, text=True, check=True)
+                self.assertNotIn("Compiling dep", rebuild.stderr)
+                self.assertIn("Compiling qrow", rebuild.stderr)
+            finally:
+                if old_cargo_home is None:
+                    os.environ.pop("CARGO_HOME", None)
+                else:
+                    os.environ["CARGO_HOME"] = old_cargo_home
 
 
 if __name__ == "__main__":
