@@ -635,6 +635,11 @@ fn typed_literals_and_cast_types_have_no_definition() {
         targets("SELECT CAST(x AS INTERVAL YEAR TO MON|TH) FROM avia.fare_rules"),
         []
     );
+    assert_eq!(
+        targets("SELECT CAST(x AS INTERVAL YE|AR) FROM avia.fare_rules"),
+        []
+    );
+    assert_eq!(targets("SELECT x::interval ye|ar FROM avia.fare_rules"), []);
     // Real columns after `SIMILAR TO` or inside `INTERVAL col DAY` still resolve.
     assert_eq!(
         targets("SELECT * FROM avia.fare_rules WHERE name SIMILAR TO mon|th"),

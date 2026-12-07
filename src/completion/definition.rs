@@ -242,17 +242,21 @@ const INTERVAL_UNITS: [&str; 6] = ["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SE
 /// Whether `tokens[first..=last]` is a unit of an SQL `INTERVAL` qualifier,
 /// like `MONTH` in `INTERVAL '1-2' YEAR TO MONTH`, `SECOND` in
 /// `INTERVAL '1 02:03:04' DAY(2) TO SECOND`, or `YEAR` in
-/// `CAST(x AS INTERVAL YEAR TO MONTH)`.
+/// `CAST(x AS INTERVAL YEAR)` / `CAST(x AS INTERVAL YEAR TO MONTH)` /
+/// `x::interval year`.
 fn is_interval_qualifier(tokens: &[Token<'_>], first: usize, last: usize) -> bool {
     if first != last || !tokens[first].is(&INTERVAL_UNITS) {
         return false;
     }
     let next = &tokens[last + 1..];
-    if first
-        .checked_sub(1)
-        .is_some_and(|index| tokens[index].is(&["INTERVAL"]))
-        && next.first().is_some_and(|token| token.is(&["TO"]))
-        && next.get(1).is_some_and(|token| token.is(&INTERVAL_UNITS))
+    if let Some(interval) = first.checked_sub(1)
+        && tokens[interval].is(&["INTERVAL"])
+        && ((next.first().is_some_and(|token| token.is(&["TO"]))
+            && next.get(1).is_some_and(|token| token.is(&INTERVAL_UNITS)))
+            || interval
+                .checked_sub(1)
+                .is_some_and(|index| tokens[index].is(&["AS"]))
+            || after_cast_operator(tokens, interval))
     {
         return true;
     }
