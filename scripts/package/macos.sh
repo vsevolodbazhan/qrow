@@ -72,6 +72,10 @@ PLIST
 codesign --force --deep --sign - "$QROW_BUNDLE"
 codesign --verify --deep --strict "$QROW_BUNDLE"
 ditto -c -k --keepParent "$QROW_BUNDLE" "$QROW_DIST_DIR/Qrow-macos.zip"
+if [ "${QROW_SKIP_DMG:-false}" = true ]; then
+    echo "Built $QROW_BUNDLE and $QROW_DIST_DIR/Qrow-macos.zip for $qrow_architecture (macOS $QROW_MACOS_MINIMUM+)."
+    exit 0
+fi
 QROW_DMG="$QROW_DIST_DIR/Qrow-$QROW_VERSION-$qrow_architecture.dmg"
 uv run --locked python scripts/package/dmg.py build \
     --app "$QROW_BUNDLE" \

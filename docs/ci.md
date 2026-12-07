@@ -28,7 +28,8 @@ It does not wait for macOS builds. After the merge, the `main` run tests all
 six native targets. If a target fails on `main`, fix the change or revert it.
 A release candidate always passes all six native targets before publication,
 because the release workflow runs its own full validation. Full mode adds
-timing stress and measurements; see [Full runs and releases](#full-runs-and-releases).
+UI timing stress. Pushes to `main` also run non-blocking performance probes;
+see [Full runs and releases](#full-runs-and-releases).
 
 The workflow also accepts merge queue runs (`merge_group`). Such a run tests
 all six native targets before the merge, without full mode. GitHub offers a
@@ -101,7 +102,11 @@ suite selections.
 
 The two UI jobs run in parallel. They prepare their own test binaries with
 the same compiler variant, so `common-server-ui` restores the Rust cache of
-`common-headless-ui` and does not save one.
+`common-headless-ui` and does not save one. Both `common-backend` and
+`common-server-ui` pull their pinned Docker images in the background while
+`./qtest prepare` compiles test binaries. Linux application builds install
+only compile libraries and link with `lld`. Linux native test jobs install
+only runtime libraries and isolated X11/D-Bus/keyring tools.
 
 Core coverage uses instrumented binaries. Backend tests use normal core
 binaries. UI tests use the explicit UI test feature on Linux. Performance
@@ -170,20 +175,35 @@ different triple. A build manifest records archive and native asset digests. Eac
 the manifest digest. Logs and per-attempt reports remain separate.
 
 Common evidence, native evidence, and candidates remain available for 14 days.
+Evidence uploads exclude extracted test binaries and large fixture work
+directories (`kyuubi-jars`, `engine-work`, `spark-work`, `spark-executor-logs`,
+`zookeeper`, `classes`, and `.jar` files).
 Prepared transfer artifacts remain for two days. They are artifacts of the
 current workflow run, not caches. Rust caches only speed up compilation.
+The local cache actions store only Cargo's pruned `target/` directory. They
+keep external crates, vendored crates under `vendor/`, `qrow-thrift`, and
+`qrow-test-support`, and drop final binaries, test executables, incremental
+state, and per-commit crates (`qrow`, `qrow-core`, `qrow-build-info`). On
+restore, the cache script aligns file timestamps only for byte-identical files
+in `vendor/`, `crates/qrow-thrift`, and `crates/qrow-test-support`, and pushes
+changed files newer than cached timestamps. The cache key separates the Rust
+toolchain hash from the manifest, lockfile, and `vendor/` hash, so `Cargo.toml`
+or `Cargo.lock` changes restore the previous toolchain cache instead of
+compiling from the start.
 Each cache has one saving job. Only pushes to `main` save caches. Other runs
 restore them. `common-static` compiles nothing
 and has no cache. A separate
 [maintenance workflow](../.github/workflows/maintenance.yml) runs after a
-`main` push run completes, including failed runs. Its `cache-cleanup` job removes replaced caches
-and the caches of shared keys that the workflow no longer uses. The repository
-cache limit is 10 GB. When the caches use more, GitHub removes the least
-recently used caches, and builds compile from the start. To keep all caches
-in this limit, the caches of Linux ARM64 and of both Windows targets keep
-only debug dependencies. Their release builds compile all dependencies, but
-these jobs still end before the macOS ARM64 jobs. The other targets keep
-complete caches, because pull requests and the slowest `main` jobs use them.
+`main` push run completes, including failed runs, and supports manual runs. Its
+`cache-cleanup` job removes replaced caches, legacy `v0-rust` caches, and the
+caches of shared keys that the workflow no longer uses. The repository
+cache limit is 10 GB. When the caches use more, GitHub switches caches to
+read-only mode or removes old caches, and builds compile from the start. To
+keep all caches well inside this limit during a full cache rotation, the caches
+of Linux ARM64 and of both Windows targets keep only release dependencies.
+Their debug tests compile only core crates without GPUI, while caching release
+avoids long cold release builds. The other targets keep complete caches,
+because pull requests and macOS builds use both debug and release dependencies.
 Validation keeps read-only permissions. Cleanup uses trusted default-branch
 code and has permission to delete caches.
 
@@ -195,20 +215,24 @@ full mode. Full mode also repeats the
 three portable UI timing regressions 100 times with the prepared UI binaries.
 A failed repetition fails common validation; no assertion retry hides it.
 
-Full mode records backend transfer measurements on the common Linux host.
-It records UI, server-window, and package measurements on macOS ARM64, the
-measurement baseline host. These probes are report-only. They do not change
-the native functional contract for Intel or Linux. Measurements from `main`
-remain for 90 days in `performance-common-*` and `performance-macos-arm64`.
+Pushes to `main` also run two non-blocking measurement jobs: `perf-backend` on
+Linux x86-64 and `perf-macos-arm64` on macOS ARM64. These jobs restore existing
+Rust caches without saving new ones, do not block `common-required` or
+`ci-required`, and do not run on pull requests or release candidates. Their
+probes are report-only and do not change the native functional contract.
+Measurements from `main` remain for 90 days in `performance-common-*` and
+`performance-macos-arm64`.
 
 Release candidates restore the Rust caches of `main`, like other runs, but do
 not save caches. The scheduled run starts on Sundays at 02:17 UTC and skips
 cache restoration. It proves weekly that a clean checkout builds, and it
 finds new dependency advisories and changed server images. A push to `main`
-cannot replace it in the queue. A manual test run can select `cold-cache`. The release workflow downloads qualified
-candidates. It wraps the macOS app in a DMG, mounts and launches that app, and
-forwards the Linux archives and the Windows installers and portable archives. It does not compile
-the application again.
+cannot replace it in the queue. A manual test run can select `cold-cache`.
+During `build-macos-*`, CI sets `QROW_SKIP_DMG=true` so macOS builds produce
+only the qualified `Qrow-macos.zip` archive. The release workflow downloads
+qualified candidates. It wraps the macOS app in a DMG, mounts and launches that
+app, and forwards the Linux archives and the Windows installers and portable
+archives. It does not compile the application again.
 See [Development](development.md#hooks-and-continuous-integration) for release
 publication and channel details.
 

@@ -1,0 +1,28 @@
+name: Save Rust build cache
+description: Prune Cargo's target/ directory and save the Rust build cache when needed.
+inputs:
+  cache-key:
+    description: Primary cache key computed by rust-cache-restore.
+    required: true
+  cache-hit:
+    description: Whether rust-cache-restore already got an exact hit.
+    required: true
+  save-if:
+    description: Whether this run is allowed to save a cache.
+    required: true
+  keep-profiles:
+    description: Optional space-separated Cargo profile names to keep in target/.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - if: inputs.save-if == 'true' && inputs.cache-hit != 'true' && inputs.cache-key != ''
+      shell: bash
+      env:
+        KEEP_PROFILES: ${{ inputs.keep-profiles }}
+      run: uv run --locked python scripts/ci/rust_cache.py prune --keep-profiles "$KEEP_PROFILES"
+    - if: inputs.save-if == 'true' && inputs.cache-hit != 'true' && inputs.cache-key != ''
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target
+        key: ${{ inputs.cache-key }}
