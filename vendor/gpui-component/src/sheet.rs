@@ -4,7 +4,8 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, DefiniteLength, DismissEvent, Edges,
     EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, ParentElement, Pixels,
-    RenderOnce, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _, px,
+    RenderOnce, SharedString, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 use gpui_base::{ElementExt as _, Sheet as BaseSheet, TextSelectionScopeId, actions::Cancel};
 use schemars::JsonSchema;
@@ -50,9 +51,10 @@ pub struct Sheet {
     footer: Option<AnyElement>,
     style: StyleRefinement,
     children: Vec<AnyElement>,
-    overlay: bool,
+    pub(crate) overlay: bool,
     overlay_closable: bool,
     margin_bottom: Pixels,
+    close_label: Option<SharedString>,
 }
 
 impl Sheet {
@@ -71,6 +73,7 @@ impl Sheet {
             overlay: true,
             overlay_closable: true,
             margin_bottom: px(0.),
+            close_label: None,
             on_close: Rc::new(|_, _, _| {}),
         }
     }
@@ -115,6 +118,12 @@ impl Sheet {
     /// Set whether the sheet should be closable by clicking the overlay, default is `true`.
     pub fn overlay_closable(mut self, overlay_closable: bool) -> Self {
         self.overlay_closable = overlay_closable;
+        self
+    }
+
+    /// Sets the accessibility label and tooltip of the sheet's close button.
+    pub fn close_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.close_label = Some(label.into());
         self
     }
 
@@ -167,12 +176,9 @@ impl RenderOnce for Sheet {
             paddings.bottom = pb.to_pixels(base_size, rem_size);
         }
 
-        let overlay = div()
-            .occlude()
-            .w(size.width)
-            .h(size.height)
-            .bg(overlay_color(self.overlay, cx));
-
+        let close_label = self
+            .close_label
+            .unwrap_or_else(|| SharedString::from("Close"));
         let surface = v_flex()
             .id("sheet-content")
             .test_support()
@@ -221,6 +227,8 @@ impl RenderOnce for Sheet {
                             .small()
                             .ghost()
                             .icon(IconName::Close)
+                            .accessibility_label(close_label.clone())
+                            .tooltip(close_label)
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(Cancel), cx);
                             }),
@@ -263,7 +271,7 @@ impl RenderOnce for Sheet {
             );
         let surface = surface.text_selection_scope(selection_scope);
 
-        BaseSheet::new(cx)
+        let sheet = BaseSheet::new(cx)
             .top(frame_insets.top)
             .left(frame_insets.left)
             .w(size.width)
@@ -273,7 +281,17 @@ impl RenderOnce for Sheet {
             .overlay_closable(self.overlay && self.overlay_closable)
             .request_close(|window, cx| window.close_sheet(cx))
             .on_close(move |event, window, cx| (self.on_close)(event, window, cx))
-            .overlay(overlay)
-            .surface(surface)
+            .surface(surface);
+        if self.overlay {
+            sheet.overlay(
+                div()
+                    .occlude()
+                    .w(size.width)
+                    .h(size.height)
+                    .bg(overlay_color(true, cx)),
+            )
+        } else {
+            sheet
+        }
     }
 }

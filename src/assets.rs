@@ -31,9 +31,10 @@ const STATUS_BAR_ICONS: [&str; 5] = [
 // the icons after `Send`. The status bar uses `Activity`, `Plug`, and
 // `KeyRound`. The Sign-ins sidebar uses `KeyRound`, and the Connections and
 // Sign-ins sidebars use `ClipboardPaste`.
-// The result toolbar uses `FileCode` for Copy query, `Pin`, and
-// `RotateCwSquare` for Transpose result, and the Logs
-// toolbar uses `Trash` for Clear. The Connections search uses `ListFilter`.
+// The result toolbar uses `FileCode` for Copy query, `Pin`,
+// `RotateCwSquare` for Transpose result, and `Eye` for Inspect cell. The Cell
+// Value Inspector uses `TextWrap` for Wrap lines. The Logs toolbar uses `Trash`
+// for Clear. The Connections search uses `ListFilter`.
 // The conversation list toggle uses `List`. The status bar Updates button uses
 // `CircleFadingArrowUp`. The Shortcuts settings page uses `Keyboard` for
 // Find by keys. SQL autocomplete uses `Layers` for CTEs, `SquareFunction` for
@@ -70,6 +71,7 @@ gpui_kit::assets::icon_assets!(
         SquareFunction,
         Code,
         GitBranch,
+        TextWrap,
     ]
 );
 
@@ -218,6 +220,22 @@ mod tests {
             IconName::Code,
             IconName::GitBranch,
         ] {
+            let path = icon.path();
+            let bytes = Assets
+                .load(&path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{path} is missing"));
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
+            assert!(listed.contains(&path), "{path} not listed");
+        }
+    }
+
+    #[test]
+    fn inspector_icons_are_embedded_and_listed() {
+        use gpui_kit::assets::IconName;
+
+        let listed = Assets.list("icons/").unwrap();
+        for icon in [IconName::Eye, IconName::TextWrap] {
             let path = icon.path();
             let bytes = Assets
                 .load(&path)

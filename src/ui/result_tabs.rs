@@ -175,6 +175,7 @@ impl Qrow {
                     }
                     None => tab.panel.user_select(Panel::Output),
                 }
+                this.sync_cell_inspector(cx);
                 cx.notify();
             }))
     }
@@ -255,6 +256,7 @@ impl Qrow {
         }
         result.pinned = !result.pinned;
         self.prepare_spare_result(index, window, cx);
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 
@@ -313,17 +315,18 @@ impl Qrow {
             tab.pending_page = None;
         }
         if tab.results.is_empty() {
-            let table = match self.tabs[index].spare_table.take() {
-                Some(table) => table,
+            let (table, table_observe) = match self.tabs[index].spare_table.take() {
+                Some(pair) => pair,
                 None => self.result_table(self.tabs[index].saved.profile, window, cx),
             };
-            self.tabs[index].add_result(table);
+            self.tabs[index].add_result(table, table_observe);
         }
         let tab = &mut self.tabs[index];
         if tab.active_result == id {
             tab.active_result = tab.results[position.min(tab.results.len() - 1)].id;
         }
         self.prepare_spare_result(index, window, cx);
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 

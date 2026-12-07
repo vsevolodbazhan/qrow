@@ -23,6 +23,9 @@ pub trait WindowExt: Sized {
     /// Return true, if there is an active Sheet.
     fn has_active_sheet(&mut self, cx: &mut App) -> bool;
 
+    /// Return true, if there is an active modal Sheet (one with an overlay).
+    fn has_modal_sheet(&mut self, cx: &mut App) -> bool;
+
     /// Closes the active Sheet.
     fn close_sheet(&mut self, cx: &mut App);
 
@@ -128,6 +131,12 @@ impl WindowExt for Window {
     #[inline]
     fn has_active_sheet(&mut self, cx: &mut App) -> bool {
         Root::read(self, cx).active_sheet.is_some()
+    }
+
+    #[inline]
+    fn has_modal_sheet(&mut self, cx: &mut App) -> bool {
+        let root = Root::read(self, cx);
+        root.active_sheet.is_some() && root.sheet_overlay
     }
 
     #[inline]

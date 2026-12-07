@@ -130,7 +130,8 @@ impl Qrow {
                             .item(
                                 PopupMenuItem::new("Transpose result")
                                     .action(Box::new(TransposeResult)),
-                            );
+                            )
+                            .item(PopupMenuItem::new("Inspect cell").action(Box::new(InspectCell)));
                         let menu = if assistant_enabled {
                             menu.item(
                                 PopupMenuItem::new("Toggle assistant")
@@ -602,6 +603,7 @@ impl Qrow {
         results::set_transposed(&table, transposed, cx);
         self.restore_results(cx);
         self.tabs[self.active].panel.user_select(Panel::Results);
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 
@@ -687,9 +689,14 @@ impl Qrow {
     /// The result toolbar and the result table of the active tab.
     pub(super) fn results_content(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let table = &self.tabs[self.active].shown_result().table;
-        // Without a result set the toolbar has nothing to count, export,
-        // or pin.
-        let has_result = !table.read(cx).delegate().columns.is_empty();
+        // Record the rendered table + selection presence so `on_result_table_changed`
+        // detects selection changes even across tab or pinned-result switches.
+        let (has_result, has_selection) = {
+            let data = table.read(cx).delegate();
+            (!data.columns.is_empty(), data.selection.is_some())
+        };
+        self.last_result_selection
+            .set(Some((table.entity_id(), has_selection)));
         results::selection_boundary(table)
             .size_full()
             .flex()
@@ -1299,6 +1306,27 @@ impl Qrow {
             .on_action(cx.listener(|this, _: &TransposeResult, window, cx| {
                 this.transpose_result(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &InspectCell, window, cx| {
+                this.inspect_selected_cell(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &InspectMenuCell, window, cx| {
+                this.inspect_menu_cell(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
+                    if window.has_active_sheet(cx) && !this.dialog_open() && this.menu.is_none() {
+                        window.close_sheet(cx);
+                        if this.cell_inspector.is_some() {
+                            this.cell_inspector_closed(window, cx);
+                        }
+                        if this.dbt_details.is_some() {
+                            this.dbt_details_closed(window, cx);
+                        }
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| {
                 this.toggle_assistant(window, cx)
             }))

@@ -92,6 +92,13 @@ impl Qrow {
                 )
             }
             "transpose_result" if no_rows() => Unavailable::no_rows("No results to transpose"),
+            "inspect_cell" if no_rows() => Unavailable::no_rows("No cell to inspect"),
+            "inspect_cell" if result.table.read(cx).delegate().selection.is_none() => {
+                Unavailable::new(
+                    "No cell selected",
+                    "Select a cell in the result table first.",
+                )
+            }
             "copy_query" if result.sql.is_none() => Unavailable::new(
                 "No query to copy",
                 "Run a query first. Its result keeps the SQL that ran.",
@@ -337,6 +344,7 @@ impl Qrow {
         if focused {
             self.focus_shown_result(window, cx);
         }
+        self.sync_cell_inspector(cx);
         cx.notify();
     }
 

@@ -13,6 +13,7 @@ mod assistant_tabs;
 mod assistant_threads;
 mod assistant_transcript;
 mod catalog;
+mod cell_inspector;
 mod completion;
 mod composer_motion;
 mod connection_sharing;

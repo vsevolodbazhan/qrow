@@ -202,6 +202,8 @@ pub struct Results {
     /// The result row of the cell that the last right-click hit, or `None`
     /// for a column name of the transposed layout.
     menu_row: Option<usize>,
+    /// The result cell `(row, column)` that the last right-click hit, if any.
+    pub menu_cell: Option<(usize, usize)>,
     pub selection: Option<Selection>,
     drag: Option<Point<Pixels>>,
     drag_hitbox: Option<HitboxId>,
@@ -226,6 +228,7 @@ impl Default for Results {
             numeric: vec![],
             transposed: false,
             menu_row: None,
+            menu_cell: None,
             selection: None,
             drag: None,
             drag_hitbox: None,
@@ -795,6 +798,7 @@ impl Results {
                     let data = state.delegate_mut();
                     // A column name is not a result row.
                     data.menu_row = None;
+                    data.menu_cell = None;
                     if !data.line_selected(r) {
                         data.select_columns(r, false);
                     }
@@ -862,7 +866,9 @@ fn cell_preview(value: &str) -> &str {
 
 /// The data type as the catalog tree shows it: drivers report some types in
 /// uppercase.
-fn display_type(data_type: &str) -> String {
+/// The short type shown next to a column name in the table header and
+/// inspector header.
+pub(super) fn display_type(data_type: &str) -> String {
     data_type.to_lowercase()
 }
 
@@ -1072,12 +1078,18 @@ impl TableDelegate for Results {
                             data.select_rows(row, event.modifiers.shift)
                         }
                         Some((row, column)) => {
+                            data.menu_cell = None;
                             data.select_cell(row, column, event.modifiers.shift);
-                            data.drag = Some(event.position);
-                            if let Some(hitbox) = data.drag_hitbox {
-                                window.capture_pointer(hitbox);
+                            if event.click_count >= 2 && !event.modifiers.shift {
+                                data.drag = None;
+                                window.dispatch_action(Box::new(super::InspectCell), cx);
+                            } else {
+                                data.drag = Some(event.position);
+                                if let Some(hitbox) = data.drag_hitbox {
+                                    window.capture_pointer(hitbox);
+                                }
+                                start_drag(state, window, cx);
                             }
-                            start_drag(state, window, cx);
                         }
                     }
                     window.focus(&state.focus_handle(cx), cx);
@@ -1091,6 +1103,7 @@ impl TableDelegate for Results {
                     if cell.is_none() && data.transposed {
                         // A result column is not a result row.
                         data.menu_row = None;
+                        data.menu_cell = None;
                         if !data.line_selected(r) {
                             data.select_columns(r, false);
                         }
@@ -1103,6 +1116,7 @@ impl TableDelegate for Results {
                         None => data.page().start + r,
                     };
                     data.menu_row = Some(row);
+                    data.menu_cell = cell;
                     // A right-click inside the selection keeps it for the menu.
                     let inside = data.selection.is_some_and(|s| match cell {
                         Some((row, column)) => s.contains(row, column),
@@ -1182,6 +1196,17 @@ impl TableDelegate for Results {
         .map(|format| (format.label(), self.copy_as_options(format)));
         let export_profile = self.export_profile;
         let transposed = self.transposed;
+        let can_inspect = (self.menu_cell.is_some() || self.selection.is_some()) && in_line;
+        let menu = menu.when(can_inspect, |menu| {
+            menu.item(
+                PopupMenuItem::new("Inspect cell…")
+                    .action(Box::new(super::InspectCell))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(super::InspectMenuCell), cx);
+                    }),
+            )
+            .separator()
+        });
         let menu = if let Ok(source) = source {
             let submenu = PopupMenu::build(window, cx, move |menu, _, _| {
                 let menu = menu.when_some(plain_selection, |menu, selection| {
@@ -1390,7 +1415,7 @@ fn start_drag(
                 }
                 if !state.focus_handle(cx).contains_focused(window, cx)
                     || window.has_active_dialog(cx)
-                    || window.has_active_sheet(cx)
+                    || window.has_modal_sheet(cx)
                     || !window.is_window_active()
                 {
                     state.delegate_mut().drag = None;
@@ -1490,7 +1515,7 @@ fn move_focus(
 }
 
 /// Scroll the table so that a result cell is in view.
-fn scroll_to_cell(
+pub(super) fn scroll_to_cell(
     state: &mut TableState<Results>,
     cell: (usize, usize),
     cx: &mut Context<TableState<Results>>,
@@ -1567,8 +1592,9 @@ fn keyboard(table: &Entity<TableState<Results>>) -> Div {
             }
         })
         .capture_action(move |_: &Cancel, window, cx| {
-            // Escape clears a selection; without one, it goes on to the window.
-            if !table_keys(window) {
+            // Escape closes an open side sheet first; otherwise it clears a
+            // cell selection or goes on to the window.
+            if !table_keys(window) || window.has_active_sheet(cx) {
                 return;
             }
             cancel.update(cx, |state, cx| {
@@ -1667,6 +1693,7 @@ pub fn set_transposed(table: &Entity<TableState<Results>>, transposed: bool, cx:
         // The drag task releases the pointer on its next turn.
         data.drag = None;
         data.menu_row = None;
+        data.menu_cell = None;
         let focus = data.selection.map(|selection| selection.focus);
         state
             .horizontal_scroll_handle
