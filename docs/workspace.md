@@ -90,10 +90,11 @@ saved for all workspaces, so the window has no **Done** button. A number that
 you type applies when it is complete. The window has a fixed size. You can
 minimize it, but you cannot zoom it or use it in full screen.
 
-The Appearance page shows the **Interface**, **Conversations**, **Editor**, and
-**Logs** sections. Interface has **Theme**, **Scale**, and **Font Family**.
-Conversations, Editor, and Logs have **Font Family**, **Font Size**, and **Line
-Height**. The interface font applies to controls and results. Editor also has
+The Appearance page shows the **Interface**, **Conversations**, **Editor**,
+**Logs**, and **Charts** sections. Interface has **Theme**, **Scale**, and
+**Font Family**. Conversations, Editor, and Logs have **Font Family**, **Font
+Size**, and **Line Height**. Charts has **Font Family** and **Font Size**. The
+interface font applies to controls and results. Editor also has
 **Tab Size**, the number of spaces for each indent level. The default is 2. The
 Tab key and SQL that Qrow formats for the assistant and **Format** use this
 size. The editor indents with spaces. **Autocomplete** is on by default. When
@@ -150,8 +151,10 @@ full height. Reduced motion removes this fade. See
 
 Editor settings apply to SQL. Logs settings apply to log entries.
 Conversations settings apply to assistant messages. Code in messages keeps
-its code font. Line height is relative to the font size. Scale multiplies the
-Editor, Logs, and Conversations font sizes.
+its code font. Charts settings apply to the axis labels of
+[result charts](results.md#chart-a-result). Line height is relative to the
+font size. Scale multiplies the Editor, Logs, Conversations, and Charts font
+sizes.
 
 Qrow includes two fonts. **IBM Plex Sans** is the default font of the interface
 and of conversations. **JetBrains Mono** is the default font of the editor, the
@@ -225,10 +228,10 @@ Ctrl replaces ⌘. To change a shortcut, open **Settings → Shortcuts**. The pa
 commands in groups: Query, Tabs, Results, Result Grid, Editor, Connections,
 Assistant, Dialogs, and Application. Each command has one shortcut or none.
 Some commands do not have a default shortcut, for example **Cancel Query**,
-**Export Results**, **Next Tab**, **Pin Result**, **Refresh Metadata**,
-**Focus Editor**, **New Workspace**, **Manage Workspaces**, **Import
-Workspace**, **Export Workspace**, and **Back Up Workspace**. Give them a
-shortcut on this page.
+**Export Results**, **Toggle Chart**, **Next Tab**, **Pin Result**, **Refresh
+Metadata**, **Focus Editor**, **New Workspace**, **Manage Workspaces**,
+**Import Workspace**, **Export Workspace**, and **Back Up Workspace**. Give them
+a shortcut on this page.
 
 To set a shortcut:
 

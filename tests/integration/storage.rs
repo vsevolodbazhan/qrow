@@ -133,6 +133,8 @@ fn flush_acknowledges_its_snapshot_and_subsequent_edits_are_saved() {
     state.settings.logs_font_family = "Courier".into();
     state.settings.logs_font_size = 15.;
     state.settings.logs_line_height = 1.4;
+    state.settings.chart_font_family = "Helvetica".into();
+    state.settings.chart_font_size = 12.;
     state.settings.assistant_font_family = "Helvetica".into();
     state.settings.assistant_font_size = 17.;
     state.settings.assistant_line_height = 1.5;

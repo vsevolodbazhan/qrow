@@ -4,11 +4,20 @@ use gpui::{
 };
 
 use super::{
-    label::PlotLabel, label::TEXT_GAP, label::TEXT_HEIGHT, label::TEXT_SIZE, label::Text,
-    origin_point,
+    label::PlotLabel, label::TEXT_GAP, label::TEXT_SIZE, label::Text, origin_point,
 };
 
 pub const AXIS_GAP: f32 = 18.;
+
+/// The space between an X-axis line and the near edge of its labels.
+pub const X_LABEL_GAP: f32 = 6.;
+
+/// The height to reserve below a plot for X-axis labels `font_size` pixels
+/// high: the label gap, the label, and a small margin. Never less than
+/// [`AXIS_GAP`].
+pub fn x_axis_gap(font_size: f32) -> f32 {
+    (X_LABEL_GAP + font_size + TEXT_GAP * 2.).max(AXIS_GAP)
+}
 
 /// Which side of an axis line the tick labels render on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -93,8 +102,8 @@ impl PlotAxis {
                 .into_iter()
                 .map(|t| {
                     let y = match side {
-                        AxisLabelSide::End => x + px(TEXT_GAP * 3.),
-                        AxisLabelSide::Start => x - px(TEXT_GAP + TEXT_HEIGHT),
+                        AxisLabelSide::End => x + px(X_LABEL_GAP),
+                        AxisLabelSide::Start => x - px(X_LABEL_GAP) - t.font_size,
                     };
                     Text {
                         text: t.text,
@@ -143,7 +152,7 @@ impl PlotAxis {
                     };
                     Text {
                         text: t.text,
-                        origin: point(x, t.tick - px(TEXT_SIZE / 2.)),
+                        origin: point(x, t.tick - t.font_size / 2.),
                         color: t.color,
                         font_size: t.font_size,
                         font_weight: FontWeight::NORMAL,

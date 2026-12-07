@@ -11,19 +11,23 @@ use num_traits::{Num, ToPrimitive};
 use crate::{
     ActiveTheme,
     plot::{
-        AXIS_GAP, AxisLabelSide, AxisText, Grid, Plot, PlotAxis, PlotLabel,
+        AxisLabelSide, AxisText, Grid, Plot, PlotAxis, PlotLabel, X_LABEL_GAP,
         label::{TEXT_GAP, TEXT_SIZE, Text, measure_text_width},
         scale::{Scale, ScaleBand, ScaleLinear, Sealed},
         shape::{Bar, BarAlignment},
         tooltip::{CrossLine, PlotHover, Tooltip, TooltipState},
+        x_axis_gap,
     },
 };
 
-use super::{build_band_labels, pointer_spring};
+use super::{
+    LABEL_MIN_GAP, VALUE_END_PAD, build_band_labels, value_tick_positions, clamp_centered_label_x, fit_label_stride,
+    max_category_label_width, pointer_spring,
+};
 
 /// Space reserved along the band axis for the value-axis tick labels, in pixels.
 ///
-/// Like [`AXIS_GAP`] this is a fixed budget rather than a measured one: the band
+/// Like [`crate::plot::AXIS_GAP`] this is a fixed budget rather than a measured one: the band
 /// scale is also rebuilt during hit-testing, where no [`Window`] is available to
 /// shape text. Values wider than this (very large numbers) will overflow it.
 const VALUE_AXIS_GAP: f32 = 32.;
@@ -55,6 +59,7 @@ where
     fill_gradient:
         Option<Rc<dyn Fn(&T, RangeInclusive<f32>, &dyn Fn(f32) -> f32) -> [LinearColorStop; 2]>>,
     tick_margin: usize,
+    label_font_size: f32,
     label: Option<Rc<dyn Fn(&T) -> SharedString>>,
     label_axis: bool,
     value_axis: bool,
@@ -86,6 +91,7 @@ where
             fill: None,
             fill_gradient: None,
             tick_margin: 1,
+            label_font_size: TEXT_SIZE,
             label: None,
             label_axis: true,
             value_axis: false,
@@ -208,6 +214,48 @@ where
     pub fn tick_margin(mut self, tick_margin: usize) -> Self {
         self.tick_margin = tick_margin;
         self
+    }
+
+    /// Set the font size of the category labels of a vertical chart. The
+    /// space for the labels grows with it. Default is [`TEXT_SIZE`].
+    pub fn label_font_size(mut self, font_size: impl Into<Pixels>) -> Self {
+        let font_size = font_size.into().as_f32();
+        if font_size.is_finite() && font_size > 0. {
+            self.label_font_size = font_size;
+        }
+        self
+    }
+
+    /// The space between the far end of the value axis of a vertical chart
+    /// and the edge of the chart. It is [`VALUE_END_PAD`], or room for the
+    /// category labels when some bars grow toward the far end (negative bars
+    /// of a bottom-aligned chart), because their labels go there.
+    pub fn value_end_padding(&self) -> f32 {
+        if self.alignment.is_horizontal() || !self.label_axis {
+            return VALUE_END_PAD;
+        }
+        let Some(value_fn) = self.value.as_ref() else {
+            return VALUE_END_PAD;
+        };
+        let far_side_below = self.alignment == BarAlignment::Top;
+        let far_labels = self.data.iter().any(|d| {
+            let value = value_fn(d).to_f32().unwrap_or(0.);
+            label_below_zero_line(value, self.alignment) == far_side_below
+        });
+        if far_labels {
+            x_axis_gap(self.label_font_size).max(VALUE_END_PAD)
+        } else {
+            VALUE_END_PAD
+        }
+    }
+
+    /// The height of the category label band of a vertical chart.
+    fn axis_gap(&self) -> f32 {
+        if self.label_axis {
+            x_axis_gap(self.label_font_size)
+        } else {
+            0.
+        }
     }
 
     pub fn label<S>(mut self, label: impl Fn(&T) -> S + 'static) -> Self
@@ -353,12 +401,16 @@ where
             };
             (start, length)
         } else {
-            let axis_gap = if self.label_axis { AXIS_GAP } else { 0. };
-            let length = bounds.size.height.as_f32() - axis_gap;
+            let axis_gap = self.axis_gap();
+            // The band at the far end holds category labels when it is wider
+            // than the default padding, so it is not part of the bars.
+            let end_pad = self.value_end_padding();
+            let far_band = if end_pad > VALUE_END_PAD { end_pad } else { 0. };
+            let length = (bounds.size.height.as_f32() - axis_gap - far_band).max(0.);
             let start = if matches!(self.alignment, BarAlignment::Top) {
                 axis_gap
             } else {
-                0.
+                far_band
             };
             (start, length)
         }
@@ -404,7 +456,8 @@ where
 
         let total_width = bounds.size.width.as_f32();
         let total_height = bounds.size.height.as_f32();
-        let axis_gap = if self.label_axis { AXIS_GAP } else { 0. };
+        let axis_gap = self.axis_gap();
+        let end_pad = self.value_end_padding();
         let alignment = self.alignment;
         let is_horizontal = alignment.is_horizontal();
 
@@ -433,11 +486,11 @@ where
         let (range, baseline) = match alignment {
             BarAlignment::Bottom => {
                 let baseline = value_dim - axis_gap;
-                (vec![baseline, 10.], baseline)
+                (vec![baseline, end_pad], baseline)
             }
             BarAlignment::Top => {
                 let baseline = axis_gap;
-                (vec![baseline, value_dim - 10.], baseline)
+                (vec![baseline, value_dim - end_pad], baseline)
             }
             BarAlignment::Left => {
                 let baseline = band_gap;
@@ -497,30 +550,60 @@ where
                     // `x_label`, because a chart with negative values needs them
                     // on either side of the zero line: each label goes on the side
                     // its own bar leaves empty.
-                    let labels = self
+                    // Thin the labels so that they do not overlap at the
+                    // current width, and keep the edge labels inside the chart.
+                    let stride = fit_label_stride(
+                        max_category_label_width(
+                            &self.data,
+                            band_fn.as_ref(),
+                            self.label_font_size,
+                            window,
+                        ),
+                        band_scale.step(),
+                        self.tick_margin,
+                    );
+                    let mut labels = Vec::new();
+                    // Right edge of the last kept label. Clamping the edge
+                    // labels can move them toward a neighbour, so a label that
+                    // comes too close to the previous one is skipped.
+                    let mut prev_right = f32::NEG_INFINITY;
+                    for (_, d) in self
                         .data
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| (i + 1) % self.tick_margin == 0)
-                        .filter_map(|(_, d)| {
-                            let band_x = band_scale.tick(&band_fn(d))?;
-                            let value = value_fn(d).to_f32().unwrap_or(0.);
-                            let label_y = if label_below_zero_line(value, alignment) {
-                                zero_pixel + TEXT_GAP
-                            } else {
-                                zero_pixel - TEXT_GAP - TEXT_SIZE
-                            };
-
-                            Some(
-                                Text::new(
-                                    band_fn(d).into(),
-                                    point(px(band_x + band_offset + band_width / 2.), px(label_y)),
-                                    cx.theme().muted_foreground,
-                                )
-                                .align(TextAlign::Center),
+                        .filter(|(i, _)| (i + 1) % stride == 0)
+                    {
+                        let Some(band_x) = band_scale.tick(&band_fn(d)) else {
+                            continue;
+                        };
+                        let value = value_fn(d).to_f32().unwrap_or(0.);
+                        let font_size = self.label_font_size;
+                        let label_y = if label_below_zero_line(value, alignment) {
+                            zero_pixel + X_LABEL_GAP
+                        } else {
+                            zero_pixel - X_LABEL_GAP - font_size
+                        };
+                        let text: SharedString = band_fn(d).into();
+                        let width = measure_text_width(&text, px(font_size), window);
+                        let center = clamp_centered_label_x(
+                            band_x + band_offset + band_width / 2.,
+                            width,
+                            total_width,
+                        );
+                        if center - width / 2. < prev_right + LABEL_MIN_GAP {
+                            continue;
+                        }
+                        prev_right = center + width / 2.;
+                        labels.push(
+                            Text::new(
+                                text,
+                                point(px(center), px(label_y)),
+                                cx.theme().muted_foreground,
                             )
-                        })
-                        .collect();
+                            .font_size(px(font_size))
+                            .align(TextAlign::Center),
+                        );
+                    }
                     PlotLabel::new(labels).paint(&bounds, window, cx);
                 }
                 BarAlignment::Left | BarAlignment::Right => {
@@ -548,8 +631,8 @@ where
 
         // Far edge of the value axis in pixel space (opposite the baseline).
         let far = match alignment {
-            BarAlignment::Bottom => 10.,
-            BarAlignment::Top => value_dim - 10.,
+            BarAlignment::Bottom => end_pad,
+            BarAlignment::Top => value_dim - end_pad,
             BarAlignment::Left => value_dim - value_end_gap,
             BarAlignment::Right => value_end_gap,
         };
@@ -873,16 +956,6 @@ fn label_below_zero_line(value: f32, alignment: BarAlignment) -> bool {
     (value < 0.) == (alignment == BarAlignment::Top)
 }
 
-/// Tick positions along the value axis, dividing it into `steps` even intervals.
-///
-/// Runs from `far` (the value domain's maximum) through `baseline` (its minimum)
-/// inclusive, so the result holds `steps + 1` positions and the last one is the
-/// baseline.
-fn value_tick_positions(far: f32, baseline: f32, steps: usize) -> Vec<f32> {
-    (0..=steps)
-        .map(|i| far + (baseline - far) * i as f32 / steps as f32)
-        .collect()
-}
 
 #[cfg(test)]
 mod tests {

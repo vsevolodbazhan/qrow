@@ -11,14 +11,19 @@ use num_traits::{Num, ToPrimitive};
 use crate::{
     ActiveTheme,
     plot::{
-        AXIS_GAP, Grid, PathCaches, Plot, PlotAxis, StrokeStyle,
+        Grid, PathCaches, Plot, PlotAxis, StrokeStyle,
+        label::TEXT_SIZE,
+        x_axis_gap,
         scale::{Scale, ScaleLinear, ScalePoint, Sealed},
         shape::Line,
         tooltip::{CrossLine, Dot, PlotHover, Tooltip, TooltipState},
     },
 };
 
-use super::{HOVER_DOT_SIZE, build_point_x_labels, hover_halo_size, pointer_spring};
+use super::{
+    HOVER_DOT_SIZE, VALUE_END_PAD, build_point_x_labels, value_tick_positions, fit_label_stride, hover_halo_size,
+    max_category_label_width, pointer_spring,
+};
 
 /// The hover a line chart paints, sampled once per frame in [`Plot::hover`].
 #[derive(Clone, Copy)]
@@ -43,6 +48,7 @@ where
     stroke_style: StrokeStyle,
     dot: bool,
     tick_margin: usize,
+    label_font_size: f32,
     x_axis: bool,
     grid: bool,
     id: Option<ElementId>,
@@ -67,6 +73,7 @@ where
             x: None,
             y: None,
             tick_margin: 1,
+            label_font_size: TEXT_SIZE,
             x_axis: true,
             grid: true,
             id: None,
@@ -130,6 +137,25 @@ where
         self
     }
 
+    /// Set the font size of the X-axis labels. The space below the plot
+    /// grows with it. Default is [`TEXT_SIZE`].
+    pub fn label_font_size(mut self, font_size: impl Into<Pixels>) -> Self {
+        let font_size = font_size.into().as_f32();
+        if font_size.is_finite() && font_size > 0. {
+            self.label_font_size = font_size;
+        }
+        self
+    }
+
+    /// The height of the X-axis label band below the plot.
+    fn axis_gap(&self) -> f32 {
+        if self.x_axis {
+            x_axis_gap(self.label_font_size)
+        } else {
+            0.
+        }
+    }
+
     /// Show or hide the x-axis line and labels.
     ///
     /// Default is true.
@@ -151,19 +177,21 @@ where
         let (x_fn, y_fn) = (self.x.as_ref()?, self.y.as_ref()?);
 
         let width = bounds.size.width.as_f32();
-        let axis_gap = if self.x_axis { AXIS_GAP } else { 0. };
+        let axis_gap = self.axis_gap();
         let height = bounds.size.height.as_f32() - axis_gap;
 
         let x = ScalePoint::new(self.data.iter().map(|v| x_fn(v)).collect(), vec![0., width]);
-        // Y scale, ensure start from 0.
-        let y = ScaleLinear::new(
-            self.data
-                .iter()
-                .map(|v| y_fn(v))
-                .chain(Some(Y::zero()))
-                .collect(),
-            vec![height, 10.],
-        );
+        // Y scale, ensure start from 0 and keep a non-zero span for all-zero series.
+        let mut y_domain: Vec<Y> = self
+            .data
+            .iter()
+            .map(|v| y_fn(v))
+            .chain(Some(Y::zero()))
+            .collect();
+        if y_domain.iter().all(|v| v.is_zero()) {
+            y_domain.push(Y::one());
+        }
+        let y = ScaleLinear::new(y_domain, vec![height, VALUE_END_PAD]);
 
         Some((x, y))
     }
@@ -182,27 +210,49 @@ where
             return;
         };
 
-        let axis_gap = if self.x_axis { AXIS_GAP } else { 0. };
+        let axis_gap = self.axis_gap();
         let height = bounds.size.height.as_f32() - axis_gap;
 
         // Draw X axis
         let mut axis = PlotAxis::new().stroke(cx.theme().border);
         if self.x_axis {
+            // Thin the labels so that they do not overlap at the current width.
+            let spacing = match (self.data.first(), self.data.get(1)) {
+                (Some(a), Some(b)) => match (x.tick(&x_fn(a)), x.tick(&x_fn(b))) {
+                    (Some(ta), Some(tb)) => (tb - ta).abs(),
+                    _ => 0.,
+                },
+                _ => 0.,
+            };
+            let stride = fit_label_stride(
+                max_category_label_width(
+                    &self.data,
+                    x_fn.as_ref(),
+                    self.label_font_size,
+                    window,
+                ),
+                spacing,
+                self.tick_margin,
+            );
             let labels = build_point_x_labels(
                 &self.data,
                 x_fn.as_ref(),
                 &x,
-                self.tick_margin,
+                stride,
+                self.label_font_size,
                 cx.theme().muted_foreground,
             );
             axis = axis.x(height).x_label(labels);
         }
         axis.paint(&bounds, window, cx);
 
-        // Draw grid
+        // Draw grid at the ticks of the value scale, without the line at the
+        // baseline.
         if self.grid {
+            let mut ticks = value_tick_positions(VALUE_END_PAD, height, 4);
+            ticks.pop();
             Grid::new()
-                .y((0..=3).map(|i| height * i as f32 / 4.0).collect())
+                .y(ticks)
                 .stroke(cx.theme().border)
                 .dash_array(&[px(4.), px(2.)])
                 .paint(&bounds, window);
@@ -250,7 +300,7 @@ where
         let (x, y) = self.scales(bounds)?;
 
         // Ignore the x-axis label gutter so hovering the labels doesn't show a tooltip.
-        let axis_gap = if self.x_axis { AXIS_GAP } else { 0. };
+        let axis_gap = self.axis_gap();
         if position.y.as_f32() > bounds.size.height.as_f32() - axis_gap {
             return None;
         }
@@ -314,7 +364,7 @@ where
                 // Confine the crosshair to the plot area so it doesn't cross the x-axis.
                 .cross_line(
                     CrossLine::new(point(dot.x, state.cross_line.y)).height(
-                        bounds.size.height.as_f32() - if self.x_axis { AXIS_GAP } else { 0. },
+                        bounds.size.height.as_f32() - self.axis_gap(),
                     ),
                 )
                 .dots(Some(
