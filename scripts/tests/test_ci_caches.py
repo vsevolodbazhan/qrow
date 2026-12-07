@@ -357,10 +357,22 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
             target = root / "target"
             (target / "debug/build/qrow/0123456789abcdef/out").mkdir(parents=True)
             (target / "debug/build/qrow/0123456789abcdef/out/libqrow.rlib").write_bytes(b"q")
+            (target / "debug/build/dep/fedcba9876543210/fingerprint").mkdir(parents=True)
+            (target / "debug/build/dep/fedcba9876543210/fingerprint/run-build-script-build-script-build").write_text("1")
             (target / "debug/build/dep/fedcba9876543210/run").mkdir(parents=True)
-            (target / "debug/build/dep/fedcba9876543210/run/output").write_text(
+            (target / "debug/build/dep/fedcba9876543210/run/stdout").write_text(
                 f"cargo:rerun-if-changed={watched.resolve().as_posix()}\n"
             )
+            # Build-script binary units must survive pruning.
+            (target / "debug/build/dep/1111111111111111/fingerprint").mkdir(parents=True)
+            (target / "debug/build/dep/1111111111111111/fingerprint/build-script-build-script-build").write_text("1")
+            (target / "debug/build/dep/1111111111111111/out").mkdir(parents=True)
+            (target / "debug/build/dep/1111111111111111/out/build_script_build").write_bytes(b"bin")
+            # Test executable units must be pruned even for cached packages.
+            (target / "debug/build/dep/2222222222222222/fingerprint").mkdir(parents=True)
+            (target / "debug/build/dep/2222222222222222/fingerprint/test-lib-dep").write_text("1")
+            (target / "debug/build/dep/2222222222222222/out").mkdir(parents=True)
+            (target / "debug/build/dep/2222222222222222/out/dep-2222222222222222").write_bytes(b"test")
             # Files inside OUT_DIR (`out/`) must not be read as build-script directives.
             (target / "debug/build/dep/out").mkdir(parents=True)
             (target / "debug/build/dep/out/output").write_text(
@@ -372,7 +384,9 @@ class RustCachePruneAndMtimeTests(unittest.TestCase):
             try:
                 rust_cache.prune(root, target, keep_profiles=())
                 self.assertFalse((target / "debug/build/qrow").exists())
-                self.assertTrue((target / "debug/build/dep").exists())
+                self.assertTrue((target / "debug/build/dep/fedcba9876543210").exists())
+                self.assertTrue((target / "debug/build/dep/1111111111111111/out/build_script_build").exists())
+                self.assertFalse((target / "debug/build/dep/2222222222222222").exists())
 
                 shutil.rmtree(cargo_home / "registry")
                 stats = rust_cache.restore_mtimes(root, target)

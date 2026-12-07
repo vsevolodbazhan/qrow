@@ -275,7 +275,7 @@ def _iter_build_script_outputs(entry):
     for unit in sorted(entry.iterdir()):
         if not unit.is_dir() or unit.name == "out":
             continue
-        for candidate in (unit / "output", unit / "run" / "output"):
+        for candidate in (unit / "run" / "stdout", unit / "run" / "output", unit / "output"):
             if candidate.is_file():
                 yield candidate
 
@@ -525,6 +525,16 @@ def _keep_dep_file(name):
     return True
 
 
+def _is_prunable_build_unit(unit_dir):
+    fingerprint_dir = unit_dir / "fingerprint"
+    if not fingerprint_dir.is_dir():
+        return False
+    names = [item.name for item in fingerprint_dir.iterdir() if item.is_file()]
+    if any(name.startswith(("lib-", "build-script-", "run-build-script-")) for name in names):
+        return False
+    return any(name.startswith(("test-", "bench-", "example-")) for name in names)
+
+
 def _clean_profile_dir(profile_dir):
     keep_subdirs = {"deps", "build", ".fingerprint"}
     for child in list(profile_dir.iterdir()):
@@ -544,6 +554,12 @@ def _clean_profile_dir(profile_dir):
             pkg = match["pkg"] if match else child.name
             if pkg in PRUNED_PACKAGES:
                 _rm(child)
+            elif meta_name == "build" and not match and child.is_dir():
+                for unit in list(child.iterdir()):
+                    if unit.is_dir() and _is_prunable_build_unit(unit):
+                        _rm(unit)
+                if child.exists() and not any(child.iterdir()):
+                    _rm(child)
 
 
 def _walk_target(directory, keep_profiles, is_root=True):
