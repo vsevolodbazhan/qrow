@@ -1,0 +1,43 @@
+name: Restore Rust build cache
+description: Restore Cargo's pruned target/ directory and align cached local crate mtimes.
+inputs:
+  shared-key:
+    description: Logical owner key shared between restoring and saving jobs.
+    required: true
+  keep-profiles:
+    description: Optional space-separated Cargo profile names retained by the saving job.
+    default: ""
+  rust-target:
+    description: Optional Rust target triple when cross-compiling.
+    default: ""
+outputs:
+  cache-hit:
+    description: Whether an exact match for the primary key was restored.
+    value: ${{ steps.restore.outputs.cache-hit }}
+  cache-key:
+    description: Resolved primary cache key for the matching save action.
+    value: ${{ steps.key.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        SHARED_KEY: ${{ inputs.shared-key }}
+        KEEP_PROFILES: ${{ inputs.keep-profiles }}
+        RUST_TARGET: ${{ inputs.rust-target }}
+      run: |
+        uv run --locked python scripts/ci/rust_cache.py key \
+          --shared-key "$SHARED_KEY" \
+          --keep-profiles "$KEEP_PROFILES" \
+          --rust-target "$RUST_TARGET" | tee -a "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.restore-key }}
+    - if: steps.restore.outputs.cache-matched-key != ''
+      shell: bash
+      run: uv run --locked python scripts/ci/rust_cache.py restore-mtimes

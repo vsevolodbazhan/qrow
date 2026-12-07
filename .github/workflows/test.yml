@@ -94,30 +94,39 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: ${{ matrix.job == 'headless-ui' || matrix.job == 'server-ui' }}
+          app-build: ${{ matrix.job == 'headless-ui' || matrix.job == 'server-ui' }}
           static: ${{ matrix.job == 'static' }}
       # The static job compiles nothing. Its cache would only use cache storage.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ matrix.job != 'static' && !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: common-${{ matrix.cache }}
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && matrix.cache == matrix.job }}
       - name: Plan common validation
         env:
           SUITES: ${{ matrix.suites }}
-          COMMON_JOB: ${{ matrix.job }}
-          FULL: ${{ needs.plan.outputs.full }}
         run: |
           read -r -a suites <<< "$SUITES"
           ./qtest plan "${suites[@]}" --target linux-x86_64 --runtime docker --output target/common/plan.json
-          if [ "$COMMON_JOB" = backend ] && [ "$FULL" = true ]; then
-            suites+=(perf-kyuubi perf-postgres perf-trino)
-          fi
-          ./qtest plan "${suites[@]}" --target linux-x86_64 --runtime docker --output target/common/build-plan.json
       - name: Prepare common test binaries once
         if: matrix.prepare
+        env:
+          COMMON_JOB: ${{ matrix.job }}
         run: |
-          ./qtest prepare target/common/build-plan.json --output target/common/builds --install
+          set -euo pipefail
+          prefetch_pid=""
+          if [ "$COMMON_JOB" = backend ] || [ "$COMMON_JOB" = server-ui ]; then
+            python3 scripts/ci/prefetch_docker.py &
+            prefetch_pid=$!
+          fi
+          status=0
+          ./qtest prepare target/common/plan.json --output target/common/builds --install || status=$?
+          if [ -n "$prefetch_pid" ]; then
+            wait "$prefetch_pid" || true
+          fi
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
           cp target/common/builds/manifest.json target/common/build-manifest.json
       - name: Execute common validation
         env:
@@ -131,9 +140,6 @@ jobs:
         run: |
           ./qtest plan ui/timing --target linux-x86_64 --runtime docker --repeat 100 --output target/common/stress-plan.json
           ./qtest execute target/common/stress-plan.json --reuse-builds target/common/builds/manifest.json --output target/common/stress-result.json
-      - name: Record backend transfer measurements
-        if: needs.plan.outputs.full == 'true' && matrix.job == 'backend'
-        run: ./qtest run perf-kyuubi perf-postgres perf-trino --runtime docker --report-only --reuse-builds target/common/builds/manifest.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
         with:
@@ -144,15 +150,28 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() && github.ref == 'refs/heads/main' && (matrix.job == 'backend' || matrix.job == 'performance') }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && matrix.job == 'performance' }}
         with:
           name: performance-common-${{ matrix.job }}
           path: target/qtest/runs/**/perf.json
           retention-days: 90
           if-no-files-found: warn
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ matrix.job != 'static' && !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && matrix.cache == matrix.job }}
 
   common-required:
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
@@ -191,6 +210,7 @@ jobs:
       QROW_E2E_REUSE_MACOS_PACKAGE: "true"
       QROW_MACOS_PACKAGE: target/package/Qrow-macos.zip
       QROW_NATIVE_PREPARED: "true"
+      QROW_SKIP_DMG: "true"
       QROW_WINDOW_OBSERVER: target/native-tools/window-ready
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,13 +219,12 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "false"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: native-macos-arm64
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - env:
           FULL: ${{ needs.plan.outputs.full }}
         run: |
@@ -236,8 +255,21 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
 
   test-macos-arm64:
     name: test-macos-arm64
@@ -256,7 +288,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "true"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -283,15 +314,15 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() && github.ref == 'refs/heads/main' && needs.plan.outputs.full == 'true' }}
-        with:
-          name: performance-macos-arm64
-          path: target/qtest/runs/**/perf.json
-          retention-days: 90
-          if-no-files-found: warn
 
   build-macos-x86-64:
     name: build-macos-x86_64
@@ -304,6 +335,7 @@ jobs:
       QROW_E2E_REUSE_MACOS_PACKAGE: "true"
       QROW_MACOS_PACKAGE: target/package/Qrow-macos.zip
       QROW_NATIVE_PREPARED: "true"
+      QROW_SKIP_DMG: "true"
       QROW_WINDOW_OBSERVER: target/native-tools/window-ready
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,14 +344,14 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "false"
           rust-target: x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: native-macos-x86_64
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          rust-target: x86_64-apple-darwin
       - env:
           FULL: ${{ needs.plan.outputs.full }}
         run: |
@@ -350,8 +382,21 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
 
   test-macos-x86-64:
     name: test-macos-x86_64
@@ -370,7 +415,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "true"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -397,6 +441,13 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
 
@@ -417,13 +468,13 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
+          app-build: "true"
           java: "false"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: native-linux-x86_64
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
       - env:
           FULL: ${{ needs.plan.outputs.full }}
         run: |
@@ -454,8 +505,21 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
 
   test-linux-x86-64:
     name: test-linux-x86_64
@@ -473,7 +537,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
+          app-runtime: "true"
           java: "false"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -500,6 +564,13 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
 
@@ -521,13 +592,15 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "false"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # Only the release dependencies of this target go into its Rust cache. See
+      # RELEASE_ONLY_CACHE_TARGETS in scripts/ci/platforms.py.
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: native-windows-x86_64
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          keep-profiles: release
       - env:
           FULL: ${{ needs.plan.outputs.full }}
         shell: bash
@@ -561,15 +634,22 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
-      # Only the debug dependencies of this target go into its Rust cache. See
-      # DEBUG_CACHE_TARGETS in scripts/ci/platforms.py.
-      - name: Keep release dependencies out of the Rust cache
-        if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-        shell: bash
-        run: rm -rf target/release target/*/release
-
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          keep-profiles: release
 
   test-windows-x86-64:
     name: test-windows-x86_64
@@ -588,7 +668,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "false"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -616,6 +695,13 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
 
@@ -637,13 +723,15 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "false"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # Only the release dependencies of this target go into its Rust cache. See
+      # RELEASE_ONLY_CACHE_TARGETS in scripts/ci/platforms.py.
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: native-windows-arm64
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          keep-profiles: release
       - env:
           FULL: ${{ needs.plan.outputs.full }}
         shell: bash
@@ -677,15 +765,22 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
-      # Only the debug dependencies of this target go into its Rust cache. See
-      # DEBUG_CACHE_TARGETS in scripts/ci/platforms.py.
-      - name: Keep release dependencies out of the Rust cache
-        if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-        shell: bash
-        run: rm -rf target/release target/*/release
-
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          keep-profiles: release
 
   test-windows-arm64:
     name: test-windows-arm64
@@ -704,7 +799,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
           java: "false"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -732,6 +826,13 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
 
@@ -752,13 +853,16 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
+          app-build: "true"
           java: "false"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      # Only the release dependencies of this target go into its Rust cache. See
+      # RELEASE_ONLY_CACHE_TARGETS in scripts/ci/platforms.py.
+      - id: rust-cache
+        uses: ./.github/actions/rust-cache-restore
         if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
         with:
           shared-key: native-linux-arm64
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          keep-profiles: release
       - env:
           FULL: ${{ needs.plan.outputs.full }}
         run: |
@@ -789,15 +893,22 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
-      # Only the debug dependencies of this target go into its Rust cache. See
-      # DEBUG_CACHE_TARGETS in scripts/ci/platforms.py.
-      - name: Keep release dependencies out of the Rust cache
-        if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
-        shell: bash
-        run: rm -rf target/release target/*/release
-
+      - uses: ./.github/actions/rust-cache-save
+        if: ${{ !(inputs.cold-cache == true || github.event_name == 'schedule') }}
+        with:
+          cache-key: ${{ steps.rust-cache.outputs.cache-key }}
+          cache-hit: ${{ steps.rust-cache.outputs.cache-hit }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+          keep-profiles: release
 
   test-linux-arm64:
     name: test-linux-arm64
@@ -815,7 +926,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/ci-setup
         with:
-          app: "true"
+          app-runtime: "true"
           java: "false"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -842,8 +953,86 @@ jobs:
             target/qtest/runs/
             !target/qtest/runs/**/prepared/*/target/**
             !target/qtest/runs/**/*.app/**
+            !target/qtest/runs/**/fixture/kyuubi-jars/**
+            !target/qtest/runs/**/fixture/engine-work/**
+            !target/qtest/runs/**/fixture/spark-work/**
+            !target/qtest/runs/**/fixture/spark-executor-logs/**
+            !target/qtest/runs/**/fixture/zookeeper/**
+            !target/qtest/runs/**/fixture/classes/**
+            !target/qtest/runs/**/fixture/*.jar
           retention-days: 14
           if-no-files-found: error
+
+  # Report-only performance measurements run on pushes to main without blocking
+  # ci-required or release qualification.
+  perf-backend:
+    name: perf-backend
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+      - uses: ./.github/actions/rust-cache-restore
+        with:
+          shared-key: common-backend
+      - name: Record backend transfer measurements
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/prefetch_docker.py &
+          prefetch_pid=$!
+          ./qtest plan perf-kyuubi perf-postgres perf-trino --target linux-x86_64 --runtime docker --output target/common/perf-plan.json
+          status=0
+          ./qtest prepare target/common/perf-plan.json --output target/common/perf-builds --install || status=$?
+          wait "$prefetch_pid" || true
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          ./qtest run perf-kyuubi perf-postgres perf-trino --runtime docker --report-only --reuse-builds target/common/perf-builds/manifest.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: performance-common-backend
+          path: target/qtest/runs/**/perf.json
+          retention-days: 90
+          if-no-files-found: warn
+
+  perf-macos-arm64:
+    name: perf-macos-arm64
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [plan, build-macos-arm64]
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      QROW_MACOS_PACKAGE: target/package/Qrow-macos.zip
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/ci-setup
+        with:
+          java: "true"
+      - uses: ./.github/actions/rust-cache-restore
+        with:
+          shared-key: native-macos-arm64
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: candidate-macos-arm64
+          path: target/package
+      - name: Record macOS performance measurements
+        run: ./qtest run perf-ui perf-e2e perf-package --runtime native --report-only --install
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: performance-macos-arm64
+          path: target/qtest/runs/**/perf.json
+          retention-days: 90
+          if-no-files-found: warn
 
   ci-required:
     name: ci-required
