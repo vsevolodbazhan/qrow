@@ -273,6 +273,6 @@ with the other GPUI crates as one set.
   with the halo only; Qrow uses them for its Line and Scatter charts. The
   dot is now centered on its point; before, it was 0.5 px to the right and
   below it. The halo and the dot have the test IDs `chart-hover-halo` and
-  `chart-hover-dot`. Qrow sets the size from its chart font setting and aligns
+  `chart-hover-dot`, inside a `chart-hover-point` scope for each series. Qrow sets the size from its chart font setting and aligns
   its Y-axis labels with these values; its `result_chart` unit and UI tests
   check the band, the padding, and the label room.

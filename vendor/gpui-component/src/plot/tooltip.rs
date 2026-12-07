@@ -598,7 +598,18 @@ impl RenderOnce for Tooltip {
             .left_0()
             .opacity(focus)
             .when_some(cross_line, |this, cross_line| this.child(cross_line))
-            .when_some(dots, |this, dots| this.children(dots))
+            .when_some(dots, |this, dots| {
+                // One scope per series, so the dots of a multi-series chart
+                // do not share the element ids of their halo and dot.
+                this.children(dots.into_iter().enumerate().map(|(ix, dot)| {
+                    div()
+                        .id(("chart-hover-point", ix))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .child(dot)
+                }))
+            })
             // Only the box is deferred: it can overflow the plot bounds and must paint above
             // sibling content, while the crosshair and dots stay in the plot's own layer so
             // they don't cover elements drawn over the plot. A deferred draw paints outside
