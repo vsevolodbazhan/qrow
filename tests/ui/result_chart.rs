@@ -525,13 +525,14 @@ fn chart_labels_follow_the_chart_font_size_setting(cx: &mut TestAppContext) {
         })
     };
     let before = width(&app, cx);
+    // The gutter is as wide as its labels: short labels such as "6.1M" leave
+    // no empty band at the left of the chart.
+    assert!(before > 10. && before < 32., "Y axis is {before} px wide");
 
     app.dispatch(cx, qrow::ui::OpenSettings);
     app.fill_labelled(cx, "Search...", "chart");
     app.wait_for(cx, "setting-chart-font-size");
-    // Short labels such as "6.1M" need more than the 48 px minimum only at
-    // about 20 px.
-    for size in 11..=24 {
+    for size in 11..=14 {
         app.step(
             cx,
             "setting-chart-font-size",

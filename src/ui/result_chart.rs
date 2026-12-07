@@ -1130,8 +1130,10 @@ struct ScatterPlot {
     font_size: f32,
 }
 
-const SCATTER_LEFT_GAP: f32 = 46.;
 const SCATTER_STEPS: usize = 4;
+/// Space between the Y-axis labels and the plot. It matches the line and
+/// bar charts: the label gap plus the 8 px gap after their Y-axis gutter.
+const SCATTER_LABEL_GAP: f32 = TEXT_GAP + 8.;
 const SCATTER_TOP_PAD: f32 = 10.;
 const SCATTER_RIGHT_PAD: f32 = 12.;
 const SCATTER_POINT_RADIUS: f32 = 3.5;
@@ -1258,7 +1260,12 @@ impl Plot for ScatterPlot {
             .dash_array(&[px(4.), px(2.)])
             .paint(&plot_bounds, window);
 
-        // X axis + tick labels.
+        // X axis + tick labels. The axis spans the plot only, so its line
+        // does not run under the lowest Y-axis label.
+        let axis_bounds = Bounds {
+            origin: plot_bounds.origin,
+            size: size(plot_bounds.size.width, bounds.size.height),
+        };
         let stride = self.x_label_stride;
         let x_labels = x_ticks
             .iter()
@@ -1271,7 +1278,7 @@ impl Plot for ScatterPlot {
                     n if n == steps => TextAlign::Right,
                     _ => TextAlign::Center,
                 };
-                AxisText::new(label, px(tick), cx.theme().muted_foreground)
+                AxisText::new(label, px(tick - left_gap), cx.theme().muted_foreground)
                     .font_size(px(self.font_size))
                     .align(align)
             });
@@ -1279,7 +1286,7 @@ impl Plot for ScatterPlot {
             .stroke(cx.theme().border)
             .x(px(plot_bottom))
             .x_label(x_labels)
-            .paint(&bounds, window, cx);
+            .paint(&axis_bounds, window, cx);
 
         // Y axis line + tick labels.
         let y_labels =
@@ -1295,7 +1302,7 @@ impl Plot for ScatterPlot {
             .stroke(cx.theme().border)
             .x_axis(false)
             .y_axis(false)
-            .y(px(left_gap - TEXT_GAP * 2.))
+            .y(px(left_gap - SCATTER_LABEL_GAP))
             .y_label(y_labels)
             .paint(&bounds, window, cx);
 
@@ -1456,30 +1463,44 @@ fn estimate_axis_labels_width(labels: &[String], font_size: f32) -> f32 {
 /// Reserve enough left gutter for the widest Y-axis tick label without
 /// starving the plot area on narrow panes.
 fn scatter_left_gap_from_width(max_label_width: f32, total_width: Option<f32>) -> f32 {
-    let needed = (max_label_width.ceil() + TEXT_GAP * 2. + 6.).max(SCATTER_LEFT_GAP);
+    let needed = max_label_width.ceil() + SCATTER_LABEL_GAP;
     match total_width {
-        Some(w) if w.is_finite() && w > 0.0 => needed.min((w * 0.45).max(SCATTER_LEFT_GAP)),
+        Some(w) if w.is_finite() && w > 0.0 => needed.min(w * 0.45),
         _ => needed,
     }
 }
 
-/// Y-axis gutter paired with `LineChart` and `BarChart`. Its width follows
-/// the label font size, so larger labels do not clip. `end_pad` is the
-/// space the chart keeps above its highest tick.
+/// Y-axis gutter paired with `LineChart` and `BarChart`. It is as wide as
+/// its widest label in the chart font, plus the gap to the plot, so short
+/// labels keep the plot wide and long or large labels do not clip. `end_pad`
+/// is the space the chart keeps above its highest tick.
 fn y_axis_gutter(y_min: f64, y_max: f64, font_size: Pixels, end_pad: f32) -> impl IntoElement {
     let labels = y_axis_tick_labels(y_min, y_max);
-    let font_size = font_size.as_f32();
+    // Hidden copies of the labels with no height set the gutter width, so
+    // the layout measures them in the font the labels paint with.
+    let sizer = v_flex()
+        .h_0()
+        .overflow_hidden()
+        .invisible()
+        .pr(px(TEXT_GAP))
+        .text_size(font_size)
+        .children(
+            labels
+                .iter()
+                .map(|label| div().whitespace_nowrap().child(label.clone())),
+        );
     div()
         .id("result-chart-y-axis")
         .test_support()
+        .relative()
         .h_full()
-        .w(px(y_axis_gutter_width(&labels, font_size)))
         .flex_shrink_0()
-        .child(YAxisLabels {
+        .child(sizer)
+        .child(div().absolute().inset_0().child(YAxisLabels {
             labels,
-            font_size,
+            font_size: font_size.as_f32(),
             end_pad,
-        })
+        }))
 }
 
 /// The Y-axis tick labels of a `LineChart` or a `BarChart`. Each label is
@@ -1560,12 +1581,6 @@ fn scatter_x_label_stride(ticks: &[f32], widths: &[f32]) -> usize {
         .unwrap_or(last + 1)
 }
 
-/// Width of the Y-axis gutter: the estimated width of the widest tick label,
-/// and not less than 48 px.
-fn y_axis_gutter_width(ticks: &[String], font_size: f32) -> f32 {
-    estimate_axis_labels_width(ticks, font_size).ceil().max(48.)
-}
-
 /// Overflow-safe linear interpolation between `a` (`t = 0`) and `b` (`t = 1`).
 fn lerp_finite(a: f64, b: f64, t: f64) -> f64 {
     if t == 0.0 {
@@ -1596,9 +1611,9 @@ fn normalize_domain(v: f64, min: f64, max: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        SCATTER_LEFT_GAP, YAxisLabels, bar_value_domain, estimate_axis_labels_width, lerp_finite,
+        SCATTER_LABEL_GAP, YAxisLabels, bar_value_domain, estimate_axis_labels_width, lerp_finite,
         normalize_domain, remap_column, scatter_axis_tick_labels, scatter_left_gap_from_width,
-        scatter_x_label_stride, y_axis_gutter_width, y_axis_tick_labels, y_label_stride,
+        scatter_x_label_stride, y_axis_tick_labels, y_label_stride,
     };
     use crate::model::Column;
     use gpui_kit::component::plot::{X_LABEL_GAP, label::TEXT_SIZE, x_axis_gap};
@@ -1684,19 +1699,20 @@ mod tests {
             "expected 5 distinct epoch ticks, got: {epochs:?}"
         );
 
-        // Long epoch-second Y labels expand the scatter left gap past the 46px
-        // compact default so leading digits are never clipped; short labels stay at 46px.
+        // The scatter left gap follows the widest Y label: long epoch-second
+        // labels widen it so leading digits are never clipped, and short
+        // labels keep it narrow.
         let epoch_gap =
             scatter_left_gap_from_width(estimate_axis_labels_width(&epochs, TEXT_SIZE), Some(800.));
         assert!(
             epoch_gap > 75.0,
             "expected wider gap for epoch labels, got {epoch_gap}"
         );
-        let short = scatter_axis_tick_labels(0.0, 100.0, 4, false);
         assert_eq!(
-            scatter_left_gap_from_width(estimate_axis_labels_width(&short, TEXT_SIZE), Some(800.)),
-            SCATTER_LEFT_GAP
+            scatter_left_gap_from_width(20., Some(800.)),
+            20. + SCATTER_LABEL_GAP
         );
+        assert_eq!(scatter_left_gap_from_width(500., Some(800.)), 800. * 0.45);
 
         // Epoch-microsecond scientific ticks keep 5 distinct labels.
         let micros =
@@ -1719,12 +1735,6 @@ mod tests {
             assert!(x_axis_gap(size) >= gpui_kit::component::plot::AXIS_GAP);
         }
         assert!(x_axis_gap(16.) > x_axis_gap(12.));
-
-        let ticks = y_axis_tick_labels(0.0, 1_000_000.0);
-        assert_eq!(y_axis_gutter_width(&["1".into()], TEXT_SIZE), 48.);
-        assert!(y_axis_gutter_width(&ticks, 20.) > y_axis_gutter_width(&ticks, TEXT_SIZE));
-        let widest = ticks.iter().map(|t| t.chars().count()).max().unwrap() as f32;
-        assert!(y_axis_gutter_width(&ticks, 20.) >= widest * 20. * 0.62);
     }
 
     #[test]
