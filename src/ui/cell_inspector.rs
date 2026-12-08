@@ -50,6 +50,10 @@ const OVERDRAW: f32 = 600.;
 /// Space before the line numbers and between them and the code.
 const GUTTER_PADDING: f32 = 12.;
 
+/// How far the icon and label of the formatted-value tab move to the left,
+/// so the space before the icon ink is that of a small icon button.
+const FORMATTED_TAB_ICON_PULL: f32 = 3.;
+
 /// Identifies one cell inside a query tab's result tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CellTarget {
@@ -473,6 +477,14 @@ impl CellInspectorView {
                                 .aria_label(format!("Show formatted {format_label}"))
                                 .child(
                                     h_flex()
+                                        .id("cell-inspector-mode-formatted-content")
+                                        .test_support()
+                                        // Optical correction: the icon has
+                                        // ink space of its own, so the tab
+                                        // padding before it looks too big.
+                                        // Use the padding of a small icon
+                                        // button with a label.
+                                        .ml(px(-FORMATTED_TAB_ICON_PULL))
                                         .gap_1()
                                         .items_center()
                                         .child(Icon::new(AssetIconName::Braces).xsmall())

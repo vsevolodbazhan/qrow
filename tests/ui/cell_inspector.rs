@@ -7,7 +7,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     ClipboardItem, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window, px,
 };
 use qrow::{
     model::{SavedTab, Workspace},
@@ -219,6 +219,15 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
             Some("JSON")
         );
         assert!(window.try_find("cell-inspector-mode-raw").is_some());
+        // The tab with the icon has less space before its content than the
+        // text-only tab, because the icon has ink space of its own.
+        let lead = |window: &mut Window, tab: usize, content: &'static str| {
+            let tab = window.within("cell-inspector-mode").find(tab).bounds();
+            window.find(content).bounds().left() - tab.left()
+        };
+        let icon_lead = lead(window, 0, "cell-inspector-mode-formatted-content");
+        let text_lead = lead(window, 1, "cell-inspector-mode-raw");
+        assert_eq!(text_lead - icon_lead, px(3.));
         // Lines wrap by default.
         assert_eq!(
             label(window, "cell-inspector-wrap").as_deref(),
