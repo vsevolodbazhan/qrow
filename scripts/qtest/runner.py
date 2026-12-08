@@ -568,14 +568,31 @@ def run(selected, options, extra, output, fail_fast=False, report_only=(), requi
         sha = source_sha(ROOT)
         if sha:
             options["env"]["QROW_COMMIT"] = sha[:12]
-    resources = ([f"cargo:{target_dir().resolve()}"]
-                 if any("cargo" in item.suite.requires or item.suite.name == "package-smoke" for item in selected) else [])
+    needs_cargo = any("cargo" in item.suite.requires or item.suite.name == "package-smoke" for item in selected)
+    resources = [f"cargo:{target_dir().resolve()}"] if needs_cargo else []
     if any(item.suite.fixture for item in selected):
         resources.append(f"fixture:{fixture.state_path().resolve()}")
     if any(item.suite.name in ("desktop", "perf-app", "perf-package") for item in selected):
         resources.append("desktop")
     with lease(resources):
+        if needs_cargo and not options.get("reuse_builds"):
+            _auto_seed_target(output)
         return _run(selected, options, extra, output, fail_fast, report_only, require_all)
+
+
+def _auto_seed_target(output):
+    """Best-effort CoW seed for a fresh worktree before its first Cargo build."""
+    try:
+        import seed
+        result = seed.seed_worktree(ROOT, use_lease=False)
+    except Exception:
+        return
+    if result.get("status") == "seeded":
+        profiles = ", ".join(result["profiles"])
+        output.note(
+            f"Seeded target ({profiles}) from {result['donor']} in {result['duration_s']:.1f}s "
+            f"({result['synced_files']} unchanged files aligned)."
+        )
 
 
 def _run(selected, options, extra, output, fail_fast=False, report_only=(), require_all=False):

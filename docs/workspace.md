@@ -90,10 +90,11 @@ saved for all workspaces, so the window has no **Done** button. A number that
 you type applies when it is complete. The window has a fixed size. You can
 minimize it, but you cannot zoom it or use it in full screen.
 
-The Appearance page shows the **Interface**, **Conversations**, **Editor**, and
-**Logs** sections. Interface has **Theme**, **Scale**, and **Font Family**.
-Conversations, Editor, and Logs have **Font Family**, **Font Size**, and **Line
-Height**. The interface font applies to controls and results. Editor also has
+The Appearance page shows the **Interface**, **Conversations**, **Editor**,
+**Logs**, and **Charts** sections. Interface has **Theme**, **Scale**, and
+**Font Family**. Conversations, Editor, and Logs have **Font Family**, **Font
+Size**, and **Line Height**. Charts has **Font Family** and **Font Size**. The
+interface font applies to controls and results. Editor also has
 **Tab Size**, the number of spaces for each indent level. The default is 2. The
 Tab key and SQL that Qrow formats for the assistant and **Format** use this
 size. The editor indents with spaces. **Autocomplete** is on by default. When
@@ -150,8 +151,10 @@ full height. Reduced motion removes this fade. See
 
 Editor settings apply to SQL. Logs settings apply to log entries.
 Conversations settings apply to assistant messages. Code in messages keeps
-its code font. Line height is relative to the font size. Scale multiplies the
-Editor, Logs, and Conversations font sizes.
+its code font. Charts settings apply to the axis labels of
+[result charts](results.md#chart-a-result). Line height is relative to the
+font size. Scale multiplies the Editor, Logs, Conversations, and Charts font
+sizes.
 
 Qrow includes two fonts. **IBM Plex Sans** is the default font of the interface
 and of conversations. **JetBrains Mono** is the default font of the editor, the
@@ -162,7 +165,8 @@ option. This option uses the macOS interface font.
 The theme defaults to **System**. System follows the macOS appearance and uses
 GPUI Kit's default light or dark theme. The selector also includes One Dark,
 CM Twilight, and the themes bundled from GPUI Kit. CM Twilight is darker than
-One Dark. It uses the navy and orange colors of twilight in Chiang Mai. A
+One Dark. It uses the navy and orange colors of twilight in Chiang Mai. One
+Dark draws charts in its blue. A
 selected theme takes effect immediately. The title bar of each Qrow window
 follows the theme.
 
@@ -225,7 +229,7 @@ Ctrl replaces ⌘. To change a shortcut, open **Settings → Shortcuts**. The pa
 commands in groups: Query, Tabs, Results, Result Grid, Editor, Connections,
 Assistant, Dialogs, and Application. Each command has one shortcut or none.
 Some commands do not have a default shortcut, for example **Cancel Query**,
-**Export Results**, **Inspect Cell**, **Next Tab**, **Pin Result**, **Refresh
+**Export Results**, **Inspect Cell**, **Toggle Chart**, **Next Tab**, **Pin Result**, **Refresh
 Metadata**, **Focus Editor**, **New Workspace**, **Manage Workspaces**,
 **Import Workspace**, **Export Workspace**, and **Back Up Workspace**. Give them
 a shortcut on this page.
@@ -554,14 +558,14 @@ file. It removes this file when the window closes.
 
 ## Design
 
-The [workspace model](../src/model.rs) holds saved data separately from live
+The [workspace model](../crates/qrow-core/src/model.rs) holds saved data separately from live
 sessions, results, and Logs history.
-[Workspace export](../src/model/workspace_export.rs) serializes and validates
+[Workspace export](../crates/qrow-core/src/model/workspace_export.rs) serializes and validates
 portable `.qrow-workspace.json` files with an explicit field whitelist and
-assigns new identifiers on import. [Storage](../src/storage.rs) manages
+assigns new identifiers on import. [Storage](../crates/qrow-core/src/storage.rs) manages
 `settings.json`, `workspaces.json`, machine-local `window.json`, and each
-workspace's lock and background saver through [DataStore](../src/storage/store.rs)
-and the sequential [migration pipeline](../src/storage/migrations.rs). Storage
+workspace's lock and background saver through [DataStore](../crates/qrow-core/src/storage/store.rs)
+and the sequential [migration pipeline](../crates/qrow-core/src/storage/migrations.rs). Storage
 claims an operating-system lock before it loads a writable workspace and holds
 that lock until the saver stops or the window switches to another workspace.
 Storage records the paths of fields that the model does not know, and puts them

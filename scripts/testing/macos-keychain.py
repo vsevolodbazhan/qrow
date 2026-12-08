@@ -9,7 +9,7 @@ import builds  # noqa: E402
 def main():
     profile = "ci" if os.environ.get("CI") else "default"
     for args in (
-        ["--lib", "-E", "test(/^storage::keychain_tests::/) & not test(create_foreign_token_items)"],
+        ["--workspace", "--lib", "-E", "test(/^storage::keychain_tests::/) & not test(create_foreign_token_items)"],
         ["--test", "integration", "--run-ignored", "only", "-E", "test(/^keychain::/)"],
     ):
         builds.run(["cargo", "nextest", "run", "--locked", "--no-default-features", "--profile", profile, *args])

@@ -54,7 +54,8 @@ class ValidationGraphTests(unittest.TestCase):
             self.assertIn("name: prepared-" + target.name, build)
             self.assertIn("name: prepared-" + target.name, test)
             self.assertIn("name: candidate-" + target.name, test)
-            self.assertNotIn("rust-cache@", test)
+            self.assertNotIn("rust-cache-restore", test)
+            self.assertNotIn("rust-cache-save", test)
             if target.system == "windows":
                 for body in (build, test):
                     self.assertIn('UV_NO_DEV: "1"', body)
@@ -280,12 +281,24 @@ class ValidationGraphTests(unittest.TestCase):
         validation = read(VALIDATION)
         self.assertEqual(validation.count("            target/qtest/runs/\n"),
                          validation.count("            !target/qtest/runs/**/prepared/*/target/**\n"))
-        self.assertEqual(validation.count("name: candidate-"), 2 * sum(t.supported for t in platforms.TARGETS.values()))
+        for exclusion in (
+            "            !target/qtest/runs/**/fixture/kyuubi-jars/**\n",
+            "            !target/qtest/runs/**/fixture/engine-work/**\n",
+            "            !target/qtest/runs/**/fixture/spark-work/**\n",
+            "            !target/qtest/runs/**/fixture/spark-executor-logs/**\n",
+            "            !target/qtest/runs/**/fixture/zookeeper/**\n",
+            "            !target/qtest/runs/**/fixture/classes/**\n",
+            "            !target/qtest/runs/**/fixture/*.jar\n",
+        ):
+            self.assertEqual(validation.count("            target/qtest/runs/\n"), validation.count(exclusion))
+        self.assertEqual(validation.count("name: candidate-"), 2 * sum(t.supported for t in platforms.TARGETS.values()) + 1)
         for target in platforms.TARGETS.values():
             if target.supported:
                 body = job("build-" + target.name.replace("_", "-"))
                 self.assertIn("compression-level: 0", body)
                 self.assertNotIn("path: target/package/\n", body)
+                if target.system == "macos":
+                    self.assertIn('QROW_SKIP_DMG: "true"', body)
 
     def test_runs_share_source_and_forks_need_no_secrets(self):
         validation = read(VALIDATION)
@@ -308,30 +321,35 @@ class ValidationGraphTests(unittest.TestCase):
         # A skipped draft run must not cancel the run of the ready pull request.
         self.assertIn("${{ github.event.pull_request.draft && '-draft' || '' }}", read(TEST))
 
-    def test_debug_cache_targets_remove_release_dependencies_before_the_cache_saves(self):
-        step = "run: rm -rf target/release target/*/release"
+    def test_release_only_cache_targets_keep_only_release_dependencies(self):
         for target in platforms.TARGETS.values():
             if not target.supported:
                 continue
             build = job("build-" + target.name.replace("_", "-"))
             with self.subTest(target=target.name):
-                self.assertEqual(step in build, target.name in platforms.DEBUG_CACHE_TARGETS)
-                if step in build:
-                    # After the uploads, and only in the runs that save the cache.
-                    self.assertGreater(build.index(step), build.rindex("upload-artifact@"))
-                    self.assertIn("if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}",
-                                  build[build.rindex("upload-artifact@"):])
-        self.assertNotIn("macos-arm64", platforms.DEBUG_CACHE_TARGETS)
-        self.assertNotIn(platforms.PR_TARGETS[0], platforms.DEBUG_CACHE_TARGETS)
+                self.assertEqual("keep-profiles: release" in build, target.name in platforms.RELEASE_ONLY_CACHE_TARGETS)
+                if target.name in platforms.RELEASE_ONLY_CACHE_TARGETS:
+                    self.assertEqual(build.count("keep-profiles: release"), 2)
+                self.assertGreater(build.index("uses: ./.github/actions/rust-cache-save"), build.rindex("upload-artifact@"))
+        self.assertNotIn("macos-arm64", platforms.RELEASE_ONLY_CACHE_TARGETS)
+        self.assertNotIn(platforms.PR_TARGETS[0], platforms.RELEASE_ONLY_CACHE_TARGETS)
 
     def test_caches_have_single_saving_owners_and_tests_only_download_artifacts(self):
         validation = read(VALIDATION)
-        keys = re.findall(r"shared-key: (.+)", validation)
-        self.assertEqual(len(keys), len(set(keys)))
+        self.assertNotIn("Swatinem/rust-cache@", validation)
+        saving_keys = []
+        for match in re.finditer(r"^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", validation, re.MULTILINE | re.DOTALL):
+            name, body = match.group(1), match.group(2)
+            if "uses: ./.github/actions/rust-cache-save" in body:
+                key_match = re.search(r"shared-key: (.+)", body)
+                self.assertIsNotNone(key_match, f"Saving job {name} must declare shared-key")
+                saving_keys.append(key_match.group(1))
+        self.assertEqual(len(saving_keys), len(set(saving_keys)))
         for line in validation.splitlines():
             if "save-if:" in line:
                 self.assertIn("github.ref == 'refs/heads/main' && github.event_name == 'push'", line)
         maintenance = read(".github/workflows/maintenance.yml")
+        self.assertIn("workflow_dispatch:", maintenance)
         self.assertIn("workflow_run:", maintenance)
         self.assertIn("workflows: [test]", maintenance)
         self.assertIn("branches: [main]", maintenance)
@@ -343,6 +361,43 @@ class ValidationGraphTests(unittest.TestCase):
         self.assertNotIn("cache-cleanup:", validation)
         self.assertNotIn("cache-cleanup:", read(RELEASE))
         self.assertNotIn("actions: write", validation)
+
+    def test_report_only_perf_jobs_run_only_on_main_pushes_and_do_not_block_gates(self):
+        ci_needs = set(needs(job("ci-required")))
+        common_needs = set(needs(job("common-required")))
+        for perf_job in ("perf-backend", "perf-macos-arm64"):
+            body = job(perf_job)
+            self.assertNotIn(perf_job, ci_needs)
+            self.assertNotIn(perf_job, common_needs)
+            self.assertIn("if: github.ref == 'refs/heads/main' && github.event_name == 'push'", body)
+            self.assertIn("uses: ./.github/actions/rust-cache-restore", body)
+            self.assertNotIn("uses: ./.github/actions/rust-cache-save", body)
+            self.assertIn("--report-only", body)
+        self.assertEqual(needs(job("perf-backend")), ["plan"])
+        self.assertEqual(needs(job("perf-macos-arm64")), ["plan", "build-macos-arm64"])
+
+    def test_docker_prefetch_reads_all_pinned_server_images(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("prefetch_docker", ROOT / "scripts/ci/prefetch_docker.py")
+        prefetch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prefetch)
+        images = [image for _, image in prefetch.collect_images(ROOT)]
+        for expected in ("apache/kyuubi:", "apache/spark:", "osixia/openldap:", "zookeeper:", "postgres:", "trinodb/trino:", "adobe/s3mock:"):
+            self.assertTrue(any(image.startswith(expected) for image in images), expected)
+        self.assertIn("python3 scripts/ci/prefetch_docker.py", job("common"))
+
+    def test_linux_setup_splits_build_and_runtime_packages_and_aligns_lld_flags(self):
+        setup = read(".github/actions/ci-setup/action.yml")
+        self.assertIn("app-build:", setup)
+        self.assertIn("app-runtime:", setup)
+        self.assertIn("RUSTFLAGS=-C link-arg=-fuse-ld=lld", setup)
+        self.assertIn("--no-install-recommends", setup)
+        self.assertIn("--no-install-recommends", read("scripts/ci/linux-build-deps.sh"))
+        self.assertIn("app-build:", job("common"))
+        self.assertIn('app-build: "true"', job("build-linux-x86-64"))
+        self.assertIn('app-runtime: "true"', job("test-linux-x86-64"))
+        self.assertIn('app-build: "true"', job("build-linux-arm64"))
+        self.assertIn('app-runtime: "true"', job("test-linux-arm64"))
 
 
 

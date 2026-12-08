@@ -827,6 +827,8 @@ fn settings_restore_defaults_and_stay_within_supported_bounds() {
         logs_font_family: "   ".into(),
         logs_font_size: f32::NAN,
         logs_line_height: f32::NAN,
+        chart_font_family: "   ".into(),
+        chart_font_size: f32::NAN,
         assistant_font_family: "   ".into(),
         assistant_font_size: f32::NAN,
         assistant_line_height: f32::NAN,
@@ -850,6 +852,7 @@ fn settings_restore_defaults_and_stay_within_supported_bounds() {
     settings.editor_line_height = 2.1;
     settings.logs_font_size = 33.;
     settings.logs_line_height = 2.1;
+    settings.chart_font_size = 33.;
     settings.assistant_font_size = 33.;
     settings.assistant_line_height = 2.1;
     settings.editor_tab_size = 9;
@@ -859,6 +862,7 @@ fn settings_restore_defaults_and_stay_within_supported_bounds() {
     assert_eq!(settings.editor_line_height, MAX_LINE_HEIGHT);
     assert_eq!(settings.logs_font_size, MAX_EDITOR_FONT_SIZE);
     assert_eq!(settings.logs_line_height, MAX_LINE_HEIGHT);
+    assert_eq!(settings.chart_font_size, MAX_EDITOR_FONT_SIZE);
     assert_eq!(settings.assistant_font_size, MAX_EDITOR_FONT_SIZE);
     assert_eq!(settings.assistant_line_height, MAX_LINE_HEIGHT);
     assert_eq!(settings.editor_tab_size, MAX_TAB_SIZE);
@@ -910,6 +914,14 @@ fn legacy_settings_keep_editor_preferences_and_default_ui_font() {
     assert_eq!(
         settings.logs_line_height,
         Settings::default().logs_line_height
+    );
+    assert_eq!(
+        settings.chart_font_family,
+        Settings::default().chart_font_family
+    );
+    assert_eq!(
+        settings.chart_font_size,
+        Settings::default().chart_font_size
     );
     assert_eq!(settings.ui_scale, 1.2);
     assert_eq!(

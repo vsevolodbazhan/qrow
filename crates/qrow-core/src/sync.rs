@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// Locks a mutex also when a thread panicked while it held the lock. A
 /// panic in one worker thread then does not make each later lock of the
 /// same state panic too, for example in the window thread.
-pub(crate) trait LockExt<T: ?Sized> {
+pub trait LockExt<T: ?Sized> {
     fn lock_unpoisoned(&self) -> MutexGuard<'_, T>;
 }
 

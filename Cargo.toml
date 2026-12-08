@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/qrow-build-info",
+    "crates/qrow-core",
     "crates/qrow-thrift",
     "crates/qrow-test-support",
 ]
@@ -14,6 +15,50 @@ edition = "2024"
 license = "MIT"
 homepage = "https://qrow.dev"
 repository = "https://github.com/vsevolodbazhan/qrow"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
+csv = "1"
+form_urlencoded = "1"
+fs2 = "=0.4.3"
+futures-util = "0.3"
+httparse = "1"
+lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
+# Signs synthetic release checksums with synthetic keys in update tests.
+minisign = "0.7"
+# Verifies the minisign signature of release checksums before an update.
+minisign-verify = "0.2"
+notify = "7"
+parquet = { version = "=60.2.0", default-features = false, features = ["snap", "flate2", "flate2-rust_backend"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+proptest = "=1.11.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
+ring = "0.17"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+security-framework = "3"
+serde = { version = "1", features = ["derive", "rc"] }
+# Reports the workspace fields that this build does not know, so a save keeps them.
+serde_ignored = "0.1"
+# JSON objects keep the order of the file, such as the columns of a dbt model.
+# GPUI turns this on for the app; the core library must not depend on it.
+# arbitrary_precision keeps unknown numeric fields in workspace files exact across saves.
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "arbitrary_precision"] }
+sqlformat = "0.5"
+tempfile = "3"
+thrift = { version = "0.24", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+tokio-postgres = "0.7.18"
+tokio-postgres-rustls = "0.14"
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -64,73 +109,44 @@ required-features = ["ui"]
 embed-resource = "=3.0.11"
 
 [dependencies]
-qrow-build-info = { path = "crates/qrow-build-info" }
-qrow-thrift = { path = "crates/qrow-thrift" }
-anyhow = "1"
+qrow-core = { path = "crates/qrow-core" }
+anyhow.workspace = true
 async-channel = { version = "2", optional = true }
 gpui-kit = { version = "=0.6.6", features = ["tree-sitter"], optional = true }
 # The location types of the editor's Go to Definition hook. GPUI Kit uses the
 # same version and does not export them.
 lsp-types = { version = "=0.97.0", optional = true }
 tree-sitter-sequel = { version = "0.3.8", optional = true }
-base64 = "0.22"
-lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
-form_urlencoded = "1"
-httparse = "1"
-postcard = { version = "1", default-features = false, features = ["use-std"] }
-ring = "0.17"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
-rustls-pki-types = { version = "1", features = ["std"] }
-serde = { version = "1", features = ["derive", "rc"] }
-# JSON objects keep the order of the file, such as the columns of a dbt model.
-# GPUI turns this on for the app; the core library must not depend on it.
-# arbitrary_precision keeps unknown numeric fields in workspace files exact across saves.
-serde_json = { version = "1", features = ["preserve_order", "raw_value", "arbitrary_precision"] }
-sqlformat = "0.5"
-# Reports the workspace fields that this build does not know, so a save keeps them.
-serde_ignored = "0.1"
-tempfile = "3"
-thrift = { version = "0.24", default-features = false }
-url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }
-zeroize = "1"
-notify = "7"
-tokio-postgres = "0.7.18"
-tokio-postgres-rustls = "0.14"
-futures-util = "0.3"
-fs2 = "=0.4.3"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots"] }
-unicode-width = "=0.2.2"
-unicode-segmentation = "=1.13.3"
-parquet = { version = "=60.2.0", default-features = false, features = ["snap", "flate2", "flate2-rust_backend"] }
-chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
-chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
-# Verifies the minisign signature of release checksums before an update.
-minisign-verify = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
-open = { version = "=5.4.4", features = ["shellexecute-on-windows"] }
-rustls-platform-verifier = "=0.7.0"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Unpack the Linux release archive during an update.
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-tar = { version = "0.4", default-features = false }
-oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
-futures-lite = "2"
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+security-framework.workspace = true
 
 [dev-dependencies]
 qrow-test-support = { path = "crates/qrow-test-support" }
-# Signs synthetic release checksums with synthetic keys in update tests.
-minisign = "0.7"
-csv = "1"
-proptest = "=1.11.0"
+base64.workspace = true
+csv.workspace = true
+form_urlencoded.workspace = true
+futures-util.workspace = true
+httparse.workspace = true
+lz4_flex.workspace = true
+minisign.workspace = true
+parquet.workspace = true
+proptest.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+thrift.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+unicode-width.workspace = true
 
 [[test]]
 name = "ui"
@@ -181,6 +197,104 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 incremental = false
+
+# `[profile.dev.package."*"]` takes precedence over `[profile.dev.build-override]`
+# in Cargo, so without explicit overrides Cargo optimizes build-only crates and
+# proc-macros at level 2. sccache cannot cache proc-macros, and these crates are
+# not on hot runtime paths (on Linux `oo7`/`zvariant` also links `syn` for
+# secret-store schema helpers), so keep them unoptimized in dev builds.
+[profile.dev.package.async-trait]
+opt-level = 0
+
+[profile.dev.package.bindgen]
+opt-level = 0
+
+[profile.dev.package.cbindgen]
+opt-level = 0
+
+[profile.dev.package.clang-sys]
+opt-level = 0
+
+[profile.dev.package.der_derive]
+opt-level = 0
+
+[profile.dev.package.derive_more-impl]
+opt-level = 0
+
+[profile.dev.package.displaydoc]
+opt-level = 0
+
+[profile.dev.package.enum-iterator-derive]
+opt-level = 0
+
+[profile.dev.package.futures-macro]
+opt-level = 0
+
+[profile.dev.package.gpui-component-macros]
+opt-level = 0
+
+[profile.dev.package.gpui-pre-derive-refineable]
+opt-level = 0
+
+[profile.dev.package.gpui-pre-macros]
+opt-level = 0
+
+[profile.dev.package.gpui-pre-util-macros]
+opt-level = 0
+
+[profile.dev.package.pin-project-internal]
+opt-level = 0
+
+[profile.dev.package.prettyplease]
+opt-level = 0
+
+[profile.dev.package.rust-embed-impl]
+opt-level = 0
+
+[profile.dev.package.rust-i18n-macro]
+opt-level = 0
+
+[profile.dev.package.schemars_derive]
+opt-level = 0
+
+[profile.dev.package.serde_derive]
+opt-level = 0
+
+[profile.dev.package.serde_derive_internals]
+opt-level = 0
+
+[profile.dev.package.serde_repr]
+opt-level = 0
+
+[profile.dev.package.strum_macros]
+opt-level = 0
+
+[profile.dev.package.syn]
+opt-level = 0
+
+[profile.dev.package.synstructure]
+opt-level = 0
+
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+
+[profile.dev.package.tokio-macros]
+opt-level = 0
+
+[profile.dev.package.tracing-attributes]
+opt-level = 0
+
+[profile.dev.package.yoke-derive]
+opt-level = 0
+
+[profile.dev.package.zerocopy-derive]
+opt-level = 0
+
+[profile.dev.package.zerofrom-derive]
+opt-level = 0
+
+[profile.dev.package.zerovec-derive]
+opt-level = 0
 
 # Performance probes build like the release, without link-time optimization,
 # so that they compile faster.

@@ -46,12 +46,13 @@ enum NumberSetting {
     EditorTabSize,
     LogsFontSize,
     LogsLineHeight,
+    ChartFontSize,
     AssistantFontSize,
     AssistantLineHeight,
 }
 
 impl NumberSetting {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::ExportReplayLimit,
         Self::Scale,
         Self::EditorFontSize,
@@ -59,6 +60,7 @@ impl NumberSetting {
         Self::EditorTabSize,
         Self::LogsFontSize,
         Self::LogsLineHeight,
+        Self::ChartFontSize,
         Self::AssistantFontSize,
         Self::AssistantLineHeight,
     ];
@@ -74,6 +76,7 @@ impl NumberSetting {
             Self::EditorTabSize => f32::from(settings.editor_tab_size),
             Self::LogsFontSize => settings.logs_font_size,
             Self::LogsLineHeight => settings.logs_line_height,
+            Self::ChartFontSize => settings.chart_font_size,
             Self::AssistantFontSize => settings.assistant_font_size,
             Self::AssistantLineHeight => settings.assistant_line_height,
         }
@@ -88,9 +91,10 @@ impl NumberSetting {
                 MAX_UI_SCALE * 100.,
                 UI_SCALE_STEP * 100.,
             ),
-            Self::EditorFontSize | Self::LogsFontSize | Self::AssistantFontSize => {
-                (MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE, 1.)
-            }
+            Self::EditorFontSize
+            | Self::LogsFontSize
+            | Self::ChartFontSize
+            | Self::AssistantFontSize => (MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE, 1.),
             Self::EditorLineHeight | Self::LogsLineHeight | Self::AssistantLineHeight => {
                 (MIN_LINE_HEIGHT, MAX_LINE_HEIGHT, LINE_HEIGHT_STEP)
             }
@@ -123,7 +127,10 @@ impl NumberSetting {
         match self {
             Self::ExportReplayLimit => "MiB",
             Self::Scale => "%",
-            Self::EditorFontSize | Self::LogsFontSize | Self::AssistantFontSize => "px",
+            Self::EditorFontSize
+            | Self::LogsFontSize
+            | Self::ChartFontSize
+            | Self::AssistantFontSize => "px",
             Self::EditorLineHeight | Self::LogsLineHeight | Self::AssistantLineHeight => "x",
             Self::EditorTabSize => "",
         }
@@ -140,6 +147,7 @@ impl NumberSetting {
             Self::EditorTabSize => "Editor Tab Size",
             Self::LogsFontSize => "Logs Font Size",
             Self::LogsLineHeight => "Logs Line Height",
+            Self::ChartFontSize => "Chart Font Size",
             Self::AssistantFontSize => "Assistant Font Size",
             Self::AssistantLineHeight => "Assistant Line Height",
         }
@@ -152,17 +160,25 @@ enum FontSetting {
     Ui,
     Editor,
     Logs,
+    Chart,
     Assistant,
 }
 
 impl FontSetting {
-    const ALL: [Self; 4] = [Self::Ui, Self::Editor, Self::Logs, Self::Assistant];
+    const ALL: [Self; 5] = [
+        Self::Ui,
+        Self::Editor,
+        Self::Logs,
+        Self::Chart,
+        Self::Assistant,
+    ];
 
     fn family(self, settings: &Settings) -> &str {
         match self {
             Self::Ui => &settings.ui_font_family,
             Self::Editor => &settings.editor_font_family,
             Self::Logs => &settings.logs_font_family,
+            Self::Chart => &settings.chart_font_family,
             Self::Assistant => &settings.assistant_font_family,
         }
     }
@@ -183,6 +199,7 @@ impl FontSetting {
             Self::Ui => "UI Font Family",
             Self::Editor => "Editor Font Family",
             Self::Logs => "Logs Font Family",
+            Self::Chart => "Chart Font Family",
             Self::Assistant => "Assistant Font Family",
         }
     }
@@ -620,6 +637,10 @@ impl Qrow {
                 self.settings.logs_line_height = value;
                 self.changed(cx);
             }
+            NumberSetting::ChartFontSize if self.settings.chart_font_size != value => {
+                self.settings.chart_font_size = value;
+                self.changed(cx);
+            }
             NumberSetting::AssistantFontSize if self.settings.assistant_font_size != value => {
                 self.settings.assistant_font_size = value;
                 self.changed(cx);
@@ -644,6 +665,7 @@ impl Qrow {
             FontSetting::Ui => self.set_ui_font(font, window, cx),
             FontSetting::Editor => self.set_editor_font(font, cx),
             FontSetting::Logs => self.set_logs_font(font, cx),
+            FontSetting::Chart => self.set_chart_font(font, cx),
             FontSetting::Assistant => self.set_assistant_font(font, cx),
         }
     }
@@ -1370,6 +1392,22 @@ fn appearance_page(
                     number_field(form, NumberSetting::LogsLineHeight),
                 )),
         )
+        .group(
+            SettingGroup::new()
+                .title("Charts")
+                .item(setting_item(
+                    "Font Family",
+                    "Font of chart axis labels.",
+                    &["charts", "chart", "axis", "labels", "typeface"],
+                    font_field(form, FontSetting::Chart),
+                ))
+                .item(setting_item(
+                    "Font Size",
+                    "Size of chart axis labels, in pixels.",
+                    &["charts", "chart", "axis", "labels"],
+                    number_field(form, NumberSetting::ChartFontSize),
+                )),
+        )
 }
 
 fn assistant_page(
@@ -1769,6 +1807,7 @@ mod font_tests {
             ui_font_family: SYSTEM_FONT_FAMILY.into(),
             editor_font_family: SYSTEM_FONT_FAMILY.into(),
             logs_font_family: SYSTEM_FONT_FAMILY.into(),
+            chart_font_family: SYSTEM_FONT_FAMILY.into(),
             assistant_font_family: SYSTEM_FONT_FAMILY.into(),
             ..Settings::default()
         };

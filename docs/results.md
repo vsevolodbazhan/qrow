@@ -125,11 +125,60 @@ Limitations:
 - JSON syntax highlighting skips formatted text larger than 256 KB.
 - The inspector reads only downloaded rows in the result tab.
 
+## Chart a result
+
+Each result tab can switch between the result table and a lightweight chart.
+Click **Show chart** in the result toolbar, select **View → Toggle chart**, or
+run **Toggle Chart** from the Command Palette. Click **Show table** to go back
+to the table.
+
+Qrow chooses a default chart type and default columns from the result schema:
+
+- A temporal column and a numeric column open a **Line** chart.
+- A categorical column and a numeric column open a **Bar** chart.
+- Two or more numeric columns open a **Scatter** plot.
+- One numeric column opens a **Histogram**.
+- A result with no numeric columns opens a **Bar** chart of row counts.
+
+Use the chart controls bar to change the chart type (**Line**, **Bar**,
+**Scatter**, or **Histogram**), select the columns, choose an aggregation
+(**Sum**, **Average**, **Count**, **Min**, or **Max**), or choose the histogram
+bin count (**Auto**, **10 bins**, **20 bins**, or **30 bins**). Point to the
+chart to see values in a tooltip. When the chart is narrow or short, or the
+labels are large, charts show fewer axis labels, so the labels do not
+overlap. The tooltip shows the label of each point or bar.
+
+The axis labels use **IBM Plex Sans** at 10 px by default. To change the font
+or its size, use **Settings… → Appearance → Charts**. Open charts change
+immediately. The space for the X-axis labels increases with the font size.
+The space for the Y-axis labels is as wide as the longest Y-axis label.
+
+Each result tab keeps its own chart state. Pinned result tabs keep separate
+charts. When a query runs again in the same result tab, Qrow updates the chart
+from the new rows.
+
+Limitations:
+
+- Charts plot only downloaded rows in the result preview. They do not run SQL
+  or fetch remaining pages from the server.
+- **Line** charts space points equally. Gaps in time are not shown to scale.
+- **Line** charts sort ISO dates and timestamps in time order. Other date styles
+  sort as text.
+- **Line** charts downsample to at most 500 points. **Bar** charts show at most
+  the top 30 categories (largest by absolute value). **Scatter** plots sample at
+  most 4,000 points. The summary at the right of the controls bar (or the info
+  button at narrow widths) reports sampling, category caps, and skipped `NULL`
+  or non-numeric rows.
+- The chart type, column, aggregation, and bin choices stay in memory and do
+  not save to the workspace.
+
 ## Browse and copy
 
 Each page contains up to 1,000 rows. **Next page** fetches another page when needed.
 The bar above the table shows neutral tags for the visible row range,
-downloaded row count, column count, and query duration. **Loaded** counts the
+downloaded row count, column count, and query duration. In Chart view, the bar
+hides the table page range and page buttons and shows the downloaded row count,
+column count, and query duration. **Loaded** counts the
 rows in the preview. It does not give the total number of rows on the server.
 The tag tooltips use the same names as the rows in **Result Details**:
 **Visible Rows**, **Loaded Rows**, **Columns**, and **Query Duration**.
@@ -589,12 +638,12 @@ history is separate and is also not restored after application restart.
 
 ## Design
 
-The [worker](../src/worker.rs) bounds fetching and storage. The
-[HiveServer2 connector](../src/connector/hive.rs) uses an empty fetch to confirm
+The [worker](../crates/qrow-core/src/worker.rs) bounds fetching and storage. The
+[HiveServer2 connector](../crates/qrow-core/src/connector/hive.rs) uses an empty fetch to confirm
 the end of results. Some servers report `hasMoreRows` incorrectly, so that field
 alone cannot safely determine whether fetching is complete.
 
-[Pagination](../src/pagination.rs) selects a range of downloaded rows. The
+[Pagination](../crates/qrow-core/src/pagination.rs) selects a range of downloaded rows. The
 [results UI](../src/ui/results.rs) owns rendering, selection, scrolling, and
 clipboard behavior. It virtualizes both rows and columns to keep wide result
 sets responsive. Table overlays and scrollbars stay inside the table container.

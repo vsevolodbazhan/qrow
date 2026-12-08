@@ -97,7 +97,7 @@ fn run_export_waits_for_browser_sign_in_before_submitting_its_captured_sql(
         "the pending export sign-in",
         Duration::from_secs(20),
         |_, cx| {
-            opened.load(Ordering::SeqCst) && cx.global::<qrow::export::Jobs>().active_count() == 1
+            opened.load(Ordering::SeqCst) && cx.global::<qrow::ui::ExportJobs>().active_count() == 1
         },
     );
     assert_eq!(app.update(cx, |_, cx| app.status(cx)), "Not connected");

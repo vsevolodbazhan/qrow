@@ -200,3 +200,11 @@ as one unit.
   overlay does not trap `Tab`/`Shift+Tab` inside the drawer. The unit test
   `non_modal_sheet_without_overlay_does_not_register_focus_trap` in
   `src/sheet.rs` and Qrow's `cell_inspector` UI test check this behavior.
+- `src/text/inline.rs`: a triple click selects the whole text run also when
+  the pointer is past the end of a wrapped line, where the layout has no
+  character under it. Before, `selection_for_multi_click` needed a character
+  under the pointer for every kind, so a triple click in the empty space after
+  the last line of a wrapped assistant message selected nothing. A double click
+  still needs a character under the pointer. The Qrow UI test
+  `assistant_selection::a_triple_click_after_the_last_line_selects_the_message`
+  checks it.

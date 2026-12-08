@@ -1242,6 +1242,8 @@ impl Qrow {
                 settings.logs_font_family != defaults.logs_font_family,
                 settings.logs_font_size != defaults.logs_font_size,
                 settings.logs_line_height != defaults.logs_line_height,
+                settings.chart_font_family != defaults.chart_font_family,
+                settings.chart_font_size != defaults.chart_font_size,
             ]
             .into_iter()
             .filter(|changed| *changed)

@@ -28,6 +28,7 @@ mod metadata;
 mod palette;
 mod panel_motion;
 mod queries;
+mod result_chart;
 mod result_tabs;
 mod results;
 mod shortcuts;

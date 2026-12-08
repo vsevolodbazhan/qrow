@@ -32,9 +32,11 @@ const STATUS_BAR_ICONS: [&str; 5] = [
 // `KeyRound`. The Sign-ins sidebar uses `KeyRound`, and the Connections and
 // Sign-ins sidebars use `ClipboardPaste`.
 // The result toolbar uses `FileCode` for Copy query, `Pin`,
-// `RotateCwSquare` for Transpose result, and `Eye` for Inspect cell. The Cell
-// Value Inspector uses `TextWrap` for Wrap lines. The Logs toolbar uses `Trash`
-// for Clear. The Connections search uses `ListFilter`.
+// `RotateCwSquare` for Transpose result, `Eye` for Inspect cell, and
+// `ChartColumn` for Show chart. The Cell Value Inspector uses `TextWrap` for
+// Wrap lines. The result chart controls use `ChartLine`, `ChartColumn`,
+// `ChartScatter`, and `ChartBar`. The Logs toolbar uses `Trash` for Clear. The
+// Connections search uses `ListFilter`.
 // The conversation list toggle uses `List`. The status bar Updates button uses
 // `CircleFadingArrowUp`. The Shortcuts settings page uses `Keyboard` for
 // Find by keys. SQL autocomplete uses `Layers` for CTEs, `SquareFunction` for
@@ -72,6 +74,10 @@ gpui_kit::assets::icon_assets!(
         Code,
         GitBranch,
         TextWrap,
+        ChartColumn,
+        ChartLine,
+        ChartScatter,
+        ChartBar,
     ]
 );
 
@@ -231,11 +237,18 @@ mod tests {
     }
 
     #[test]
-    fn inspector_icons_are_embedded_and_listed() {
+    fn inspector_and_chart_icons_are_embedded_and_listed() {
         use gpui_kit::assets::IconName;
 
         let listed = Assets.list("icons/").unwrap();
-        for icon in [IconName::Eye, IconName::TextWrap] {
+        for icon in [
+            IconName::Eye,
+            IconName::TextWrap,
+            IconName::ChartColumn,
+            IconName::ChartLine,
+            IconName::ChartScatter,
+            IconName::ChartBar,
+        ] {
             let path = icon.path();
             let bytes = Assets
                 .load(&path)

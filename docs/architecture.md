@@ -13,38 +13,40 @@ the [end-to-end tests](testing.md#run-the-servers) belongs to the server fixture
 | [UI entry points](../src/ui.rs) | Initialize GPUI Kit, themes, the SQL language, key bindings, and menus. Wrap the root view. |
 | [Shortcuts](../src/ui/shortcuts.rs) | List the commands that can have a shortcut and their defaults. Build the keymap from GPUI Kit's bindings and the user's changes, and set the menus again. The [Shortcuts page](../src/ui/shortcuts_page.rs) records and checks new shortcuts. |
 | [Command Palette and Quick Jump](../src/ui/palette.rs) | Provide offline fuzzy search over commands, workspaces, connections, query tabs, and cached catalog schemas/tables/columns inside one modal. A table built by a loaded dbt resource opens its dbt details. |
-| [Go to Definition](../src/ui/sql_definition.rs) | Follow a name of the SQL editor to its declaration in the SQL, its dbt details, or its row in the schema tree. Show in Schema Tree always selects the row. The [resolver](../src/completion/definition.rs) uses the scope analysis of autocomplete. |
+| [Go to Definition](../src/ui/sql_definition.rs) | Follow a name of the SQL editor to its declaration in the SQL, its dbt details, or its row in the schema tree. Show in Schema Tree always selects the row. The [resolver](../crates/qrow-core/src/completion/definition.rs) uses the scope analysis of autocomplete. |
 | [UI environment](../src/ui/environment.rs) | Select the data directory, workspace store, password and token stores, and trusted certificate authorities of a window. |
 | [Workspace controller](../src/ui.rs) | Coordinate tabs, editor state, workspace switching, worker events, Logs history, and commands. |
-| [Export](../src/export.rs) | Keep shared preview snapshots, write CSV, and publish complete files. |
+| [Export](../crates/qrow-core/src/export.rs) | Keep shared preview snapshots, write CSV, and publish complete files. |
 | [UI modules](../src/ui/) | Present workspace layout, workspace management, forms, settings, results, and Logs history. |
-| [Logs model](../src/logs.rs) | Group Logs entries, apply retention, and define panel transitions. |
-| [Activity model](../src/activity.rs) | Keep the Activity log of each connection, choose what goes to tab Logs, and count unseen errors. |
-| [Worker](../src/worker.rs) | Own a tab's session and coordinate execution, cancellation, and fetching. |
-| [Catalog](../src/catalog.rs) | Cache the schemas, relations, and columns of a connection or of a shared catalog, and refresh them in a [catalog worker](../src/catalog/worker.rs). |
-| [dbt index](../src/dbt.rs) | Read a dbt `manifest.json` into a compact index of models, sources, tests, lineage, and metrics, and save the index in a [binary form](../src/dbt/saved.rs). The index keeps the position of each SQL text in the manifest, not the SQL. |
-| [Connector boundary](../src/connector/mod.rs) | Define session operations independently of the UI. |
-| [HiveServer2 connector](../src/connector/hive.rs) | Implement authentication, session work, and result decoding for Kyuubi. |
-| [Postgres connector](../src/connector/postgres.rs) | Implement password authentication, TLS modes, cancellation, and text results for Postgres. |
-| [External authentication](../src/external_auth.rs) | Share in-memory tokens and cancellable browser work; let each connector implement its challenge protocol. |
-| [Trino connector](../src/connector/trino.rs) | Implement HTTP statements, session headers, cancellation, metadata, and bounded temporary results. |
-| [SASL transport](../src/connector/sasl.rs) | Open plain or TLS transports and send the SASL PLAIN password or access token. |
-| [TLS](../src/tls.rs) | Verify servers against the system trust store, with the Windows certificate verifier on Windows, or a synthetic authority in tests. |
-| [Sign-ins](../src/oidc/) | Run the OpenID Connect browser sign-in, validate ID tokens, and give access tokens to connections. |
-| [Response protocol](../src/connector/protocol.rs) | Bound response bytes and allocation before Thrift decoding. |
+| [Logs model](../crates/qrow-core/src/logs.rs) | Group Logs entries, apply retention, and define panel transitions. |
+| [Activity model](../crates/qrow-core/src/activity.rs) | Keep the Activity log of each connection, choose what goes to tab Logs, and count unseen errors. |
+| [Worker](../crates/qrow-core/src/worker.rs) | Own a tab's session and coordinate execution, cancellation, and fetching. |
+| [Catalog](../crates/qrow-core/src/catalog.rs) | Cache the schemas, relations, and columns of a connection or of a shared catalog, and refresh them in a [catalog worker](../crates/qrow-core/src/catalog/worker.rs). |
+| [dbt index](../crates/qrow-core/src/dbt.rs) | Read a dbt `manifest.json` into a compact index of models, sources, tests, lineage, and metrics, and save the index in a [binary form](../crates/qrow-core/src/dbt/saved.rs). The index keeps the position of each SQL text in the manifest, not the SQL. |
+| [Connector boundary](../crates/qrow-core/src/connector/mod.rs) | Define session operations independently of the UI. |
+| [HiveServer2 connector](../crates/qrow-core/src/connector/hive.rs) | Implement authentication, session work, and result decoding for Kyuubi. |
+| [Postgres connector](../crates/qrow-core/src/connector/postgres.rs) | Implement password authentication, TLS modes, cancellation, and text results for Postgres. |
+| [External authentication](../crates/qrow-core/src/external_auth.rs) | Share in-memory tokens and cancellable browser work; let each connector implement its challenge protocol. |
+| [Trino connector](../crates/qrow-core/src/connector/trino.rs) | Implement HTTP statements, session headers, cancellation, metadata, and bounded temporary results. |
+| [SASL transport](../crates/qrow-core/src/connector/sasl.rs) | Open plain or TLS transports and send the SASL PLAIN password or access token. |
+| [TLS](../crates/qrow-core/src/tls.rs) | Verify servers against the system trust store, with the Windows certificate verifier on Windows, or a synthetic authority in tests. |
+| [Sign-ins](../crates/qrow-core/src/oidc/) | Run the OpenID Connect browser sign-in, validate ID tokens, and give access tokens to connections. |
+| [Response protocol](../crates/qrow-core/src/connector/protocol.rs) | Bound response bytes and allocation before Thrift decoding. |
 | [Build identity](../crates/qrow-build-info/) | Record the Git commit, release version, and update channel in a leaf crate, separate from the generated Thrift crate and the Windows resource script. |
 | [Thrift bindings](../crates/qrow-thrift/) | Hold the generated HiveServer2 Thrift types in a separate crate so edits to Qrow do not recompile them. |
-| [Storage](../src/storage.rs) | Manage `settings.json`, `workspaces.json`, per-workspace locks and background savers, machine-local `window.json`, sequential [schema migrations](../src/storage/migrations.rs), and password and token stores. |
-| [Workspace export](../src/model/workspace_export.rs) | Export and import portable `.qrow-workspace.json` bundles with an explicit field whitelist and fresh identifiers. |
-| [Updates](../src/update.rs) | Find a newer release of the build channel, verify its signed checksums and package, and install the Linux archive or the macOS DMG, or run the Windows installer. Detect installations that a package manager owns. |
+| [Storage](../crates/qrow-core/src/storage.rs) | Manage `settings.json`, `workspaces.json`, per-workspace locks and background savers, machine-local `window.json`, sequential [schema migrations](../crates/qrow-core/src/storage/migrations.rs), and password and token stores. |
+| [Workspace export](../crates/qrow-core/src/model/workspace_export.rs) | Export and import portable `.qrow-workspace.json` bundles with an explicit field whitelist and fresh identifiers. |
+| [Updates](../crates/qrow-core/src/update.rs) | Find a newer release of the build channel, verify its signed checksums and package, and install the Linux archive or the macOS DMG, or run the Windows installer. Detect installations that a package manager owns. |
 | [Update UI](../src/ui/updates.rs) | Run the daily check, download in the background, show the update toasts and the About status, restart into the new version, and report an update that did not install. |
 
-The [core library](../src/lib.rs) builds without the `ui` feature. The UI
-modules are in the same library behind the `ui` feature, and the application
-binary only opens the window. This separation permits headless core tests and
-keeps connector behavior independent of editor controls. UI integration tests
-use the library to open the real window with a temporary workspace,
-synthetic passwords, and a mock sign-in provider.
+The [core library](../crates/qrow-core/src/lib.rs) lives in its own `qrow-core`
+workspace crate with no GPUI dependency, and the [root crate](../src/lib.rs)
+re-exports its modules alongside the UI modules behind the `ui` feature. The
+application binary only opens the window. This separation lets `qrow-core`
+compile in parallel with GPUI, avoids recompiling core on UI edits, permits
+headless core tests, and keeps connector behavior independent of editor
+controls. UI integration tests use the root library to open the real window with
+a temporary workspace, synthetic passwords, and a mock sign-in provider.
 
 ## Query data flow
 
@@ -103,7 +105,7 @@ input, focus, or window activation. Then the caret stays visible and does not
 blink, because each blink repaints the window. There is no continuous idle
 repaint loop.
 
-A [transcript writer](../src/assistant/transcripts.rs) thread saves the
+A [transcript writer](../crates/qrow-core/src/assistant/transcripts.rs) thread saves the
 [copies of assistant conversations](assistant.md#saved-conversations). It
 writes each file atomically, and it writes only the last version when several
 saves of one file wait. A conversation that you open reads its file on a
@@ -126,7 +128,7 @@ does not stop in 1.5 seconds.
 Claude Code calls the Qrow tools through an MCP server that Qrow declares in
 the launch arguments. Claude Code sends the MCP messages to Qrow on the same
 stream-json connection, so Qrow does not open a port or a socket. The
-[Claude Code harness](../src/assistant/claude.rs) keeps all Claude Code
+[Claude Code harness](../crates/qrow-core/src/assistant/claude.rs) keeps all Claude Code
 message shapes in one module. Quit waits up to 2 seconds for these threads. The idle stop uses
 one window timer, and it does not poll.
 

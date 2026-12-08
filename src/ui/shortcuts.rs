@@ -379,6 +379,14 @@ fn base_commands() -> Vec<Command> {
             [(InspectCell, None)]
         ),
         command!(
+            "toggle_chart",
+            "Toggle Chart",
+            Results,
+            Window,
+            Unset,
+            [(ToggleChart, None)]
+        ),
+        command!(
             "pin_result",
             "Pin Result",
             Results,
