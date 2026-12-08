@@ -340,6 +340,15 @@ fn settings_change_sizes_fonts_and_keyword_case_and_restore_defaults(cx: &mut Te
     assert_eq!(app.stepper(cx, "setting-logs-font-size"), "13");
     app.select(cx, "setting-logs-font-family", "System Font");
 
+    app.fill_labelled(cx, "Search...", "chart");
+    app.wait_for(cx, "setting-chart-font-size");
+    assert_eq!(app.stepper(cx, "setting-chart-font-size"), "10");
+    app.step(cx, "setting-chart-font-size", "increment", "11");
+    app.select(cx, "setting-chart-font-family", "System Font");
+    wait_saved(&app, cx, "the chart font", |w| {
+        w.settings.chart_font_size == 11. && w.settings.chart_font_family == ".SystemUIFont"
+    });
+
     app.fill_labelled(cx, "Search...", "");
     app.reset_settings_page(cx, "Reset appearance");
     app.fill_labelled(cx, "Search...", "messages");
@@ -375,6 +384,8 @@ fn settings_change_sizes_fonts_and_keyword_case_and_restore_defaults(cx: &mut Te
             && w.settings.logs_font_family == "JetBrains Mono"
             && w.settings.ui_font_family == "IBM Plex Sans"
             && w.settings.assistant_font_family == "IBM Plex Sans"
+            && w.settings.chart_font_family == "IBM Plex Sans"
+            && w.settings.chart_font_size == 10.
     });
 }
 

@@ -74,11 +74,9 @@ def build(full, target_name=None):
     selectors = platforms.suites(target, full)
     value = contract.plan(ROOT, target.name, selectors, runtime)
     contract.atomic_json(BASE / "plan.json", value)
-    measurement = full and target.name == "macos-arm64"
-    preparation = contract.plan(ROOT, target.name, selectors + (["perf-ui", "perf-e2e"] if measurement else []), runtime)
     if cli.install_tools(["cargo-nextest"]):
         raise ValueError("Cannot install nextest")
-    builds.prepare(preparation, ROOT, PREPARED, runner.Output(False))
+    builds.prepare(value, ROOT, PREPARED, runner.Output(False))
     package = {"linux": "linux-package", "windows": "windows-package"}.get(target.system, "package")
     with cargo_target(target, cross):
         checked(["run", *(["clippy-native"] if target.name in platforms.LINT_TARGETS else []), package, "--fail-fast"])
@@ -152,9 +150,6 @@ def test(full):
     cli.print_summary(result)
     if result["exit_code"]:
         raise ValueError("Native tests failed")
-    if full and host_target().name == "macos-arm64":
-        checked(["run", "perf-ui", "perf-e2e", "perf-package", "--runtime", "native", "--report-only",
-                 "--reuse-builds", str(PREPARED / "manifest.json")])
 
 
 if __name__ == "__main__":

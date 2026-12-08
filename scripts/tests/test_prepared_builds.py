@@ -32,9 +32,10 @@ class VariantTests(unittest.TestCase):
         self.assertIn("ci", runtime)
 
     def test_multiple_target_flags_are_unioned_then_intersected_with_filters(self):
-        command = ["cargo", "nextest", "run", "--features", "ui-test", "--lib", "--test", "integration",
+        command = ["cargo", "nextest", "run", "--workspace", "--features", "qrow/ui-test", "--lib", "--test", "integration",
                    "-E", "not binary(ui)"]
-        _, selection, runtime = builds.split(command)
+        flags, selection, runtime = builds.split(command)
+        self.assertEqual(flags, ["--features", "qrow/ui-test", "--workspace"])
         self.assertEqual(selection, ["--lib", "--test", "integration"])
         self.assertIn("(kind(lib) | binary(=integration)) & (not binary(ui))", runtime)
         self.assertEqual(runtime.count("-E"), 1)

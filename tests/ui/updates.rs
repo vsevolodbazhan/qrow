@@ -506,7 +506,7 @@ fn a_cancelled_restart_does_not_restart_a_later_quit(cx: &mut TestAppContext) {
     app.wait_for(cx, "update-ready");
     // Running work makes Quit ask first.
     let guard = cx.update(|cx| {
-        cx.global::<qrow::export::Jobs>()
+        cx.global::<qrow::ui::ExportJobs>()
             .register(Arc::new(AtomicBool::new(false)))
     });
     let mut restart = cx.expect_restart();

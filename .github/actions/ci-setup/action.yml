@@ -1,8 +1,11 @@
 name: CI tools and native libraries
 description: Set up the pinned Python environment and required host libraries.
 inputs:
-  app:
-    description: Install application build and runtime libraries on Linux.
+  app-build:
+    description: Install application build libraries and lld on Linux.
+    default: "false"
+  app-runtime:
+    description: Install application runtime and isolated desktop/keyring packages on Linux.
     default: "false"
   static:
     description: Install script linters on Linux.
@@ -26,18 +29,40 @@ runs:
       env:
         RUST_TARGET: ${{ inputs.rust-target }}
       run: rustup target add "$RUST_TARGET"
-    - if: runner.os == 'Linux' && inputs.app == 'true'
+    - if: runner.os == 'Linux' && inputs.app-build == 'true'
       shell: bash
-      run: |
-        sh scripts/ci/linux-build-deps.sh
-        sudo apt-get install --yes xvfb xdotool mesa-vulkan-drivers dbus-daemon gnome-keyring
-    - if: inputs.static == 'true'
+      run: sh scripts/ci/linux-build-deps.sh
+    - if: runner.os == 'Linux' && inputs.app-runtime == 'true'
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install --yes shellcheck
-        go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-        echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+        sudo apt-get install --yes --no-install-recommends \
+          libfontconfig1 libvulkan1 libwayland-client0 libx11-6 \
+          libxcb-shape0 libxcb-xfixes0 libxcb1 libxkbcommon0 libxkbcommon-x11-0 \
+          xvfb xauth xdotool mesa-vulkan-drivers dbus-daemon dbus-bin gnome-keyring
+    - if: runner.os == 'Linux' && (inputs.app-build == 'true' || inputs.app-runtime == 'true')
+      shell: bash
+      run: echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+    - if: inputs.static == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v shellcheck >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends shellcheck
+        fi
+        actionlint_version="1.7.12"
+        actionlint_sha256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        actionlint_bin="$RUNNER_TEMP/ci-bin"
+        mkdir -p "$actionlint_bin"
+        archive="$RUNNER_TEMP/actionlint.tar.gz"
+        curl --fail --silent --show-error --location \
+          "https://github.com/rhysd/actionlint/releases/download/v${actionlint_version}/actionlint_${actionlint_version}_linux_amd64.tar.gz" \
+          --output "$archive"
+        echo "${actionlint_sha256}  ${archive}" | sha256sum --check --strict -
+        tar -C "$actionlint_bin" -xzf "$archive" actionlint
+        rm -f "$archive"
+        echo "$actionlint_bin" >> "$GITHUB_PATH"
     - if: runner.os == 'macOS' && inputs.java == 'true'
       shell: bash
       run: |

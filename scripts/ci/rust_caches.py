@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Delete the Rust build caches of `main` that a newer cache replaced or that no job uses.
 
-Swatinem/rust-cache names a cache `v0-rust-SHARED-OS-ARCH-ENV-LOCK`. The two
-hashes change with the toolchain and with `Cargo.lock`, and each change saves
-a new cache next to the old one. The old caches fill the repository cache
-limit. Of the caches with the same name before the hashes, this script keeps
-the newest and deletes the others. It also deletes the caches of shared keys
-that the workflow no longer uses.
+The custom Rust cache action names a cache `v1-rust-SHARED-OS-ARCH-RUSTC-DEPS`
+(earlier `Swatinem/rust-cache` caches used `v0-rust-...`, including `Windows_NT`
+for Windows runners). The two hashes change with the toolchain and with
+`Cargo.lock`, `Cargo.toml`, or `vendor/`, and each change saves a new cache
+next to the old one. The old caches fill the repository cache limit. Of the
+caches with the same name before the hashes, this script keeps the newest and
+deletes the others. It also deletes legacy `v0-rust` caches and caches of
+shared keys that the workflow no longer uses.
 
 Only pushes to `main` save these caches. Pull requests and release
 qualification restore them too, so the time of last use does not show which
@@ -21,7 +23,11 @@ import subprocess
 import sys
 
 REF = "refs/heads/main"
-RUST_KEY = re.compile(r"(?P<group>v0-rust-(?P<shared>.+)-(?:Linux|Darwin|Windows)-[^-]+)-[0-9a-f]{8}-[0-9a-f]{8}")
+CURRENT_PREFIX = "v1-rust"
+RUST_KEY = re.compile(
+    r"(?P<group>(?P<prefix>v[01]-rust)-(?P<shared>.+)-(?:Linux|Darwin|macOS|Windows(?:_NT)?)-[^-]+)"
+    r"-[0-9a-f]{8}-[0-9a-f]{8}"
+)
 # The rust-cache shared keys of the test workflow. A cache of another key
 # belongs to a removed or renamed job, and no job restores it again.
 # scripts/tests/test_workflows.py keeps this list equal to the workflow.
@@ -50,9 +56,10 @@ def superseded(caches):
 
 
 def retired(caches):
-    """The Rust caches of `main` whose shared key the workflow no longer uses."""
+    """The Rust caches of `main` whose prefix or shared key the workflow no longer uses."""
     return sorted((cache for cache in caches if cache["ref"] == REF and (match := RUST_KEY.fullmatch(cache["key"]))
-                   and match["shared"] not in CURRENT_KEYS), key=lambda cache: cache["key"])
+                   and (match["prefix"] != CURRENT_PREFIX or match["shared"] not in CURRENT_KEYS)),
+                  key=lambda cache: cache["key"])
 
 
 def stale(caches):

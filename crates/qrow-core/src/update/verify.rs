@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 
 /// The public key of the Qrow release key, in minisign format.
-pub const RELEASE_PUBLIC_KEY: &str = include_str!("../../assets/release/minisign.pub");
+pub const RELEASE_PUBLIC_KEY: &str = include_str!("../../../../assets/release/minisign.pub");
 
 /// A SHA-256 digest.
 pub type Digest = [u8; 32];

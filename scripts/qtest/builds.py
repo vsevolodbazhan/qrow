@@ -13,7 +13,7 @@ import targets
 
 # Fail closed on unknown build flags. Runtime flags stay in the nextest command.
 VALUE_FLAGS = {"--features", "--cargo-profile", "--target"}
-BOOL_FLAGS = {"--no-default-features", "--all-features", "--release"}
+BOOL_FLAGS = {"--no-default-features", "--all-features", "--release", "--workspace"}
 TARGET_FLAGS = {"--test", "--bin", "--example", "--bench"}
 
 

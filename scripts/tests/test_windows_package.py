@@ -200,7 +200,7 @@ class ScriptTests(unittest.TestCase):
         # administrator or a deployment tool does not.
         self.assertIn("WizardSilent and (ExpandConstant('{param:QROWRELAUNCH|0}') = '1')", script)
         # The flag matches the command line that Qrow passes.
-        self.assertIn('"/QROWRELAUNCH=1"', (ROOT / 'src/update.rs').read_text())
+        self.assertIn('"/QROWRELAUNCH=1"', (ROOT / 'crates/qrow-core/src/update.rs').read_text())
 
     def test_qualification_finds_the_install_by_the_app_id(self):
         qualify = (ROOT / 'scripts/package/qualify.py').read_text()

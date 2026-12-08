@@ -166,7 +166,7 @@ fn cancelling_a_downloaded_copy_preserves_the_clipboard(cx: &mut TestAppContext)
         cx,
         "the cancelled download to stop",
         QUERY_TIMEOUT,
-        |_, cx| cx.global::<qrow::export::Jobs>().active_count() == 0,
+        |_, cx| cx.global::<qrow::ui::ExportJobs>().active_count() == 0,
     );
     assert_eq!(
         cx.read_from_clipboard().unwrap().text().as_deref(),
@@ -470,7 +470,7 @@ fn kyuubi_all_rows_cancel_removes_the_output_and_releases_the_session(cx: &mut T
     app.click_labelled(cx, "Cancel");
     gate.resume();
     app.wait_until(cx, "cancelled export cleanup", QUERY_TIMEOUT, |_, cx| {
-        cx.global::<qrow::export::Jobs>().active_count() == 0
+        cx.global::<qrow::ui::ExportJobs>().active_count() == 0
             && app.status(cx).starts_with("Export download stopped")
     });
     assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
@@ -505,7 +505,7 @@ fn failed_cursor_download_retry_offers_a_reviewed_rerun(cx: &mut TestAppContext)
     });
     drop(gate);
     app.wait_until(cx, "failed download cleanup", QUERY_TIMEOUT, |_, cx| {
-        cx.global::<qrow::export::Jobs>().active_count() == 0
+        cx.global::<qrow::ui::ExportJobs>().active_count() == 0
             && app.status(cx).starts_with("Export download stopped")
     });
     app.click(cx, "results-panel-tab");

@@ -99,7 +99,7 @@ fn replay_publication_holds_the_profile_slot_and_retry_keeps_it_after_tab_close(
         .update_window(window.into(), |_, window, cx| {
             let job = dialog.read(cx);
             let profile = job.profile.as_ref().unwrap().clone();
-            let jobs = cx.global::<export::Jobs>().clone();
+            let jobs = cx.global::<ExportJobs>().0.clone();
             assert_eq!(jobs.active_count(), 1);
             assert!(
                 jobs.register_for_profile(Arc::new(AtomicBool::new(false)), None, profile.id, 1)
@@ -229,7 +229,7 @@ fn writer_thread_failure_leaves_the_cursor_available_and_reports_the_error(
         assert_eq!(owner.tabs[0].cursor, crate::worker::Cursor::Available);
         assert!(owner.tabs[0].download.is_none());
         assert!(owner.exports.is_empty());
-        assert_eq!(cx.global::<export::Jobs>().active_count(), 0);
+        assert_eq!(cx.global::<ExportJobs>().active_count(), 0);
     })
     .unwrap();
     assert!(!path.exists());
@@ -305,7 +305,7 @@ fn background_export_survives_tab_close_and_keeps_failure_until_dismissed(cx: &m
                 dialog.output_path = Some(PathBuf::from("a-very-long-export-filename-that-needs-to-be-truncated-in-the-progress-notification.csv"));
                 dialog.scope = Scope::Replay;
                 dialog.result.replay = Some(spool);
-                let jobs = cx.global::<export::Jobs>().clone();
+                let jobs = cx.global::<ExportJobs>().0.clone();
                 assert_eq!(
                     dialog
                         .all_source(&jobs, cx)
@@ -471,7 +471,7 @@ fn writer_failure_keeps_retry_and_disconnect_preserves_a_complete_preview(cx: &m
                 cx,
             )
         });
-        let jobs = cx.global::<export::Jobs>().clone();
+        let jobs = cx.global::<ExportJobs>().0.clone();
         dialog.update(cx, |dialog, cx| {
             dialog.scope = Scope::All;
             assert!(dialog.all_source(&jobs, cx).unwrap().is_none());
@@ -574,7 +574,7 @@ fn completed_export_preserves_an_unanswered_quit_warning(cx: &mut TestAppContext
             (
                 dialog.clone(),
                 dialog.read(cx).cancel.clone(),
-                cx.global::<export::Jobs>().clone(),
+                cx.global::<ExportJobs>().0.clone(),
                 original_focus,
             )
         })

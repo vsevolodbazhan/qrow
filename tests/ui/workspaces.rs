@@ -211,7 +211,7 @@ fn switching_workspace_while_export_runs_asks_for_confirmation(cx: &mut TestAppC
 
     // Register a running export job and attempt to switch back to Default.
     let cancel = Arc::new(AtomicBool::new(false));
-    let guard = cx.update(|cx| cx.global::<qrow::export::Jobs>().register(cancel.clone()));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel.clone()));
     app.dispatch(cx, qrow::ui::SwitchToWorkspace(default_id));
     app.wait_for(cx, "keep-working-switch");
     app.click(cx, "keep-working-switch");

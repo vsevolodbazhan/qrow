@@ -83,7 +83,7 @@ fn export_is_unavailable_before_a_result_has_columns(cx: &mut TestAppContext) {
 fn a_full_connection_rejects_run_export_after_save_before_credentials_or_sql(
     cx: &mut TestAppContext,
 ) {
-    use qrow::export::Jobs;
+    use qrow::ui::ExportJobs;
     use std::sync::{Arc, atomic::AtomicBool};
     let profile = offline_profile("One export slot");
     let id = profile.id;
@@ -98,7 +98,7 @@ fn a_full_connection_rejects_run_export_after_save_before_credentials_or_sql(
         },
     );
     let occupied = app.update(cx, |_, cx| {
-        cx.global::<Jobs>()
+        cx.global::<ExportJobs>()
             .register_for_profile(Arc::new(AtomicBool::new(false)), None, id, 1)
             .unwrap()
     });
@@ -127,7 +127,7 @@ fn a_full_connection_rejects_run_export_after_save_before_credentials_or_sql(
     assert_eq!(app.credentials.reads(), 0);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "Keep this file");
     app.update(cx, |_, cx| {
-        assert_eq!(cx.global::<Jobs>().active_count(), 1)
+        assert_eq!(cx.global::<ExportJobs>().active_count(), 1)
     });
     drop(occupied);
     app.click(cx, "export-cancel");
@@ -609,7 +609,7 @@ fn quit_with_an_active_export_keeps_the_writer_when_declined(cx: &mut TestAppCon
     };
     let app = demo(cx);
     let cancel = Arc::new(AtomicBool::new(false));
-    let guard = cx.update(|cx| cx.global::<qrow::export::Jobs>().register(cancel.clone()));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel.clone()));
     app.dispatch(cx, qrow::ui::Quit);
     app.wait_for(cx, "keep-working");
     app.click(cx, "keep-working");
@@ -626,7 +626,7 @@ fn confirmed_quit_cancels_an_export_before_waiting_for_cleanup(cx: &mut TestAppC
     };
     let app = demo(cx);
     let cancel = Arc::new(AtomicBool::new(false));
-    let guard = cx.update(|cx| cx.global::<qrow::export::Jobs>().register(cancel.clone()));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel.clone()));
     let worker_cancel = cancel.clone();
     let worker = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -645,7 +645,7 @@ fn confirmed_quit_cancels_an_export_before_waiting_for_cleanup(cx: &mut TestAppC
     worker.join().unwrap();
     assert!(cancel.load(Ordering::Relaxed));
     assert_eq!(
-        cx.update(|cx| cx.global::<qrow::export::Jobs>().active_count()),
+        cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().active_count()),
         0
     );
 }

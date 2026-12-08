@@ -14,12 +14,14 @@ mod dbt_details;
 mod demo;
 mod environment;
 mod export_dialog;
+pub use export_dialog::ExportJobs;
 mod format_sql;
 mod log_row;
 mod motion;
 mod output;
 mod palette;
 mod profile_view;
+mod result_chart;
 mod result_tabs;
 mod result_toolbar;
 mod results;
@@ -114,6 +116,7 @@ actions!(
         InspectMenuCell,
         PreviousInspectedRow,
         NextInspectedRow,
+        ToggleChart,
         ToggleActivity,
         OpenAbout,
         OpenSettings,
@@ -171,7 +174,7 @@ pub fn init(cx: &mut App) {
     if let Err(error) = cx.text_system().add_fonts(crate::assets::fonts()) {
         eprintln!("Could not load the bundled fonts: {error:#}");
     }
-    cx.set_global(crate::export::Jobs::default());
+    cx.set_global(ExportJobs::default());
     themes::init(cx);
     // Wide result sets need a persistent, discoverable horizontal scrollbar.
     Theme::set_scrollbar_mode(gpui_kit::component::scroll::ScrollbarMode::Always, cx);
@@ -250,6 +253,7 @@ fn set_menus(cx: &mut App, assistant_enabled: bool) {
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Toggle results", ToggleResults),
         MenuItem::action("Transpose result", TransposeResult),
+        MenuItem::action("Toggle chart", ToggleChart),
         MenuItem::action("Inspect cell", InspectCell),
         MenuItem::separator(),
     ];
@@ -509,6 +513,15 @@ impl Tab {
             .unwrap_or_else(|| &self.results[0])
     }
 
+    fn shown_result_mut(&mut self) -> &mut ResultTab {
+        let active = self.active_result;
+        if let Some(pos) = self.results.iter().position(|result| result.id == active) {
+            &mut self.results[pos]
+        } else {
+            &mut self.results[0]
+        }
+    }
+
     /// The result tab that receives the rows of the worker.
     fn live_result(&self) -> Option<&ResultTab> {
         self.live.and_then(|id| self.result(id))
@@ -692,6 +705,11 @@ struct ResultTab {
     /// The connection that ran the statement.
     profile: Option<Profile>,
     table: Entity<TableState<Results>>,
+    /// Whether this result tab currently shows the Chart view instead of the
+    /// result table.
+    chart_open: bool,
+    /// Lazily created chart view for this result tab.
+    chart: Option<Entity<result_chart::ResultChartView>>,
     _table_observe: Subscription,
     elapsed: Option<Duration>,
     /// The cursor closed before the server sent all rows.
@@ -714,6 +732,8 @@ impl ResultTab {
             sql: None,
             profile: None,
             table,
+            chart_open: false,
+            chart: None,
             _table_observe: table_observe,
             elapsed: None,
             unfetched: false,
@@ -1195,6 +1215,7 @@ impl Qrow {
         let needs_system_fonts = ![
             workspace.settings.editor_font_family.as_str(),
             workspace.settings.logs_font_family.as_str(),
+            workspace.settings.chart_font_family.as_str(),
             workspace.settings.assistant_font_family.as_str(),
             workspace.settings.ui_font_family.as_str(),
         ]
@@ -1232,6 +1253,17 @@ impl Qrow {
             workspace.settings.logs_font_family = Settings::default().logs_font_family;
             unavailable_font = true;
             let warning = "The saved Logs font is unavailable, so Qrow is using JetBrains Mono.";
+            if let Some(message) = &mut message {
+                message.push(' ');
+                message.push_str(warning);
+            } else {
+                message = Some(warning.into());
+            }
+        }
+        if !font_available(&workspace.settings.chart_font_family, &fonts) {
+            workspace.settings.chart_font_family = Settings::default().chart_font_family;
+            unavailable_font = true;
+            let warning = "The saved chart font is unavailable, so Qrow is using IBM Plex Sans.";
             if let Some(message) = &mut message {
                 message.push(' ');
                 message.push_str(warning);
@@ -1870,7 +1902,7 @@ impl Qrow {
         }
         self.finished = true;
         self.flush_window_bounds(true, cx);
-        cx.global::<crate::export::Jobs>().cancel();
+        cx.global::<ExportJobs>().cancel();
         self.sign_in_ui.cancel_all();
         self.assistant_state.save_transcripts = None;
         self.save_transcripts(None);
@@ -1924,7 +1956,7 @@ impl Qrow {
         }
         self.catalog.wait_for_shutdown(deadline);
         if !cx
-            .global::<crate::export::Jobs>()
+            .global::<ExportJobs>()
             .cancel_and_wait(Duration::from_secs(2))
         {
             eprintln!("An export destination did not stop before the shutdown deadline");
@@ -1933,7 +1965,7 @@ impl Qrow {
     fn active_work_description(&self, cx: &App) -> Option<&'static str> {
         let assistant = self.assistant_working();
         let query = self.tabs.iter().any(|tab| tab.busy);
-        if cx.global::<crate::export::Jobs>().active_count() > 0 {
+        if cx.global::<ExportJobs>().active_count() > 0 {
             return Some(if assistant || query {
                 "Exports and other work are still running. Quit now to stop them?"
             } else {
@@ -2000,7 +2032,7 @@ impl Qrow {
                                     let _ = quit_anyway.update(cx, |this, cx| {
                                         this.quit_warning_open = false;
                                         this.quit_work_confirmed = true;
-                                        cx.global::<crate::export::Jobs>().cancel();
+                                        cx.global::<ExportJobs>().cancel();
                                         this.request_quit(window, cx);
                                     });
                                 }),
@@ -2135,9 +2167,10 @@ impl Qrow {
         self.dirty = Some(Instant::now());
         let _ = self.wake.try_send(());
         self.sync_search_scope(cx);
-        // The UI scale and the Logs font settings change here.
+        // The UI scale and the Logs and chart font settings change here.
         self.sync_activity_typography(cx);
         self.sync_output_typography();
+        self.sync_chart_typography(cx);
         cx.notify();
     }
     /// Notes an edit of the SQL of a tab, which the workspace saves after a
@@ -3697,6 +3730,32 @@ impl Qrow {
             self.changed(cx);
         }
     }
+    fn set_chart_font(&mut self, font: String, cx: &mut Context<Self>) {
+        if (is_bundled_or_system_font(&font) || font_available(&font, self.ensure_fonts(cx)))
+            && self.settings.chart_font_family != font
+        {
+            self.settings.chart_font_family = font;
+            self.changed(cx);
+        }
+    }
+    /// The axis label font of Result Charts, with the UI scale.
+    fn chart_font(&self) -> result_chart::ChartFont {
+        result_chart::ChartFont {
+            family: self.settings.chart_font_family.clone().into(),
+            size: self.ui_px(self.settings.chart_font_size),
+        }
+    }
+    /// Give the open charts of all tabs the chart font from Settings.
+    fn sync_chart_typography(&mut self, cx: &mut Context<Self>) {
+        let font = self.chart_font();
+        for tab in &self.tabs {
+            for result in &tab.results {
+                if let Some(chart) = &result.chart {
+                    chart.update(cx, |view, cx| view.set_font(font.clone(), cx));
+                }
+            }
+        }
+    }
     fn set_assistant_font(&mut self, font: String, cx: &mut Context<Self>) {
         if (is_bundled_or_system_font(&font) || font_available(&font, self.ensure_fonts(cx)))
             && self.settings.assistant_font_family != font
@@ -3732,6 +3791,8 @@ impl Qrow {
         self.settings.logs_font_family = settings.logs_font_family;
         self.settings.logs_font_size = settings.logs_font_size;
         self.settings.logs_line_height = settings.logs_line_height;
+        self.settings.chart_font_family = settings.chart_font_family;
+        self.settings.chart_font_size = settings.chart_font_size;
         self.settings.assistant_font_family = settings.assistant_font_family;
         self.settings.assistant_font_size = settings.assistant_font_size;
         self.settings.assistant_line_height = settings.assistant_line_height;

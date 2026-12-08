@@ -271,3 +271,69 @@ fn a_wheel_step_from_the_end_moves_the_transcript_by_its_delta(cx: &mut TestAppC
         });
     }
 }
+
+fn multi_click(
+    window: &mut Window,
+    position: Point<Pixels>,
+    clicks: usize,
+    cx: &mut gpui_kit::App,
+) {
+    window.activate_window();
+    for click_count in 1..=clicks {
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::default(),
+                click_count,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    }
+    window.render_frame(cx);
+}
+
+/// A triple click selects the whole message, also in the empty space after
+/// the last line of a wrapped message, where no character is under the
+/// pointer.
+#[gpui_kit::test]
+fn a_triple_click_after_the_last_line_selects_the_message(cx: &mut TestAppContext) {
+    let (directory, codex) = FakeCodex::new();
+    let workspace = codex.workspace(Workspace::default());
+    let app = TestApp::launch_in(cx, directory, workspace, MemoryCredentials::default());
+    app.open_assistant(cx);
+    app.show_conversation(cx);
+    let message = "Count the weekend before last, then the weekend before that one, and stop";
+    app.send(cx, message);
+    app.wait_idle(cx);
+    app.settle(cx);
+    app.update(cx, |window, cx| {
+        let label = format!("You: {message}");
+        let bubble = elements(window)
+            .into_iter()
+            .find(|element| element.label() == Some(label.as_str()))
+            .expect("the user message")
+            .bounds();
+        let line = bubble.size.height / 3.;
+        assert!(
+            line > px(10.),
+            "the message must wrap to more than one line: {bubble:?}"
+        );
+        // Past the end of the last line, inside the text.
+        let past_end = point(bubble.right() - px(2.), bubble.bottom() - px(2.));
+        multi_click(window, past_end, 3, cx);
+        assert_eq!(TextSelection::selected_text(window, cx), message);
+    });
+}
