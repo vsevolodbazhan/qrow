@@ -240,6 +240,14 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
         let icon_lead = lead(window, 0, "cell-inspector-mode-formatted-content");
         let text_lead = lead(window, 1, "cell-inspector-mode-raw");
         assert_eq!(text_lead - icon_lead, px(3.));
+        // The labels have about the vertical space of the size tags.
+        let raw_tab = window.within("cell-inspector-mode").find(1).bounds();
+        let raw = window.find("cell-inspector-mode-raw").bounds();
+        assert!(raw.top() - raw_tab.top() >= px(4.), "{raw:?} {raw_tab:?}");
+        assert!(
+            raw_tab.bottom() - raw.bottom() >= px(4.),
+            "{raw:?} {raw_tab:?}"
+        );
         // Lines wrap by default.
         assert_eq!(
             label(window, "cell-inspector-wrap").as_deref(),
