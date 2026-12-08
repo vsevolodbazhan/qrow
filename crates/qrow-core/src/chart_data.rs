@@ -273,99 +273,133 @@ pub enum ChartDataset {
     Empty(EmptyReason),
 }
 
+/// What a chart summary tag counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryKind {
+    /// Rows of the result that the chart reads.
+    Rows,
+    /// Line points left after downsampling, of all points.
+    Sampled,
+    /// Bars shown, of all categories.
+    Categories,
+    /// Scatter points drawn, of all valid points.
+    Points,
+    /// Values that a histogram counts.
+    Values,
+    /// Histogram bins.
+    Bins,
+    /// Rows with NULL or non-numeric values in a charted column.
+    Skipped,
+}
+
+/// One count of the chart scope, shown as a tag on the chart controls bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryTag {
+    pub kind: SummaryKind,
+    /// The tag text, for example "7 rows".
+    pub label: String,
+    /// The count without its noun, for example "7", for a label-value list.
+    pub value: String,
+}
+
+impl SummaryTag {
+    fn new(kind: SummaryKind, label: String, value: String) -> Self {
+        Self { kind, label, value }
+    }
+
+    fn count(kind: SummaryKind, count: usize, one: &str, many: &str) -> Self {
+        let value = crate::logs::group_digits(count);
+        let noun = if count == 1 { one } else { many };
+        Self::new(kind, format!("{value} {noun}"), value)
+    }
+
+    fn part(kind: SummaryKind, label: String, shown: usize, total: usize) -> Self {
+        let value = format!(
+            "{} of {}",
+            crate::logs::group_digits(shown),
+            crate::logs::group_digits(total)
+        );
+        Self::new(kind, label, value)
+    }
+
+    fn skipped(null_rows: usize) -> Option<Self> {
+        (null_rows > 0).then(|| {
+            let value = crate::logs::group_digits(null_rows);
+            Self::new(SummaryKind::Skipped, format!("{value} skipped"), value)
+        })
+    }
+}
+
 impl ChartDataset {
-    /// Short scope note shown on the right of the chart controls bar.
-    pub fn summary(&self) -> String {
-        match self {
+    /// The scope of the chart, one tag for each count.
+    pub fn summary(&self) -> Vec<SummaryTag> {
+        let (mut tags, null_rows) = match self {
             Self::Line(s) => {
-                let mut parts = vec![format!(
-                    "{} {}",
-                    crate::logs::group_digits(s.total_rows),
-                    if s.total_rows == 1 { "row" } else { "rows" }
+                let mut tags = vec![SummaryTag::count(
+                    SummaryKind::Rows,
+                    s.total_rows,
+                    "row",
+                    "rows",
                 )];
                 if let Some(original) = s.downsampled_from {
-                    parts.push(format!(
-                        "sampled {} of {}",
-                        crate::logs::group_digits(s.points.len()),
-                        crate::logs::group_digits(original)
+                    tags.push(SummaryTag::part(
+                        SummaryKind::Sampled,
+                        format!(
+                            "Sampled {} of {}",
+                            crate::logs::group_digits(s.points.len()),
+                            crate::logs::group_digits(original)
+                        ),
+                        s.points.len(),
+                        original,
                     ));
                 }
-                if s.null_rows > 0 {
-                    parts.push(format!(
-                        "{} skipped",
-                        crate::logs::group_digits(s.null_rows)
-                    ));
-                }
-                parts.join(" · ")
+                (tags, s.null_rows)
             }
             Self::Bar(s) => {
-                let mut parts = Vec::new();
-                if s.truncated_categories {
-                    parts.push(format!(
-                        "Top {} of {} categories",
+                let tag = if s.truncated_categories {
+                    SummaryTag::part(
+                        SummaryKind::Categories,
+                        format!(
+                            "Top {} of {} categories",
+                            s.bars.len(),
+                            crate::logs::group_digits(s.total_categories)
+                        ),
                         s.bars.len(),
-                        crate::logs::group_digits(s.total_categories)
-                    ));
+                        s.total_categories,
+                    )
                 } else {
-                    parts.push(format!(
-                        "{} {}",
-                        crate::logs::group_digits(s.total_rows),
-                        if s.total_rows == 1 { "row" } else { "rows" }
-                    ));
-                }
-                if s.null_rows > 0 {
-                    parts.push(format!(
-                        "{} skipped",
-                        crate::logs::group_digits(s.null_rows)
-                    ));
-                }
-                parts.join(" · ")
+                    SummaryTag::count(SummaryKind::Rows, s.total_rows, "row", "rows")
+                };
+                (vec![tag], s.null_rows)
             }
             Self::Scatter(s) => {
-                let mut parts = Vec::new();
-                if s.sampled {
-                    parts.push(format!(
-                        "Sampled {} of {} points",
-                        crate::logs::group_digits(s.points.len()),
-                        crate::logs::group_digits(s.valid_points)
-                    ));
+                let tag = if s.sampled {
+                    SummaryTag::part(
+                        SummaryKind::Points,
+                        format!(
+                            "Sampled {} of {} points",
+                            crate::logs::group_digits(s.points.len()),
+                            crate::logs::group_digits(s.valid_points)
+                        ),
+                        s.points.len(),
+                        s.valid_points,
+                    )
                 } else {
-                    parts.push(format!(
-                        "{} {}",
-                        crate::logs::group_digits(s.points.len()),
-                        if s.points.len() == 1 {
-                            "point"
-                        } else {
-                            "points"
-                        }
-                    ));
-                }
-                if s.null_rows > 0 {
-                    parts.push(format!(
-                        "{} skipped",
-                        crate::logs::group_digits(s.null_rows)
-                    ));
-                }
-                parts.join(" · ")
+                    SummaryTag::count(SummaryKind::Points, s.points.len(), "point", "points")
+                };
+                (vec![tag], s.null_rows)
             }
-            Self::Histogram(s) => {
-                let mut parts = vec![format!(
-                    "{} {} · {} {}",
-                    crate::logs::group_digits(s.valid_rows),
-                    if s.valid_rows == 1 { "value" } else { "values" },
-                    s.bin_count,
-                    if s.bin_count == 1 { "bin" } else { "bins" }
-                )];
-                if s.null_rows > 0 {
-                    parts.push(format!(
-                        "{} skipped",
-                        crate::logs::group_digits(s.null_rows)
-                    ));
-                }
-                parts.join(" · ")
-            }
-            Self::Empty(_) => String::new(),
-        }
+            Self::Histogram(s) => (
+                vec![
+                    SummaryTag::count(SummaryKind::Values, s.valid_rows, "value", "values"),
+                    SummaryTag::count(SummaryKind::Bins, s.bin_count, "bin", "bins"),
+                ],
+                s.null_rows,
+            ),
+            Self::Empty(_) => return Vec::new(),
+        };
+        tags.extend(SummaryTag::skipped(null_rows));
+        tags
     }
 }
 
@@ -1659,6 +1693,30 @@ mod tests {
         assert_eq!(series.bars[1].label, "LHR");
         assert_eq!(series.bars[1].value, 300.0);
         assert_eq!(series.null_rows, 1);
+    }
+
+    #[test]
+    fn summary_gives_one_tag_for_each_count() {
+        let columns = cols(&[("route", "STRING"), ("fare", "DOUBLE")]);
+        let rows = make_rows(vec![
+            vec![Some("BKK"), Some("100")],
+            vec![Some("LHR"), Some("300")],
+            vec![Some("LHR"), None],
+        ]);
+        let cfg = ChartConfig::auto_detect(&columns, &rows);
+        let tags = build_dataset(&columns, &rows, &cfg).summary();
+        let parts: Vec<_> = tags
+            .iter()
+            .map(|tag| (tag.kind, tag.label.as_str(), tag.value.as_str()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (SummaryKind::Rows, "3 rows", "3"),
+                (SummaryKind::Skipped, "1 skipped", "1"),
+            ]
+        );
+        assert!(tags.iter().all(|tag| !tag.label.contains('·')));
     }
 
     #[test]

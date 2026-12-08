@@ -5,7 +5,7 @@
 use super::*;
 use crate::chart_data::{
     self, Aggregation, BinCount, ChartConfig, ChartDataset, ChartKind, ColumnRole, EmptyReason,
-    HistogramSeries, LineSeries, ScatterPoint, ScatterSeries,
+    HistogramSeries, LineSeries, ScatterPoint, ScatterSeries, SummaryKind, SummaryTag,
 };
 use crate::model::Column;
 use gpui_kit::assets::IconName as AssetIconName;
@@ -738,22 +738,10 @@ impl ResultChartView {
                 })
             })
             .when(is_full && !summary.is_empty(), |bar| {
-                bar.child(div().flex_1().min_w_0()).child(
-                    div()
-                        .id("result-chart-summary")
-                        .test_support()
-                        .role(Role::Label)
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .aria_label(summary.clone())
-                        .child(summary.clone()),
-                )
+                bar.child(div().flex_1().min_w_0())
+                    .child(summary_tags(&summary, cx))
             })
             .when(!is_full && !summary.is_empty(), |bar| {
-                let details_label: SharedString = format!("Chart details: {summary}").into();
-                let popover_text: SharedString = summary.into();
                 bar.child(
                     Popover::new(SharedString::from(format!(
                         "chart-summary-popover-{result_id}"
@@ -763,20 +751,10 @@ impl ResultChartView {
                             .ghost()
                             .small()
                             .icon(IconName::Info)
-                            .tooltip(details_label.clone())
-                            .accessibility_label(details_label),
+                            .tooltip("Show chart details")
+                            .accessibility_label("Show chart details"),
                     )
-                    .content(move |_, _, cx| {
-                        div()
-                            .id("chart-summary-popover-content")
-                            .test_support()
-                            .role(Role::Label)
-                            .aria_label(popover_text.clone())
-                            .text_xs()
-                            .text_color(cx.theme().foreground)
-                            .child(popover_text.clone())
-                            .into_any_element()
-                    }),
+                    .content(move |_, _, cx| summary_details(&summary, cx).into_any_element()),
                 )
             })
             .into_any_element()
@@ -1010,6 +988,96 @@ enum ControlsTier {
     Full,
     Compact,
     Overflow,
+}
+
+/// The tooltip title and the details name of a chart summary tag.
+fn summary_title(kind: SummaryKind) -> &'static str {
+    match kind {
+        SummaryKind::Rows => "Rows",
+        SummaryKind::Sampled => "Sampled Points",
+        SummaryKind::Categories => "Shown Categories",
+        SummaryKind::Points => "Points",
+        SummaryKind::Values => "Values",
+        SummaryKind::Bins => "Bins",
+        SummaryKind::Skipped => "Skipped Rows",
+    }
+}
+
+fn summary_id(kind: SummaryKind) -> &'static str {
+    match kind {
+        SummaryKind::Rows => "chart-rows",
+        SummaryKind::Sampled => "chart-sampled",
+        SummaryKind::Categories => "chart-categories",
+        SummaryKind::Points => "chart-points",
+        SummaryKind::Values => "chart-values",
+        SummaryKind::Bins => "chart-bins",
+        SummaryKind::Skipped => "chart-skipped",
+    }
+}
+
+/// The chart scope as count tags, like the counts of the Result toolbar.
+fn summary_tags(summary: &[SummaryTag], cx: &App) -> impl IntoElement {
+    h_flex()
+        .id("result-chart-summary")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Chart Details")
+        .flex_shrink_0()
+        .gap_2()
+        .children(summary.iter().map(|tag| {
+            let kind = tag.kind;
+            div()
+                .id(summary_id(tag.kind))
+                .test_support()
+                .role(Role::Label)
+                .whitespace_nowrap()
+                .aria_label(tag.label.clone())
+                .tooltip(move |window, cx| {
+                    StatusTooltip::new(summary_title(kind), "")
+                        .when(kind == SummaryKind::Skipped, |tooltip| {
+                            tooltip.detail("Rows with NULL or non-numeric values.")
+                        })
+                        .build(None, window, cx)
+                })
+                .child(
+                    super::result_toolbar::ResultSummary::neutral_tag(cx).child(tag.label.clone()),
+                )
+        }))
+}
+
+/// The chart scope in the details popover: a name and a count on each row,
+/// like the Result Details popover.
+fn summary_details(summary: &[SummaryTag], cx: &App) -> impl IntoElement {
+    v_flex()
+        .id("chart-summary-popover-content")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Chart Details")
+        .gap_2()
+        .text_sm()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Chart Details"),
+        )
+        .children(summary.iter().map(|tag| {
+            let name = summary_title(tag.kind);
+            h_flex()
+                .id(SharedString::from(format!(
+                    "{}-detail",
+                    summary_id(tag.kind)
+                )))
+                .test_support()
+                .role(Role::Label)
+                .aria_label(format!("{name}: {}", tag.value))
+                .items_center()
+                .justify_between()
+                .gap_6()
+                .child(name)
+                .child(
+                    super::result_toolbar::ResultSummary::neutral_tag(cx).child(tag.value.clone()),
+                )
+        }))
 }
 
 /// Chooses between the full chart controls bar (fixed-width pickers + inline

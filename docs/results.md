@@ -177,9 +177,11 @@ Limitations:
   sort as text.
 - **Line** charts downsample to at most 500 points. **Bar** charts show at most
   the top 30 categories (largest by absolute value). **Scatter** plots sample at
-  most 4,000 points. The summary at the right of the controls bar (or the info
-  button at narrow widths) reports sampling, category caps, and skipped `NULL`
-  or non-numeric rows.
+  most 4,000 points. Neutral tags at the right of the controls bar show the
+  chart scope: rows, points, or values, sampling, category caps, histogram
+  bins, and rows skipped because of `NULL` or non-numeric values. At narrow
+  widths, click **Show chart details** to read the same counts in
+  **Chart Details**.
 - The chart type, column, aggregation, and bin choices stay in memory and do
   not save to the workspace.
 
