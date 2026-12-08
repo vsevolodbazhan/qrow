@@ -93,6 +93,38 @@ Selection and copy follow the layout on the screen. See
 [Select and copy cells](#select-and-copy-cells). Exports always use the
 standard layout.
 
+## Inspect a cell
+
+The Cell Value Inspector shows the full value of one cell in a side sheet. Use
+it to read long text, JSON, and nested values such as Spark structs, maps, and
+arrays without leaving Qrow.
+
+To open the inspector:
+
+- Double-click a cell in the result table.
+- Right-click a cell and select **Inspect cell…**.
+- Select a cell and click **Inspect cell** in the result toolbar, or select
+  **View → Inspect cell**.
+
+The sheet header shows the column name, the column type, and the row number.
+Use **Previous row** and **Next row** in the header to step through rows in the
+same column. While the sheet stays open, selecting another cell in the result
+table updates the inspector automatically. Press **Escape** or click the close
+button to close the sheet and return focus to the table.
+
+Qrow detects JSON values and formats them with 2-space indentation and syntax
+highlighting. For Spark, Trino, and Postgres nested values that are not JSON
+(for example structs, maps, arrays, and records), Qrow formats the structure
+with indentation. Click **Formatted** or **Raw** to switch views. Click
+**Wrap lines** to wrap or unwrap long lines. Click **Copy value** (or **Copy
+formatted value**) to copy the displayed text to the clipboard.
+
+Limitations:
+
+- Automatic formatting skips values larger than 1 MB and shows the raw text.
+- JSON syntax highlighting skips formatted text larger than 256 KB.
+- The inspector reads only downloaded rows in the result tab.
+
 ## Chart a result
 
 Each result tab can switch between the result table and a lightweight chart.

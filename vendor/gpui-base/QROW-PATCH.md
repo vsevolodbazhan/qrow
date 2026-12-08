@@ -195,6 +195,11 @@ as one unit.
   messages as inline reference chips. The test
   `inline_text_plugin_splits_plain_text_but_skips_code_spans` in
   `src/text/format/markdown.rs` checks the parser hook.
+- `src/sheet.rs`: `Sheet` installs its `"sheet"` focus trap only when an
+  overlay is present (`self.overlay.is_some()`). A non-modal sheet without an
+  overlay does not trap `Tab`/`Shift+Tab` inside the drawer. The unit test
+  `non_modal_sheet_without_overlay_does_not_register_focus_trap` in
+  `src/sheet.rs` and Qrow's `cell_inspector` UI test check this behavior.
 - `src/text/inline.rs`: a triple click selects the whole text run also when
   the pointer is past the end of a wrapped line, where the layout has no
   character under it. Before, `selection_for_multi_click` needed a character

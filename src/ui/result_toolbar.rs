@@ -204,6 +204,7 @@ impl Qrow {
         let pages = data.pagination.pages(data.rows.len());
         let export_disabled = data.columns.is_empty();
         let transposed = data.transposed;
+        let has_selection = data.selection.is_some();
         let chart_open = result.chart_open;
         // Without a result set, counts and pages describe nothing.
         let no_result = data.columns.is_empty();
@@ -280,6 +281,7 @@ impl Qrow {
                         h_flex()
                             .gap_1()
                             .when(overflow_view_actions, |actions| {
+                                let inspect_disabled = no_result || !has_selection;
                                 let chart_label = if chart_open {
                                     "Show table"
                                 } else {
@@ -300,6 +302,11 @@ impl Qrow {
                                         .accessibility_label("More result actions")
                                         .on_click(cx.listener(
                                             move |this, event: &ClickEvent, window, cx| {
+                                                let inspect = cx.listener(
+                                                    |this, _: &ClickEvent, window, cx| {
+                                                        this.inspect_selected_cell(window, cx)
+                                                    },
+                                                );
                                                 let chart = cx.listener(
                                                     |this, _: &ClickEvent, window, cx| {
                                                         this.toggle_chart(window, cx)
@@ -314,6 +321,12 @@ impl Qrow {
                                                     event.position(),
                                                     move |menu, _, _| {
                                                         menu.item(
+                                                            PopupMenuItem::new("Inspect cell…")
+                                                                .action(Box::new(InspectCell))
+                                                                .disabled(inspect_disabled)
+                                                                .on_click(inspect),
+                                                        )
+                                                        .item(
                                                             PopupMenuItem::new(chart_label)
                                                                 .action(Box::new(ToggleChart))
                                                                 .disabled(no_result)
@@ -335,6 +348,24 @@ impl Qrow {
                             })
                             .when(!overflow_view_actions, |actions| {
                                 actions
+                                    .child({
+                                        Button::new("inspect-cell")
+                                            .small()
+                                            .ghost()
+                                            .icon(Icon::new(AssetIconName::Eye))
+                                            .accessibility_label("Inspect cell")
+                                            .disabled(no_result || !has_selection)
+                                            .map(|mut button| {
+                                                button.interactivity().tooltip(
+                                                    StatusTooltip::new("Inspect cell", "")
+                                                        .for_action(&InspectCell, None),
+                                                );
+                                                button
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.inspect_selected_cell(window, cx)
+                                            }))
+                                    })
                                     .child({
                                         let label = if chart_open {
                                             "Show table"

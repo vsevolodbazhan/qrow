@@ -371,6 +371,14 @@ fn base_commands() -> Vec<Command> {
             [(TransposeResult, None)]
         ),
         command!(
+            "inspect_cell",
+            "Inspect Cell",
+            Results,
+            Window,
+            Unset,
+            [(InspectCell, None)]
+        ),
+        command!(
             "toggle_chart",
             "Toggle Chart",
             Results,
@@ -795,10 +803,12 @@ fn base_commands() -> Vec<Command> {
     commands
 }
 
-/// Bindings that are not commands: Escape closes Activity and Settings, and
-/// Escape / Secondary+Shift+Enter act on a pending assistant query approval.
+/// Bindings that are not commands: Escape closes Activity, Settings, and an
+/// open non-modal side sheet; Escape / Secondary+Shift+Enter act on a pending
+/// assistant query approval.
 fn fixed_bindings() -> Vec<KeyBinding> {
     vec![
+        KeyBinding::new("escape", gpui_kit::base::actions::Cancel, Some(WORKSPACE)),
         KeyBinding::new(
             "escape",
             activity_view::CloseActivity,

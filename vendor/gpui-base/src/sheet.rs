@@ -120,49 +120,55 @@ impl RenderOnce for Sheet {
         let escape_request = request_close.clone();
         let escape_notify = on_close.clone();
 
-        anchored().position(point(px(0.), px(0.))).child(
-            self.base
-                .id("sheet-host")
-                .test_support()
-                .absolute()
-                .top_0()
-                .left_0()
-                .w(viewport.width)
-                .h(viewport.height)
-                .key_context(CONTEXT)
-                .track_focus(&self.focus)
-                .focus_trap("sheet", &self.focus)
-                .on_action(move |_: &Cancel, window, cx| {
-                    cx.propagate();
-                    close(&escape_request, &escape_notify, window, cx);
-                })
-                .when_some(self.overlay, |this, overlay| {
-                    let request_close = request_close.clone();
-                    let on_close = on_close.clone();
-                    let dismiss_before_y = self.dismiss_before_y;
-                    let overlay_interactive = self.overlay_interactive;
-                    let overlay_closable = self.overlay_closable;
-                    this.child(overlay).child(div().absolute().inset_0().when(
-                        overlay_interactive,
-                        |this| {
-                            this.on_any_mouse_down(move |event, window, cx| {
-                                if !overlay_interactive {
-                                    return;
-                                }
-                                if dismiss_before_y.is_some_and(|top| event.position.y < top) {
-                                    return;
-                                }
-                                cx.stop_propagation();
-                                if overlay_closable && event.button == MouseButton::Left {
-                                    close(&request_close, &on_close, window, cx);
-                                }
-                            })
-                        },
-                    ))
-                })
-                .children(self.surface)
-                .refine_style(&self.style),
-        )
+        let has_overlay = self.overlay.is_some();
+        let host = self
+            .base
+            .id("sheet-host")
+            .test_support()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(viewport.width)
+            .h(viewport.height)
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(move |_: &Cancel, window, cx| {
+                cx.propagate();
+                close(&escape_request, &escape_notify, window, cx);
+            })
+            .when_some(self.overlay, |this, overlay| {
+                let request_close = request_close.clone();
+                let on_close = on_close.clone();
+                let dismiss_before_y = self.dismiss_before_y;
+                let overlay_interactive = self.overlay_interactive;
+                let overlay_closable = self.overlay_closable;
+                this.child(overlay).child(div().absolute().inset_0().when(
+                    overlay_interactive,
+                    |this| {
+                        this.on_any_mouse_down(move |event, window, cx| {
+                            if !overlay_interactive {
+                                return;
+                            }
+                            if dismiss_before_y.is_some_and(|top| event.position.y < top) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            if overlay_closable && event.button == MouseButton::Left {
+                                close(&request_close, &on_close, window, cx);
+                            }
+                        })
+                    },
+                ))
+            })
+            .children(self.surface)
+            .refine_style(&self.style);
+        let content = if has_overlay {
+            host.focus_trap("sheet", &self.focus).into_any_element()
+        } else {
+            host.into_any_element()
+        };
+
+        anchored().position(point(px(0.), px(0.))).child(content)
     }
 }
 
@@ -244,6 +250,38 @@ mod tests {
         assert!(cx.update(|window, cx| crate::active_focus_trap(window, cx).is_some()));
         cx.dispatch_action(Cancel);
         assert_eq!(&*events.borrow(), &["request", "closed"]);
+    }
+
+    #[gpui::test]
+    fn non_modal_sheet_without_overlay_does_not_register_focus_trap(cx: &mut gpui::TestAppContext) {
+        struct NonModal {
+            focus: FocusHandle,
+        }
+        impl Render for NonModal {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                Sheet::new(cx)
+                    .focus_handle(self.focus.clone())
+                    .overlay_interactive(false)
+                    .surface(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .w(px(80.))
+                            .occlude(),
+                    )
+            }
+        }
+        cx.update(crate::init);
+        let focus = cx.update(|cx| cx.focus_handle());
+        let (_, cx) = cx.add_window_view({
+            let focus = focus.clone();
+            move |_, _| NonModal { focus }
+        });
+        cx.update(|window, cx| focus.focus(window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, cx| crate::active_focus_trap(window, cx).is_none()));
     }
 
     #[gpui::test]

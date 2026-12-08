@@ -1,6 +1,6 @@
 pub use qrow_core::{
-    activity, assistant, build_info, catalog, chart_data, completion, connector, dbt, export,
-    external_auth, logs, model, oidc, pagination, sql, storage, sync, tls, update, worker,
+    activity, assistant, build_info, catalog, cell_format, chart_data, completion, connector, dbt,
+    export, external_auth, logs, model, oidc, pagination, sql, storage, sync, tls, update, worker,
 };
 
 #[cfg(feature = "ui")]
