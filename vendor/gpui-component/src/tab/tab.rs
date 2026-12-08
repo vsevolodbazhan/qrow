@@ -6,7 +6,7 @@ use crate::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, StyledExt, h
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Background, ClickEvent, Edges, ElementId, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, relative, rems,
 };
 
@@ -425,6 +425,8 @@ pub struct Tab {
     /// all tabs, see
     /// [`super::TabBar::fit_width`].
     pub(super) fit_width: Option<Pixels>,
+    /// Qrow: the tab takes keyboard focus, see [`Tab::focusable`].
+    focusable: bool,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -478,6 +480,7 @@ impl Default for Tab {
             variant: TabVariant::default(),
             size: Size::default(),
             max_width: None,
+            focusable: false,
             fit_width: None,
             on_click: None,
         }
@@ -557,6 +560,15 @@ impl Tab {
     /// Set disabled state to the tab, default false.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Qrow: let the Tab key focus the tab, and Enter or Space select it, as
+    /// they press a button. A pointer press does not move the focus. Default
+    /// false, so tab strips that have their own keys stay out of the focus
+    /// order.
+    pub fn focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
         self
     }
 
@@ -783,10 +795,29 @@ impl RenderOnce for Tab {
             inner_content.into_any_element()
         };
 
+        let focus_handle = (self.focusable && !self.disabled).then(|| {
+            window
+                .use_keyed_state(
+                    ElementId::NamedInteger("tab-focus".into(), self.ix as u64),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone()
+        });
+        let is_focused = focus_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_focused(window));
+
         self.base
             .id(self.ix)
             .selected(self.selected)
             .disabled(self.disabled)
+            .when_some(focus_handle, |this, handle| {
+                this.track_focus(&handle.tab_stop(true))
+                    // Like a button, a pointer press does not take the focus.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            })
             .when_some(aria_label, |this, label| this.accessibility_label(label))
             .styles(|styles| {
                 styles
@@ -912,6 +943,21 @@ impl RenderOnce for Tab {
                     div()
                         .when_some(max_width, |this, _| this.flex_shrink_0())
                         .child(suffix),
+                )
+            })
+            // Qrow: the focus ring sits inside the edge of the tab, because the
+            // tab bar clips what is drawn outside it.
+            .when(is_focused, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .rounded(radius)
+                        .border_2()
+                        .border_color(cx.theme().ring),
                 )
             })
             .when_some(self.on_click.clone(), |this, on_click| {

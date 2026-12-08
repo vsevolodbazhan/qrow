@@ -14,17 +14,20 @@ use gpui_kit::base::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     highlighter::{HighlightTheme, SyntaxHighlighter},
+    kbd::Kbd,
     scroll::ScrollableElement as _,
+    tab::{Tab, TabBar},
     tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Context, Entity, HighlightStyle, IntoElement, ListAlignment, ListState,
-    Render, Role, ScrollHandle, SharedString, Subscription, TestSupportExt as _, Window, div, list,
-    point, px, rems,
+    AnyElement, App, Bounds, Context, Entity, HighlightStyle, IntoElement, Keystroke,
+    ListAlignment, ListState, Render, Role, ScrollHandle, SharedString, Subscription,
+    TestSupportExt as _, TextAlign, Window, canvas, div, fill, list, point, px, relative, rems,
+    size,
 };
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 use uuid::Uuid;
@@ -43,6 +46,9 @@ const MAX_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Overdraw above and below the viewport so text selection spans smoothly.
 const OVERDRAW: f32 = 600.;
+
+/// Space before the line numbers and between them and the code.
+const GUTTER_PADDING: f32 = 12.;
 
 /// Identifies one cell inside a query tab's result tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +79,8 @@ type Highlights = Arc<[(Range<usize>, HighlightStyle)]>;
 struct TextChunk {
     text: SharedString,
     range: Range<usize>,
+    /// The 1-based number of the first line. Chunks hold whole lines.
+    first_line: usize,
     highlights: Option<Highlights>,
 }
 
@@ -85,6 +93,8 @@ struct HighlightedContent {
     /// Candidate widest lines (max conservative display columns and max char
     /// count) shaped in `render` to size the shared horizontal scroll range.
     width_candidates: Vec<SharedString>,
+    /// The number of lines, which sets the width of the line numbers.
+    line_count: usize,
 }
 
 impl HighlightedContent {
@@ -98,14 +108,22 @@ impl HighlightedContent {
         } else {
             None
         };
+        let mut line = 1;
+        let mut counted_to = 0;
         let chunks: Vec<TextChunk> = chunk_ranges(&normalized)
             .into_iter()
-            .map(|range| TextChunk {
-                text: normalized[range.clone()].to_owned().into(),
-                range,
-                highlights: None,
+            .map(|range| {
+                line += normalized[counted_to..range.start].matches('\n').count();
+                counted_to = range.start;
+                TextChunk {
+                    text: normalized[range.clone()].to_owned().into(),
+                    range,
+                    first_line: line,
+                    highlights: None,
+                }
             })
             .collect();
+        let line_count = normalized.matches('\n').count() + 1;
         let selections: Vec<TextSelectionHandle> = chunks
             .iter()
             .map(|chunk| TextSelectionHandle::new(chunk.text.clone(), cx))
@@ -132,6 +150,7 @@ impl HighlightedContent {
             highlighter,
             theme: None,
             width_candidates,
+            line_count,
         }
     }
 
@@ -169,6 +188,8 @@ pub(super) struct CellInspectorView {
     list: ListState,
     h_scroll: ScrollHandle,
     max_line_width: Option<Pixels>,
+    /// Width of the line numbers and their padding, set in `render`.
+    gutter_width: Pixels,
     rem_size: Option<Pixels>,
     /// Last observed table selection `(tab_id, result_id, selection)` so
     /// inspecting a right-clicked cell inside a multi-cell/row selection stays
@@ -191,7 +212,9 @@ impl CellInspectorView {
         } else {
             DisplayMode::Raw
         };
-        let wrap = !snapshot.formatted.has_formatted();
+        // Long JSON strings and nested values read better wrapped, and the
+        // line numbers show where each line starts.
+        let wrap = true;
         let list = ListState::new(0, ListAlignment::Top, px(OVERDRAW)).measure_all();
         let mut view = Self {
             snapshot: Some(snapshot),
@@ -202,6 +225,7 @@ impl CellInspectorView {
             list,
             h_scroll: ScrollHandle::new(),
             max_line_width: None,
+            gutter_width: px(0.),
             rem_size: None,
             last_selection,
             generation: 0,
@@ -350,6 +374,7 @@ impl CellInspectorView {
             return div().into_any_element();
         };
         let text = chunk.text.clone();
+        let first_line = chunk.first_line;
         let selection = content.selections[position].clone();
         let theme = cx.theme().highlight_theme.clone();
         let highlights = content.highlights(position, &theme);
@@ -358,20 +383,32 @@ impl CellInspectorView {
             self.generation
         ));
         let accessible = text.clone();
-        let selectable = SelectableText::with_handle(id, selection, text)
+        let selectable = SelectableText::with_handle(id, selection, text.clone())
             .when_some(highlights, |el, styles| {
                 el.highlights(styles.iter().cloned())
             })
             .document_order(position as u64);
+        let numbers = (content.line_count > 1).then(|| LineNumbers {
+            layout: selectable.text_layout(),
+            text,
+            first_line,
+            width: self.gutter_width,
+            // Without wrapping, the code scrolls sideways under the numbers.
+            h_scroll: (!self.wrap).then(|| self.h_scroll.clone()),
+            color: cx.theme().muted_foreground.opacity(0.7),
+            background: cx.theme().tokens.background.into(),
+        });
 
         div()
             .id(("cell-inspector-row", position))
             .test_support()
             .role(Role::Label)
             .aria_label(accessible)
+            .relative()
             .w_full()
             .min_w_0()
-            .px_3()
+            .pl(self.gutter_width)
+            .pr_4()
             .when(position == 0, |el| el.pt_2())
             .when(position + 1 == total_chunks, |el| el.pb_2())
             .font_family(self.code_font.clone())
@@ -379,7 +416,297 @@ impl CellInspectorView {
             .text_color(cx.theme().foreground)
             .when(!self.wrap, |el| el.whitespace_nowrap())
             .child(selectable)
+            // After the text, so the numbers paint over code that scrolls
+            // under them.
+            .when_some(numbers, |row, numbers| row.child(numbers.into_element()))
             .into_any_element()
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(snapshot) = &self.snapshot else {
+            return div().into_any_element();
+        };
+        let has_formatted = snapshot.formatted.has_formatted();
+        let copy_label = if has_formatted && self.mode == DisplayMode::Formatted {
+            "Copy formatted value"
+        } else {
+            "Copy value"
+        };
+        let wrap_label = if self.wrap {
+            "Disable line wrap"
+        } else {
+            "Wrap lines"
+        };
+        h_flex()
+            .id("cell-inspector-toolbar")
+            .test_support()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            // The right padding and the gap match the sheet title bar, so the
+            // copy button lines up under the close button and the wrap button
+            // ends with the row buttons.
+            .pl_4()
+            .pr_3()
+            .pb_3()
+            .when(has_formatted, |bar| {
+                let format_label = snapshot.formatted.format.label();
+                bar.child(
+                    TabBar::new("cell-inspector-mode")
+                        .segmented()
+                        .small()
+                        .selected_index(match self.mode {
+                            DisplayMode::Formatted => 0,
+                            DisplayMode::Raw => 1,
+                        })
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            let mode = if *index == 0 {
+                                DisplayMode::Formatted
+                            } else {
+                                DisplayMode::Raw
+                            };
+                            this.set_mode(mode, cx);
+                        }))
+                        .child(
+                            Tab::new()
+                                .focusable(true)
+                                .aria_label(format!("Show formatted {format_label}"))
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(Icon::new(AssetIconName::Braces).xsmall())
+                                        .child(
+                                            div()
+                                                .id("cell-inspector-mode-formatted")
+                                                .test_support()
+                                                .aria_label(format_label)
+                                                .child(format_label),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Tab::new()
+                                .focusable(true)
+                                .aria_label("Show raw value")
+                                .child(
+                                    div()
+                                        .id("cell-inspector-mode-raw")
+                                        .test_support()
+                                        .aria_label("Raw")
+                                        .child("Raw"),
+                                ),
+                        ),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new("cell-inspector-wrap")
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(AssetIconName::TextWrap))
+                    .selected(self.wrap)
+                    .tooltip(wrap_label)
+                    .accessibility_label(wrap_label)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
+            )
+            .child(
+                Button::new("cell-inspector-copy")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Copy)
+                    .tooltip(copy_label)
+                    .accessibility_label(copy_label)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_displayed(cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Size tags on the left, and the keys that step rows and close the sheet
+    /// on the right, as in the Command Palette.
+    fn render_footer(&self, window: &Window, cx: &App) -> impl IntoElement {
+        let tags = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| {
+                snapshot
+                    .formatted
+                    .size_tags(self.mode == DisplayMode::Formatted)
+            })
+            .unwrap_or_default();
+        let bound = |action: &dyn gpui_kit::Action| {
+            let context = gpui_kit::KeyContext::parse(shortcuts::SHEET).ok()?;
+            let binding =
+                window.highest_precedence_binding_for_action_in_context(action, context)?;
+            match binding.keystrokes() {
+                [keystroke] => Some(keystroke.inner().clone()),
+                _ => None,
+            }
+        };
+        let row_keys: Vec<Keystroke> = [bound(&PreviousInspectedRow), bound(&NextInspectedRow)]
+            .into_iter()
+            .flatten()
+            .collect();
+        h_flex()
+            .id("cell-inspector-footer")
+            .test_support()
+            .flex_shrink_0()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                h_flex()
+                    .id("cell-inspector-size")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(tags.join(", "))
+                    .flex_shrink_0()
+                    .gap_1()
+                    .children(
+                        tags.into_iter()
+                            .map(|tag| ResultSummary::neutral_tag(cx).child(tag)),
+                    ),
+            )
+            .child(div().flex_1())
+            .when(!row_keys.is_empty(), |footer| {
+                footer.child(key_hint("cell-inspector-row-keys", row_keys, "Row"))
+            })
+            // `esc` is not a key name, so `Kbd` prints it as written ("Esc"),
+            // as in the Command Palette.
+            .child(key_hint(
+                "cell-inspector-close-keys",
+                vec![Keystroke {
+                    key: "esc".into(),
+                    ..Keystroke::default()
+                }],
+                "Close",
+            ))
+    }
+
+    /// A short title and one line for a cell without text to show.
+    fn render_notice(
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        cx: &App,
+    ) -> AnyElement {
+        v_flex()
+            .id(id)
+            .test_support()
+            .role(Role::Label)
+            .aria_label(format!("{title}. {description}"))
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(description),
+            )
+            .into_any_element()
+    }
+}
+
+/// Keys and the action they do, as in the Command Palette footer.
+fn key_hint(id: &'static str, keys: Vec<Keystroke>, action: &'static str) -> impl IntoElement {
+    let names: Vec<String> = keys.iter().map(Kbd::format).collect();
+    h_flex()
+        .id(id)
+        .test_support()
+        .role(Role::Label)
+        .aria_label(format!("{}: {action}", names.join(", ")))
+        .flex_shrink_0()
+        .gap_1p5()
+        .items_center()
+        .child(
+            h_flex()
+                .gap_0p5()
+                .children(keys.into_iter().map(|key| Kbd::new(key).outline())),
+        )
+        .child(action)
+}
+
+/// The line numbers of one chunk. They are painted after the text, from its
+/// layout, so each number sits on the first row of its line when lines wrap.
+struct LineNumbers {
+    layout: gpui_kit::TextLayout,
+    text: SharedString,
+    first_line: usize,
+    width: Pixels,
+    /// The horizontal scroll of the code when lines do not wrap. The numbers
+    /// stay in place while the code scrolls.
+    h_scroll: Option<ScrollHandle>,
+    color: gpui_kit::Hsla,
+    background: gpui_kit::Hsla,
+}
+
+impl LineNumbers {
+    fn into_element(self) -> impl IntoElement {
+        let width = self.width;
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let offset = self
+                    .h_scroll
+                    .as_ref()
+                    .map_or(px(0.), |scroll| -scroll.offset().x);
+                let left = bounds.origin.x + offset;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(left, bounds.origin.y),
+                        size(width, bounds.size.height),
+                    ),
+                    self.background,
+                ));
+                let style = window.text_style();
+                let font_size = style.font_size.to_pixels(window.rem_size());
+                let line_height = self.layout.line_height();
+                let starts = std::iter::once(0)
+                    .chain(self.text.match_indices('\n').map(|(index, _)| index + 1));
+                for (index, start) in starts.enumerate() {
+                    let Some(position) = self.layout.position_for_index(start) else {
+                        continue;
+                    };
+                    let number = SharedString::from((self.first_line + index).to_string());
+                    let mut run = style.to_run(number.len());
+                    run.color = self.color;
+                    let shaped = window
+                        .text_system()
+                        .shape_line(number, font_size, &[run], None);
+                    let x = left + width - px(GUTTER_PADDING) - shaped.width;
+                    let _ = shaped.paint(
+                        point(x, position.y),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(width)
     }
 }
 
@@ -396,98 +723,57 @@ impl Render for CellInspectorView {
         }
 
         let Some(snapshot) = &self.snapshot else {
-            return v_flex()
-                .id("cell-inspector-empty")
-                .test_support()
-                .role(Role::Label)
-                .aria_label(
-                    "Cell unavailable. Select a cell in the result table to inspect its value.",
-                )
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().foreground)
-                        .child("Cell unavailable"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Select a cell in the result table to inspect its value."),
-                )
-                .into_any_element();
+            return Self::render_notice(
+                "cell-inspector-empty",
+                "Cell unavailable",
+                "Select a cell in the result table to inspect its value.",
+                cx,
+            );
         };
 
         let is_null = snapshot.formatted.is_null();
         let is_empty_string = !is_null && snapshot.formatted.raw.is_empty();
-        let has_formatted = snapshot.formatted.has_formatted();
         let skipped_for_size = snapshot.formatted.formatting_skipped_for_size;
-        let format_label = snapshot.formatted.format.label();
-        let size_summary = snapshot
-            .formatted
-            .size_summary(self.mode == DisplayMode::Formatted);
-        let has_size = !size_summary.is_empty();
-        let copy_label = if has_formatted && self.mode == DisplayMode::Formatted {
-            "Copy formatted value"
-        } else {
-            "Copy value"
-        };
+        let has_text = !is_null && !is_empty_string;
+
+        let code_font_size = rems(0.75).to_pixels(rem_size);
+        let mut code_style = window.text_style();
+        code_style.font_family = self.code_font.clone();
+        if let Some(content) = &self.content {
+            // A value of one line needs no line numbers, only the padding.
+            let gutter_width = if content.line_count > 1 {
+                let digits = content.line_count.to_string().len().max(2);
+                let sample = SharedString::from("0".repeat(digits));
+                let run = code_style.to_run(sample.len());
+                let digits_width = window
+                    .text_system()
+                    .shape_line(sample, code_font_size, &[run], None)
+                    .width;
+                digits_width + px(GUTTER_PADDING * 2.)
+            } else {
+                rems(1.).to_pixels(rem_size)
+            };
+            if gutter_width != self.gutter_width {
+                // The numbers take space from the code, so wrapped lines
+                // change height.
+                self.gutter_width = gutter_width;
+                self.max_line_width = None;
+                self.list.remeasure();
+            }
+        }
 
         let body = if is_null {
-            v_flex()
-                .id("cell-inspector-null")
-                .test_support()
-                .role(Role::Label)
-                .aria_label("NULL. This cell has no value.")
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("NULL"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("This cell has no value."),
-                )
-                .into_any_element()
+            Self::render_notice("cell-inspector-null", "NULL", "This cell has no value.", cx)
         } else if is_empty_string {
-            v_flex()
-                .id("cell-inspector-empty-string")
-                .test_support()
-                .role(Role::Label)
-                .aria_label("Empty string. This cell contains zero characters.")
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Empty string"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("This cell contains zero characters."),
-                )
-                .into_any_element()
+            Self::render_notice(
+                "cell-inspector-empty-string",
+                "Empty string",
+                "This cell contains zero characters.",
+                cx,
+            )
         } else {
             let content_width = if !self.wrap {
+                let gutter_width = self.gutter_width;
                 Some(*self.max_line_width.get_or_insert_with(|| {
                     let candidates = self
                         .content
@@ -497,28 +783,18 @@ impl Render for CellInspectorView {
                     if candidates.is_empty() {
                         return px(0.);
                     }
-                    let font_size = rems(0.75).to_pixels(rem_size);
-                    let mut style = window.text_style();
-                    style.font_family = self.code_font.clone();
                     let measured = candidates
                         .iter()
-                        .map(|line| measure_line_width(line, font_size, &style, window))
+                        .map(|line| measure_line_width(line, code_font_size, &code_style, window))
                         .fold(px(0.), Pixels::max);
-                    measured + px(40.)
+                    measured + gutter_width + px(40.)
                 }))
             } else {
                 None
             };
             let rows = list(
                 self.list.clone(),
-                cx.processor(|this, position, _, cx| {
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .when(this.wrap, |el| el.pr_3())
-                        .child(this.render_chunk(position, cx))
-                        .into_any_element()
-                }),
+                cx.processor(|this, position, _, cx| this.render_chunk(position, cx)),
             )
             .size_full();
             let scroller = if let Some(width) = content_width {
@@ -540,10 +816,8 @@ impl Render for CellInspectorView {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .rounded_md()
-                .border_1()
+                .border_t_1()
                 .border_color(cx.theme().border)
-                .bg(cx.theme().secondary.opacity(0.35))
                 .overflow_hidden()
                 .child(scroller)
                 .vertical_scrollbar(&self.list)
@@ -557,107 +831,7 @@ impl Render for CellInspectorView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .gap_3()
-            .pb_2()
-            .child(
-                h_flex()
-                    .id("cell-inspector-toolbar")
-                    .test_support()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("cell-inspector-format")
-                            .test_support()
-                            .role(Role::Label)
-                            .aria_label(format_label)
-                            .child(ResultSummary::neutral_tag(cx).child(format_label)),
-                    )
-                    .when(has_formatted, |bar| {
-                        bar.child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("cell-inspector-mode-formatted")
-                                        .small()
-                                        .ghost()
-                                        .label("Formatted")
-                                        .selected(self.mode == DisplayMode::Formatted)
-                                        .accessibility_label("Show formatted value")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_mode(DisplayMode::Formatted, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("cell-inspector-mode-raw")
-                                        .small()
-                                        .ghost()
-                                        .label("Raw")
-                                        .selected(self.mode == DisplayMode::Raw)
-                                        .accessibility_label("Show raw value")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_mode(DisplayMode::Raw, cx)
-                                        })),
-                                ),
-                        )
-                    })
-                    .when(has_size, |bar| {
-                        bar.child(
-                            div()
-                                .id("cell-inspector-size")
-                                .test_support()
-                                .role(Role::Label)
-                                .aria_label(size_summary.clone())
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(size_summary),
-                        )
-                    })
-                    .when(!has_size, |bar| bar.child(div().flex_1()))
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .when(!is_null && !is_empty_string, |actions| {
-                                actions.child(
-                                    Button::new("cell-inspector-wrap")
-                                        .small()
-                                        .ghost()
-                                        .icon(Icon::new(AssetIconName::TextWrap))
-                                        .selected(self.wrap)
-                                        .tooltip(if self.wrap {
-                                            "Disable line wrap"
-                                        } else {
-                                            "Wrap lines"
-                                        })
-                                        .accessibility_label(if self.wrap {
-                                            "Disable line wrap"
-                                        } else {
-                                            "Wrap lines"
-                                        })
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.toggle_wrap(cx)),
-                                        ),
-                                )
-                            })
-                            .child(
-                                Button::new("cell-inspector-copy")
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Copy)
-                                    .disabled(is_null)
-                                    .tooltip(copy_label)
-                                    .accessibility_label(copy_label)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.copy_displayed(cx)),
-                                    ),
-                            ),
-                    ),
-            )
+            .when(has_text, |col| col.child(self.render_toolbar(cx)))
             .when(skipped_for_size, |col| {
                 col.child(
                     div()
@@ -665,12 +839,15 @@ impl Render for CellInspectorView {
                         .test_support()
                         .role(Role::Label)
                         .aria_label("Showing raw text because the value is larger than 1 MB.")
+                        .px_4()
+                        .pb_2()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child("Showing raw text because the value is larger than 1 MB."),
                 )
             })
             .child(body)
+            .when(has_text, |col| col.child(self.render_footer(window, cx)))
             .into_any_element()
     }
 }
@@ -768,6 +945,7 @@ impl Qrow {
         window.open_sheet(cx, move |sheet, window, cx| {
             let close = weak.clone();
             let (column_name, data_type, row_info) = view.read(cx).header_info();
+            let code_font = view.read(cx).code_font.clone();
             let prev_disabled = row_info.is_none_or(|(row, _)| row == 0);
             let next_disabled = row_info.is_none_or(|(row, count)| row + 1 >= count);
             let prev_qrow = weak.clone();
@@ -779,26 +957,43 @@ impl Qrow {
                 .items_center()
                 .gap_2()
                 .pr_1()
-                .child(truncated_header_text(
-                    "cell-inspector-title",
-                    column_name,
-                    px(48.),
-                    None,
-                    false,
-                    cx,
+                // The name keeps its width, up to a part of the header, so
+                // a short name has no space after it. The type tag shrinks
+                // first.
+                .child(div().flex_shrink_0().min_w_0().max_w(relative(0.4)).child(
+                    truncated_header_text(
+                        "cell-inspector-title",
+                        column_name,
+                        px(0.),
+                        None,
+                        false,
+                        cx,
+                    ),
                 ))
                 .when_some(data_type, |bar, data_type| {
-                    bar.child(truncated_header_text(
-                        "cell-inspector-type",
-                        data_type,
-                        px(0.),
-                        Some(px(160.)),
-                        true,
-                        cx,
-                    ))
+                    bar.child(
+                        ResultSummary::neutral_tag(cx)
+                            .min_w_0()
+                            .flex_shrink_1()
+                            .font_family(code_font)
+                            .font_weight(FontWeight::NORMAL)
+                            .child(truncated_header_text(
+                                "cell-inspector-type",
+                                data_type,
+                                px(0.),
+                                Some(px(200.)),
+                                false,
+                                cx,
+                            )),
+                    )
                 })
-                .when_some(row_info, |bar, (row, _)| {
-                    let row_label = format!("Row {}", crate::logs::group_digits(row + 1));
+                .child(div().flex_1().min_w_0())
+                .when_some(row_info, |bar, (row, count)| {
+                    let row_label = format!(
+                        "Row {} of {}",
+                        crate::logs::group_digits(row + 1),
+                        crate::logs::group_digits(count)
+                    );
                     bar.child(
                         div()
                             .id("cell-inspector-row-label")
@@ -806,26 +1001,30 @@ impl Qrow {
                             .role(Role::Label)
                             .aria_label(row_label.clone())
                             .flex_shrink_0()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::NORMAL)
                             .text_color(cx.theme().muted_foreground)
                             .child(row_label),
                     )
-                })
-                .child(div().flex_1().min_w_0())
-                .when(row_info.is_some(), |bar| {
-                    bar.child(
-                        h_flex()
+                    .child(
+                        ButtonGroup::new("cell-inspector-rows")
+                            .outline()
+                            .small()
                             .flex_shrink_0()
-                            .gap_1()
                             .child(
                                 Button::new("cell-inspector-prev-row")
-                                    .ghost()
-                                    .small()
                                     .icon(IconName::ChevronUp)
                                     .disabled(prev_disabled)
-                                    .tooltip("Previous row")
                                     .accessibility_label("Previous row")
+                                    .map(|mut button| {
+                                        button.interactivity().tooltip(
+                                            StatusTooltip::new("Previous row", "").for_action(
+                                                &PreviousInspectedRow,
+                                                Some(shortcuts::SHEET),
+                                            ),
+                                        );
+                                        button
+                                    })
                                     .on_click(move |_, window, cx| {
                                         let _ = prev_qrow.update(cx, |qrow, cx| {
                                             qrow.step_inspected_row(-1, window, cx)
@@ -834,12 +1033,18 @@ impl Qrow {
                             )
                             .child(
                                 Button::new("cell-inspector-next-row")
-                                    .ghost()
-                                    .small()
                                     .icon(IconName::ChevronDown)
                                     .disabled(next_disabled)
-                                    .tooltip("Next row")
                                     .accessibility_label("Next row")
+                                    .map(|mut button| {
+                                        button.interactivity().tooltip(
+                                            StatusTooltip::new("Next row", "").for_action(
+                                                &NextInspectedRow,
+                                                Some(shortcuts::SHEET),
+                                            ),
+                                        );
+                                        button
+                                    })
                                     .on_click(move |_, window, cx| {
                                         let _ = next_qrow.update(cx, |qrow, cx| {
                                             qrow.step_inspected_row(1, window, cx)
@@ -858,6 +1063,8 @@ impl Qrow {
                 )
                 .margin_bottom(status_bar)
                 .overlay(false)
+                // The view draws its own padding, so borders reach the edges.
+                .p_0()
                 .close_label("Close cell inspector")
                 .title(title_bar)
                 .child(view.clone())
@@ -865,6 +1072,22 @@ impl Qrow {
                     let _ = close.update(cx, |this, cx| this.cell_inspector_closed(window, cx));
                 })
         });
+    }
+
+    /// Step rows with the keys of Previous and Next Inspected Row. Returns
+    /// false when no Cell Value Inspector is open, so other sheets keep the
+    /// keys.
+    pub(super) fn step_inspected_row_from_sheet(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.cell_inspector.is_none() || self.dialog_open() {
+            return false;
+        }
+        self.step_inspected_row(delta, window, cx);
+        true
     }
 
     /// Step the inspected cell by `delta` rows inside its result table.
@@ -1107,7 +1330,13 @@ fn truncated_header_text(
                 let cut = cut.clone();
                 move || cut.get()
             },
-            move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx),
+            // A long type wraps in the tooltip instead of running past the
+            // window.
+            move |window, cx| {
+                Tooltip::new(tooltip_text.clone())
+                    .max_w(rems(32.))
+                    .build(window, cx)
+            },
         )
         .child(
             div()

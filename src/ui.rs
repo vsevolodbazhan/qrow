@@ -114,6 +114,8 @@ actions!(
         TransposeResult,
         InspectCell,
         InspectMenuCell,
+        PreviousInspectedRow,
+        NextInspectedRow,
         ToggleChart,
         ToggleActivity,
         OpenAbout,

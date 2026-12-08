@@ -3,10 +3,11 @@
 //! row navigation, live selection sync, and Escape dismissal.
 use crate::support::trino_protocol::{Reply, Server, done};
 use crate::support::*;
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    ClipboardItem, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, TestAppContext,
+    ClipboardItem, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window,
 };
 use qrow::{
     model::{SavedTab, Workspace},
@@ -93,9 +94,15 @@ fn cell_inspector_opens_from_toolbar_syncs_selection_and_steps_rows(cx: &mut Tes
             gpui_kit::base::active_focus_trap(window, cx).is_none(),
             "non-modal Cell Value Inspector must not trap keyboard focus"
         );
+        // Plain text has nothing to format, so there is no Formatted/Raw switch.
+        assert!(window.try_find("cell-inspector-mode-formatted").is_none());
         assert_eq!(
-            label(window, "cell-inspector-format").as_deref(),
-            Some("Text")
+            label(window, "cell-inspector-row-label").as_deref(),
+            Some("Row 1 of 2,250")
+        );
+        assert_eq!(
+            label(window, "cell-inspector-size").as_deref(),
+            Some("11 B, 9 chars")
         );
     });
 
@@ -112,15 +119,14 @@ fn cell_inspector_opens_from_toolbar_syncs_selection_and_steps_rows(cx: &mut Tes
     app.wait_for(cx, "cell-inspector-null");
     app.update(cx, |window, _| {
         assert_eq!(
-            label(window, "cell-inspector-format").as_deref(),
-            Some("NULL")
+            label(window, "cell-inspector-null").as_deref(),
+            Some("NULL. This cell has no value.")
         );
+        // A NULL has nothing to copy, wrap, or measure.
+        assert!(window.try_find("cell-inspector-toolbar").is_none());
+        assert!(window.try_find("cell-inspector-copy").is_none());
+        assert!(window.try_find("cell-inspector-footer").is_none());
     });
-    // Copy is disabled for NULL cells, leaving clipboard unchanged.
-    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
-    app.click(cx, "cell-inspector-copy");
-    app.settle(cx);
-    assert_eq!(copied(cx).as_deref(), Some("unchanged"));
 
     // Stepping to next row updates the inspector to row 2 ("British Airways").
     app.click(cx, "cell-inspector-next-row");
@@ -207,15 +213,16 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
     double_click_cell(&app, cx, 0, 1);
     app.wait_for(cx, "cell-inspector");
     app.update(cx, |window, _| {
+        // The formatted view is named after the detected format.
         assert_eq!(
-            label(window, "cell-inspector-format").as_deref(),
+            label(window, "cell-inspector-mode-formatted").as_deref(),
             Some("JSON")
         );
-        assert!(window.try_find("cell-inspector-mode-formatted").is_some());
         assert!(window.try_find("cell-inspector-mode-raw").is_some());
+        // Lines wrap by default.
         assert_eq!(
             label(window, "cell-inspector-wrap").as_deref(),
-            Some("Wrap lines")
+            Some("Disable line wrap")
         );
     });
     cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
@@ -236,13 +243,48 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
     app.settle(cx);
     assert_eq!(copied(cx).as_deref(), Some(raw_json));
 
+    // The mode tabs are in the Tab order, and Enter selects the focused one.
+    // A pointer press did not focus the Raw tab.
+    let mode_tab = |window: &mut Window, ix: usize| {
+        window.within("cell-inspector-mode").find(ix).focused() == Some(true)
+    };
+    app.update(cx, |window, _| assert!(!mode_tab(window, 1)));
+    let mut presses = 0;
+    while !app.update(cx, |window, _| mode_tab(window, 0)) {
+        presses += 1;
+        assert!(presses <= 10, "Tab did not reach the formatted mode tab");
+        app.press(cx, "tab");
+        app.settle(cx);
+    }
+    // A keyboard click needs the key down and the key up.
+    app.update(cx, |window, cx| {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+    });
+    app.settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.click(cx, "cell-inspector-copy");
+    app.settle(cx);
+    assert!(copied(cx).unwrap().contains("\"b\": 2"));
+    app.click(cx, "cell-inspector-mode-raw");
+    app.settle(cx);
+
     // Toggle line wrap.
     app.click(cx, "cell-inspector-wrap");
     app.settle(cx);
     app.update(cx, |window, _| {
         assert_eq!(
             label(window, "cell-inspector-wrap").as_deref(),
-            Some("Disable line wrap")
+            Some("Wrap lines")
         );
     });
 
@@ -253,7 +295,7 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
     app.settle(cx);
     app.update(cx, |window, _| {
         assert_eq!(
-            label(window, "cell-inspector-format").as_deref(),
+            label(window, "cell-inspector-mode-formatted").as_deref(),
             Some("Nested")
         );
     });
@@ -511,6 +553,22 @@ fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_sw
         assert!(close_btn.right() <= sheet.right() + gpui_kit::px(1.));
     });
 
+    // The cut type shows in full in a tooltip, which stays in the window.
+    app.hover(cx, "cell-inspector-type");
+    cx.executor().advance_clock(Duration::from_millis(800));
+    app.wait_for(cx, "tooltip");
+    app.update(cx, |window, _| {
+        let tooltip = window.find("tooltip").bounds();
+        assert!(
+            tooltip.right() <= window.viewport_size().width,
+            "{tooltip:?}"
+        );
+    });
+    // The name fits, so it has no tooltip.
+    app.hover(cx, "cell-inspector-title");
+    cx.executor().advance_clock(Duration::from_millis(800));
+    app.wait_gone(cx, "tooltip");
+
     // Run Result 2 (which has no selection yet), wait for its rows to land,
     // then step result tabs via keyboard action (NextResultTab) and verify the
     // inspector syncs.
@@ -578,9 +636,11 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
     app.wait_for(cx, "cell-inspector-content");
     app.update(cx, |window, _| {
         assert_eq!(window.find("cell-inspector-title").label(), Some("body"));
-        assert_eq!(
-            window.find("cell-inspector-row-label").label(),
-            Some("Row 1")
+        assert!(
+            window
+                .find("cell-inspector-row-label")
+                .label()
+                .is_some_and(|label| label.starts_with("Row 1 of "))
         );
         assert_eq!(
             window.within("sheet-content").find("close").label(),
@@ -601,9 +661,11 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
     app.click(cx, "cell-inspector-next-row");
     app.settle(cx);
     app.update(cx, |window, _| {
-        assert_eq!(
-            window.find("cell-inspector-row-label").label(),
-            Some("Row 2")
+        assert!(
+            window
+                .find("cell-inspector-row-label")
+                .label()
+                .is_some_and(|label| label.starts_with("Row 2 of "))
         );
         let row_el = window.find(("cell-inspector-row", 0usize));
         let row_text = row_el.label().unwrap();
@@ -625,5 +687,68 @@ fn cell_inspector_handles_multi_page_stream_and_steps_into_appended_rows(cx: &mu
     app.settle(cx);
     app.update(cx, |window, _| {
         assert!(window.try_find("cell-inspector").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn cell_inspector_steps_rows_with_arrow_keys_and_shows_the_keys(cx: &mut TestAppContext) {
+    let app = demo(cx);
+    click_cell(&app, cx, 0, 1);
+    app.click(cx, "inspect-cell");
+    app.wait_for(cx, "cell-inspector-footer");
+
+    // The footer names the keys of Previous and Next Inspected Row, as the
+    // Command Palette footer does.
+    let keys = |keys: &str| Kbd::format(&Keystroke::parse(keys).unwrap());
+    let row_keys = format!("{}, {}: Row", keys("up"), keys("down"));
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "cell-inspector-row-keys").as_deref(),
+            Some(row_keys.as_str())
+        );
+        assert_eq!(
+            label(window, "cell-inspector-close-keys").as_deref(),
+            Some("Esc: Close")
+        );
+        // A short name such as `route` keeps its own width, so the type tag
+        // follows it closely. The header once gave each name at least 48 px.
+        let title = window.find("cell-inspector-title").bounds();
+        assert!(title.size.width < gpui_kit::px(47.), "{title:?}");
+        // The toolbar buttons line up with the header buttons above them.
+        let close = window.within("sheet-content").find("close").bounds();
+        let copy = window.find("cell-inspector-copy").bounds();
+        let next = window.find("cell-inspector-next-row").bounds();
+        let wrap = window.find("cell-inspector-wrap").bounds();
+        assert!(
+            (copy.right() - close.right()).abs() < gpui_kit::px(0.5),
+            "{copy:?} {close:?}"
+        );
+        assert!(
+            (wrap.right() - next.right()).abs() < gpui_kit::px(1.5),
+            "{wrap:?} {next:?}"
+        );
+    });
+
+    // The sheet has focus after it opens, so the arrow keys step rows there.
+    app.press(cx, "down");
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "cell-inspector-row-label").as_deref(),
+            Some("Row 2 of 2,250")
+        );
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.click(cx, "cell-inspector-copy");
+    app.settle(cx);
+    assert_eq!(copied(cx).as_deref(), Some("LHR → JFK"));
+
+    app.press(cx, "up");
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "cell-inspector-row-label").as_deref(),
+            Some("Row 1 of 2,250")
+        );
     });
 }

@@ -77,6 +77,14 @@ impl SelectableText {
         self
     }
 
+    /// The layout of the text. It has line positions only after this element
+    /// is prepainted, so read it in the paint phase of a later element, for
+    /// example to paint line numbers beside the text. Call it after
+    /// [`Self::highlights`], which replaces the layout.
+    pub fn text_layout(&self) -> gpui::TextLayout {
+        self.styled_text.layout().clone()
+    }
+
     /// Overrides the selection background, which defaults to the theme's
     /// `colors.selection` token.
     pub fn selection_color(mut self, color: Hsla) -> Self {

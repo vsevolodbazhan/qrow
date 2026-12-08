@@ -1961,6 +1961,22 @@ impl Render for WindowView {
                     });
                 }),
             )
+            // The Cell Value Inspector is a sheet, outside the workspace. Other
+            // sheets let the arrow keys through.
+            .on_action(cx.listener(|this, _: &PreviousInspectedRow, window, cx| {
+                if !this.content.update(cx, |content, cx| {
+                    content.step_inspected_row_from_sheet(-1, window, cx)
+                }) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextInspectedRow, window, cx| {
+                if !this.content.update(cx, |content, cx| {
+                    content.step_inspected_row_from_sheet(1, window, cx)
+                }) {
+                    cx.propagate();
+                }
+            }))
             // Settings opens also from a dialog, which is outside the workspace.
             .on_action(cx.listener(|this, action: &OpenSettings, window, cx| {
                 this.content

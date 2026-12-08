@@ -34,9 +34,9 @@ const STATUS_BAR_ICONS: [&str; 5] = [
 // The result toolbar uses `FileCode` for Copy query, `Pin`,
 // `RotateCwSquare` for Transpose result, `Eye` for Inspect cell, and
 // `ChartColumn` for Show chart. The Cell Value Inspector uses `TextWrap` for
-// Wrap lines. The result chart controls use `ChartLine`, `ChartColumn`,
-// `ChartScatter`, and `ChartBar`. The Logs toolbar uses `Trash` for Clear. The
-// Connections search uses `ListFilter`.
+// Wrap lines and `Braces` for its formatted view. The result chart controls
+// use `ChartLine`, `ChartColumn`, `ChartScatter`, and `ChartBar`. The Logs
+// toolbar uses `Trash` for Clear. The Connections search uses `ListFilter`.
 // The conversation list toggle uses `List`. The status bar Updates button uses
 // `CircleFadingArrowUp`. The Shortcuts settings page uses `Keyboard` for
 // Find by keys. SQL autocomplete uses `Layers` for CTEs, `SquareFunction` for
@@ -74,6 +74,7 @@ gpui_kit::assets::icon_assets!(
         Code,
         GitBranch,
         TextWrap,
+        Braces,
         ChartColumn,
         ChartLine,
         ChartScatter,
