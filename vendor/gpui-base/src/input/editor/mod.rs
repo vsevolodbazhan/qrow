@@ -148,7 +148,7 @@ impl InputModeKind for EditorMode {
 
     fn on_mouse_move(
         state: &mut InputBaseState<Self>,
-        offset: usize,
+        offset: Option<usize>,
         event: &gpui::MouseMoveEvent,
         window: &mut Window,
         cx: &mut gpui::Context<InputBaseState<Self>>,

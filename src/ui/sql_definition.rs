@@ -66,8 +66,11 @@ impl DefinitionProvider for SqlDefinitions {
             return Task::ready(Ok(Vec::new()));
         };
         let qrow = qrow.read(cx);
+        // `offset` is the character under the pointer, so it must be inside
+        // the name. See the hover below.
         let links = qrow
             .definition_in_tab(self.tab, &text.to_string(), offset)
+            .filter(|(_, definition)| definition.origin.contains(&offset))
             .filter(|(profile, definition)| {
                 definition.choices.iter().any(|choice| {
                     qrow.reachable(*profile, &choice.target)
@@ -114,9 +117,13 @@ impl HoverProvider for SqlDefinitions {
             .find(|candidate| candidate.saved.id == tab)
             .and_then(|tab| tab.saved.profile);
         let sql = text.to_string();
+        // `offset` is the character under the pointer. The definition also
+        // takes the offset just after a name, as a cursor there names it, but
+        // a pointer there is not over the name.
         let hover = profile
             .and_then(|profile| qrow.dbt_lookup(profile))
             .and_then(|_| qrow.definition_in_tab(tab, &sql, offset))
+            .filter(|(_, definition)| definition.origin.contains(&offset))
             .and_then(|(profile, definition)| qrow.dbt_hover(tab, profile, &definition));
         let Some(hover) = hover else {
             // The pointer left the name: the box closes at once.
@@ -167,6 +174,14 @@ impl HoverProvider for SqlDefinitions {
             });
             Ok(None)
         })
+    }
+
+    /// The pointer left the text: the box closes at once.
+    fn hover_ended(&self, _: &mut Window, cx: &mut App) {
+        let weak = self.qrow.clone();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |this, cx| this.close_sql_hover(cx));
+        });
     }
 }
 

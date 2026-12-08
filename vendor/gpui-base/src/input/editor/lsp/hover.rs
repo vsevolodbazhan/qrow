@@ -19,13 +19,20 @@ pub trait HoverProvider {
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>>;
+
+    /// Qrow patch: the pointer left the text, so a hover that the provider
+    /// shows itself must close.
+    fn hover_ended(&self, _window: &mut Window, _cx: &mut App) {}
 }
 
 impl InputBaseState<EditorMode> {
     /// Handle hover trigger LSP request.
+    ///
+    /// `offset` is the glyph under the pointer, or `None` when the pointer is
+    /// not over text. Then the hover ends.
     pub(super) fn handle_hover_popover(
         &mut self,
-        offset: usize,
+        offset: Option<usize>,
         window: &mut Window,
         cx: &mut Context<InputBaseState<EditorMode>>,
     ) {
@@ -34,6 +41,13 @@ impl InputBaseState<EditorMode> {
         }
 
         let Some(provider) = self.extras.lsp.hover_provider.clone() else {
+            return;
+        };
+
+        let Some(offset) = offset else {
+            self.extras.lsp._hover_task = Task::ready(Ok(()));
+            self.extras.hover_popover = None;
+            provider.hover_ended(window, cx);
             return;
         };
 
@@ -81,9 +95,11 @@ impl InputBaseState<EditorMode> {
         });
     }
 
+    /// `offset` is the glyph under the pointer, or `None` when the pointer is
+    /// not over text.
     pub(crate) fn handle_mouse_move(
         &mut self,
-        offset: usize,
+        offset: Option<usize>,
         event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -93,7 +109,13 @@ impl InputBaseState<EditorMode> {
             return;
         }
         if event.modifiers.secondary() {
-            self.handle_hover_definition(offset, window, cx);
+            if let Some(offset) = offset {
+                self.handle_hover_definition(offset, window, cx);
+            } else {
+                // A request that has not answered yet must not underline later.
+                self.extras.lsp._hover_task = Task::ready(Ok(()));
+                self.extras.hover_definition.clear();
+            }
         } else {
             self.extras.hover_definition.clear();
             self.handle_hover_popover(offset, window, cx);
