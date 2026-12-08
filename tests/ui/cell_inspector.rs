@@ -7,7 +7,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     ClipboardItem, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window, px,
 };
 use qrow::{
     model::{SavedTab, Workspace},
@@ -104,6 +104,13 @@ fn cell_inspector_opens_from_toolbar_syncs_selection_and_steps_rows(cx: &mut Tes
             label(window, "cell-inspector-size").as_deref(),
             Some("11 B, 9 chars")
         );
+        // A short value has no toolbar row: Copy is in the top-right corner
+        // of the value, and Wrap is hidden because the line fits.
+        let content = window.find("cell-inspector-content").bounds();
+        let copy = window.find("cell-inspector-copy").bounds();
+        assert!(content.contains(&copy.origin), "{copy:?} {content:?}");
+        assert!(content.top() + gpui_kit::px(12.) > copy.top(), "{copy:?}");
+        assert!(window.try_find("cell-inspector-wrap").is_none());
     });
 
     // Previous row on row 1 stays on row 1.
@@ -123,7 +130,7 @@ fn cell_inspector_opens_from_toolbar_syncs_selection_and_steps_rows(cx: &mut Tes
             Some("NULL. This cell has no value.")
         );
         // A NULL has nothing to copy, wrap, or measure.
-        assert!(window.try_find("cell-inspector-toolbar").is_none());
+        assert!(window.try_find("cell-inspector-actions").is_none());
         assert!(window.try_find("cell-inspector-copy").is_none());
         assert!(window.try_find("cell-inspector-footer").is_none());
     });
@@ -172,7 +179,7 @@ fn cell_inspector_opens_from_double_click_and_context_menu(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
-    let raw_json = r#"{"b":2,"a":[1,3]}"#;
+    let raw_json = r#"{"b":2,"a":[1,3],"note":"A long line that does not fit into the sheet, so the inspector shows the Wrap button next to Copy."}"#;
     let raw_struct = "{id=42, tags=[alpha, beta]}";
     let server = Server::new(
         false,
@@ -187,7 +194,8 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
                 ],
                 "data": [
                     [raw_json, raw_struct, "Привет мир\nline 2"],
-                    [null, "", "plain"]
+                    [null, "", "plain"],
+                    ["plain text", "x", "y"]
                 ],
                 "stats": { "state": "FINISHED" }
             })),
@@ -219,12 +227,48 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
             Some("JSON")
         );
         assert!(window.try_find("cell-inspector-mode-raw").is_some());
+        // The tab with the icon has less space before its content than the
+        // text-only tab, because the icon has ink space of its own.
+        let lead = |window: &mut Window, tab: usize, content: &'static str| {
+            let tab = window.within("cell-inspector-mode").find(tab).bounds();
+            window.find(content).bounds().left() - tab.left()
+        };
+        // The JSON / Raw toggle is in the footer, next to the size tags.
+        let footer = window.find("cell-inspector-footer").bounds();
+        let toggle = window.find("cell-inspector-mode-formatted").bounds();
+        assert!(footer.contains(&toggle.center()), "{toggle:?} {footer:?}");
+        let icon_lead = lead(window, 0, "cell-inspector-mode-formatted-content");
+        let text_lead = lead(window, 1, "cell-inspector-mode-raw");
+        assert_eq!(text_lead - icon_lead, px(3.));
         // Lines wrap by default.
         assert_eq!(
             label(window, "cell-inspector-wrap").as_deref(),
             Some("Disable line wrap")
         );
     });
+    // The footer keeps its height with and without the JSON / Raw toggle,
+    // so the value area does not move when rows change. Row 3 holds plain
+    // text in the same column.
+    let footer_height =
+        |window: &mut Window| window.find("cell-inspector-footer").bounds().size.height;
+    let with_toggle = app.update(cx, |window, _| footer_height(window));
+    app.click(cx, "cell-inspector-next-row");
+    app.settle(cx);
+    app.click(cx, "cell-inspector-next-row");
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert_eq!(
+            label(window, "cell-inspector-row-label").as_deref(),
+            Some("Row 3 of 3")
+        );
+        assert!(window.try_find("cell-inspector-mode-formatted").is_none());
+        assert_eq!(footer_height(window), with_toggle);
+    });
+    app.click(cx, "cell-inspector-prev-row");
+    app.settle(cx);
+    app.click(cx, "cell-inspector-prev-row");
+    app.wait_for(cx, "cell-inspector-mode-formatted");
+
     cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
     app.click(cx, "cell-inspector-copy");
     app.settle(cx);
@@ -714,18 +758,12 @@ fn cell_inspector_steps_rows_with_arrow_keys_and_shows_the_keys(cx: &mut TestApp
         // follows it closely. The header once gave each name at least 48 px.
         let title = window.find("cell-inspector-title").bounds();
         assert!(title.size.width < gpui_kit::px(47.), "{title:?}");
-        // The toolbar buttons line up with the header buttons above them.
+        // Copy lines up under the close button of the header.
         let close = window.within("sheet-content").find("close").bounds();
         let copy = window.find("cell-inspector-copy").bounds();
-        let next = window.find("cell-inspector-next-row").bounds();
-        let wrap = window.find("cell-inspector-wrap").bounds();
         assert!(
             (copy.right() - close.right()).abs() < gpui_kit::px(0.5),
             "{copy:?} {close:?}"
-        );
-        assert!(
-            (wrap.right() - next.right()).abs() < gpui_kit::px(1.5),
-            "{wrap:?} {next:?}"
         );
     });
 
@@ -750,5 +788,66 @@ fn cell_inspector_steps_rows_with_arrow_keys_and_shows_the_keys(cx: &mut TestApp
             label(window, "cell-inspector-row-label").as_deref(),
             Some("Row 1 of 2,250")
         );
+    });
+}
+
+#[gpui_kit::test]
+fn cell_inspector_shows_wrap_only_when_a_line_does_not_fit(cx: &mut TestAppContext) {
+    // 80 characters fit into the widest sheet, but not into the narrowest.
+    let line = "abcdefghij".repeat(8);
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "q-wrap",
+                "columns": [{ "name": "line", "type": "varchar" }],
+                "data": [[line]],
+                "stats": { "state": "FINISHED" }
+            })),
+        ],
+    );
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(server.profile.id, "").unwrap();
+    let workspace = Workspace {
+        profiles: vec![server.profile.clone()],
+        tabs: vec![SavedTab {
+            sql: "SELECT line FROM events".into(),
+            ..SavedTab::new(1, Some(server.profile.id))
+        }],
+        ..Workspace::default()
+    };
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    cx.simulate_window_resize(app.window, gpui_kit::size(px(1800.), px(800.)));
+    app.click(cx, "run");
+    app.wait_until(cx, "query rows", Duration::from_secs(10), |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+    double_click_cell(&app, cx, 0, 1);
+    app.wait_for(cx, "cell-inspector-copy");
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("cell-inspector-wrap").is_none());
+    });
+
+    // A narrow window makes the line too long, so Wrap shows next to Copy
+    // without any other event.
+    cx.simulate_window_resize(app.window, gpui_kit::size(px(900.), px(800.)));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        let wrap = window.find("cell-inspector-wrap").bounds();
+        let copy = window.find("cell-inspector-copy").bounds();
+        assert!(wrap.right() <= copy.left(), "{wrap:?} {copy:?}");
+        assert_eq!(
+            label(window, "cell-inspector-wrap").as_deref(),
+            Some("Disable line wrap")
+        );
+    });
+
+    // A wide window again hides it.
+    cx.simulate_window_resize(app.window, gpui_kit::size(px(1800.), px(800.)));
+    app.settle(cx);
+    app.update(cx, |window, _| {
+        assert!(window.try_find("cell-inspector-wrap").is_none());
     });
 }

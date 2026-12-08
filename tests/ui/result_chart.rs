@@ -41,11 +41,8 @@ fn result_chart_toggles_and_switches_across_all_four_chart_types(cx: &mut TestAp
         assert_eq!(label(window, "toggle-chart").as_deref(), Some("Show table"));
         assert!(window.try_find("page-label").is_none());
         assert!(window.try_find("result-chart-line").is_some());
-        assert!(
-            label(window, "result-chart-summary")
-                .unwrap_or_default()
-                .contains("2,250 rows")
-        );
+        // Each count of the chart scope is its own tag, as in the Result toolbar.
+        assert_eq!(label(window, "chart-rows").as_deref(), Some("2,250 rows"));
     });
     // Switch to Bar chart.
     app.click(cx, "chart-kind-bar");
@@ -225,11 +222,7 @@ fn result_chart_preserves_settings_on_rerun_and_detects_iso_temporal_strings(
         cx,
         "30 bins summary",
         Duration::from_secs(5),
-        |window, _| {
-            label(window, "result-chart-summary")
-                .unwrap_or_default()
-                .contains("30 bins")
-        },
+        |window, _| label(window, "chart-bins").as_deref() == Some("30 bins"),
     );
 
     // Run 2 (same schema): Histogram and 30 bins must survive clear() -> Columns -> Rows.
@@ -240,9 +233,8 @@ fn result_chart_preserves_settings_on_rerun_and_detects_iso_temporal_strings(
         Duration::from_secs(10),
         |window, _| {
             window.try_find("result-chart-histogram").is_some()
-                && label(window, "result-chart-summary")
-                    .unwrap_or_default()
-                    .contains("4 values · 30 bins")
+                && label(window, "chart-values").as_deref() == Some("4 values")
+                && label(window, "chart-bins").as_deref() == Some("30 bins")
         },
     );
 
@@ -383,10 +375,9 @@ fn result_chart_handles_duplicate_column_names_row_count_and_narrow_overflow(
     app.click(cx, "chart-summary-info");
     app.wait_for(cx, "chart-summary-popover-content");
     app.update(cx, |window, _| {
-        assert!(
-            label(window, "chart-summary-popover-content")
-                .unwrap_or_default()
-                .contains("2 rows")
+        assert_eq!(
+            label(window, "chart-rows-detail").as_deref(),
+            Some("Rows: 2")
         );
     });
     app.press(cx, "escape");
@@ -412,7 +403,7 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
         false,
         vec![
             done(),
-            // Run 1: two distinct values -> Histogram with 5 bins ("2 values · 5 bins").
+            // Run 1: two distinct values -> Histogram with 5 bins ("2 values" and "5 bins").
             Reply::page(json!({
                 "id": "q-stale-1",
                 "columns": [{ "name": "n", "type": "double" }],
@@ -420,7 +411,7 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
                 "stats": { "state": "FINISHED" }
             })),
             // Run 2: SAME schema and SAME row count (2 rows), different constant values ->
-            // Histogram must rebuild to 1 bin ("2 values · 1 bin") when reopened.
+            // Histogram must rebuild to 1 bin ("2 values" and "1 bin") when reopened.
             Reply::page(json!({
                 "id": "q-stale-2",
                 "columns": [{ "name": "n", "type": "double" }],
@@ -456,14 +447,12 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
     app.click(cx, "toggle-chart");
     app.wait_for(cx, "result-chart-histogram");
     app.update(cx, |window, _| {
-        assert_eq!(
-            label(window, "result-chart-summary").as_deref(),
-            Some("2 values · 5 bins")
-        );
+        assert_eq!(label(window, "chart-values").as_deref(), Some("2 values"));
+        assert_eq!(label(window, "chart-bins").as_deref(), Some("5 bins"));
     });
 
     // Hide chart, rerun with same schema and row count but different values,
-    // then reopen chart -> must rebuild fresh dataset ("2 values · 1 bin").
+    // then reopen chart -> must rebuild fresh dataset ("2 values" and "1 bin").
     app.click(cx, "toggle-chart");
     app.wait_gone(cx, "result-chart-view");
     app.click(cx, "run");
@@ -476,10 +465,8 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
     app.click(cx, "toggle-chart");
     app.wait_for(cx, "result-chart-histogram");
     app.update(cx, |window, _| {
-        assert_eq!(
-            label(window, "result-chart-summary").as_deref(),
-            Some("2 values · 1 bin")
-        );
+        assert_eq!(label(window, "chart-values").as_deref(), Some("2 values"));
+        assert_eq!(label(window, "chart-bins").as_deref(), Some("1 bin"));
         // Chart mode hides the table page range and shows the loaded row count.
         assert!(window.try_find("result-range").is_none());
         assert_eq!(label(window, "result-loaded").as_deref(), Some("2 loaded"));

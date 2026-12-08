@@ -50,6 +50,33 @@ const OVERDRAW: f32 = 600.;
 /// Space before the line numbers and between them and the code.
 const GUTTER_PADDING: f32 = 12.;
 
+/// How far the icon and label of the formatted-value tab move to the left,
+/// so the space before the icon ink is that of a small icon button.
+const FORMATTED_TAB_ICON_PULL: f32 = 3.;
+
+/// Space in rems between the corner buttons and the right edge of the value,
+/// so Copy lines up under the close button of the sheet.
+const CORNER_INSET: f32 = 0.75;
+
+/// Space in rems between the corner buttons and the top edge of the value,
+/// so the buttons are centered on the first line.
+const CORNER_TOP: f32 = 0.3125;
+
+/// Width in rems of a small icon button and the gap between two of them.
+const CORNER_BUTTON: f32 = 1.5;
+const CORNER_GAP: f32 = 0.25;
+
+/// Space in rems between the code and the corner buttons.
+const CORNER_CLEARANCE: f32 = 0.5;
+
+/// The space on the right of the code that keeps it clear of the corner
+/// buttons, so no text is under them.
+fn corner_reserve(buttons: usize, rem_size: Pixels) -> Pixels {
+    let buttons_width =
+        CORNER_BUTTON * buttons as f32 + CORNER_GAP * buttons.saturating_sub(1) as f32;
+    rems(CORNER_INSET + buttons_width + CORNER_CLEARANCE).to_pixels(rem_size)
+}
+
 /// Identifies one cell inside a query tab's result tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CellTarget {
@@ -187,9 +214,15 @@ pub(super) struct CellInspectorView {
     content: Option<HighlightedContent>,
     list: ListState,
     h_scroll: ScrollHandle,
+    /// Width of the widest line without wrapping, measured once per content.
     max_line_width: Option<Pixels>,
     /// Width of the line numbers and their padding, set in `render`.
     gutter_width: Pixels,
+    /// Width of the value area in the last frame. A new width renders the
+    /// view again, so the Wrap button shows only when a line does not fit.
+    viewport_width: Rc<Cell<Option<Pixels>>>,
+    /// The space on the right of the code for the corner buttons.
+    corner_reserve: Pixels,
     rem_size: Option<Pixels>,
     /// Last observed table selection `(tab_id, result_id, selection)` so
     /// inspecting a right-clicked cell inside a multi-cell/row selection stays
@@ -226,6 +259,8 @@ impl CellInspectorView {
             h_scroll: ScrollHandle::new(),
             max_line_width: None,
             gutter_width: px(0.),
+            viewport_width: Rc::new(Cell::new(None)),
+            corner_reserve: px(0.),
             rem_size: None,
             last_selection,
             generation: 0,
@@ -408,7 +443,7 @@ impl CellInspectorView {
             .w_full()
             .min_w_0()
             .pl(self.gutter_width)
-            .pr_4()
+            .pr(self.corner_reserve)
             .when(position == 0, |el| el.pt_2())
             .when(position + 1 == total_chunks, |el| el.pb_2())
             .font_family(self.code_font.clone())
@@ -422,11 +457,99 @@ impl CellInspectorView {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(snapshot) = &self.snapshot else {
-            return div().into_any_element();
-        };
-        let has_formatted = snapshot.formatted.has_formatted();
+    /// The JSON / Raw toggle of a value with a formatted view. It sits in the
+    /// footer, next to the size tags that change with it.
+    fn render_mode_toggle(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let snapshot = self.snapshot.as_ref()?;
+        if !snapshot.formatted.has_formatted() {
+            return None;
+        }
+        let format_label = snapshot.formatted.format.label();
+        Some(
+            TabBar::new("cell-inspector-mode")
+                .segmented()
+                .xsmall()
+                .selected_index(match self.mode {
+                    DisplayMode::Formatted => 0,
+                    DisplayMode::Raw => 1,
+                })
+                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                    let mode = if *index == 0 {
+                        DisplayMode::Formatted
+                    } else {
+                        DisplayMode::Raw
+                    };
+                    this.set_mode(mode, cx);
+                }))
+                .child(
+                    Tab::new()
+                        .focusable(true)
+                        .aria_label(format!("Show formatted {format_label}"))
+                        .child(
+                            h_flex()
+                                .id("cell-inspector-mode-formatted-content")
+                                .test_support()
+                                // Optical correction: the icon has
+                                // ink space of its own, so the tab
+                                // padding before it looks too big.
+                                // Use the padding of a small icon
+                                // button with a label.
+                                .ml(px(-FORMATTED_TAB_ICON_PULL))
+                                .gap_1()
+                                .items_center()
+                                .child(Icon::new(AssetIconName::Braces).xsmall())
+                                .child(
+                                    div()
+                                        .id("cell-inspector-mode-formatted")
+                                        .test_support()
+                                        .aria_label(format_label)
+                                        .child(format_label),
+                                ),
+                        ),
+                )
+                .child(
+                    Tab::new()
+                        .focusable(true)
+                        .aria_label("Show raw value")
+                        .child(
+                            div()
+                                .id("cell-inspector-mode-raw")
+                                .test_support()
+                                .aria_label("Raw")
+                                .child("Raw"),
+                        ),
+                ),
+        )
+    }
+
+    /// Records the width of the value area during layout. A new width, for
+    /// example after a window resize, renders the view again, so the Wrap
+    /// button and the space for the corner buttons follow the width.
+    fn width_probe(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let viewport_width = self.viewport_width.clone();
+        let view = cx.weak_entity();
+        canvas(
+            move |bounds, _, cx| {
+                let width = bounds.size.width;
+                if viewport_width.replace(Some(width)) != Some(width) {
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Wrap and Copy in the top-right corner of the value, on the background
+    /// color. Wrap shows only when a line does not fit.
+    fn render_corner(&self, show_wrap: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_formatted = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.formatted.has_formatted());
         let copy_label = if has_formatted && self.mode == DisplayMode::Formatted {
             "Copy formatted value"
         } else {
@@ -438,78 +561,26 @@ impl CellInspectorView {
             "Wrap lines"
         };
         h_flex()
-            .id("cell-inspector-toolbar")
+            .id("cell-inspector-actions")
             .test_support()
-            .flex_shrink_0()
-            .items_center()
-            .gap_1()
-            // The right padding and the gap match the sheet title bar, so the
-            // copy button lines up under the close button and the wrap button
-            // ends with the row buttons.
-            .pl_4()
-            .pr_3()
-            .pb_3()
-            .when(has_formatted, |bar| {
-                let format_label = snapshot.formatted.format.label();
+            .absolute()
+            .top(rems(CORNER_TOP))
+            .right(rems(CORNER_INSET))
+            .gap(rems(CORNER_GAP))
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().background)
+            .when(show_wrap, |bar| {
                 bar.child(
-                    TabBar::new("cell-inspector-mode")
-                        .segmented()
+                    Button::new("cell-inspector-wrap")
                         .small()
-                        .selected_index(match self.mode {
-                            DisplayMode::Formatted => 0,
-                            DisplayMode::Raw => 1,
-                        })
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            let mode = if *index == 0 {
-                                DisplayMode::Formatted
-                            } else {
-                                DisplayMode::Raw
-                            };
-                            this.set_mode(mode, cx);
-                        }))
-                        .child(
-                            Tab::new()
-                                .focusable(true)
-                                .aria_label(format!("Show formatted {format_label}"))
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(Icon::new(AssetIconName::Braces).xsmall())
-                                        .child(
-                                            div()
-                                                .id("cell-inspector-mode-formatted")
-                                                .test_support()
-                                                .aria_label(format_label)
-                                                .child(format_label),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            Tab::new()
-                                .focusable(true)
-                                .aria_label("Show raw value")
-                                .child(
-                                    div()
-                                        .id("cell-inspector-mode-raw")
-                                        .test_support()
-                                        .aria_label("Raw")
-                                        .child("Raw"),
-                                ),
-                        ),
+                        .ghost()
+                        .icon(Icon::new(AssetIconName::TextWrap))
+                        .selected(self.wrap)
+                        .tooltip(wrap_label)
+                        .accessibility_label(wrap_label)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
                 )
             })
-            .child(div().flex_1())
-            .child(
-                Button::new("cell-inspector-wrap")
-                    .small()
-                    .ghost()
-                    .icon(Icon::new(AssetIconName::TextWrap))
-                    .selected(self.wrap)
-                    .tooltip(wrap_label)
-                    .accessibility_label(wrap_label)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx))),
-            )
             .child(
                 Button::new("cell-inspector-copy")
                     .small()
@@ -519,12 +590,12 @@ impl CellInspectorView {
                     .accessibility_label(copy_label)
                     .on_click(cx.listener(|this, _, _, cx| this.copy_displayed(cx))),
             )
-            .into_any_element()
     }
 
-    /// Size tags on the left, and the keys that step rows and close the sheet
-    /// on the right, as in the Command Palette.
-    fn render_footer(&self, window: &Window, cx: &App) -> impl IntoElement {
+    /// The JSON / Raw toggle and the size tags on the left, and the keys that
+    /// step rows and close the sheet on the right, as in the Command Palette.
+    fn render_footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode_toggle = self.render_mode_toggle(cx);
         let tags = self
             .snapshot
             .as_ref()
@@ -551,6 +622,9 @@ impl CellInspectorView {
             .id("cell-inspector-footer")
             .test_support()
             .flex_shrink_0()
+            // The height fits the JSON / Raw toggle, so the footer does not
+            // change height when rows change between JSON and plain values.
+            .min_h(rems(2.5))
             .items_center()
             .gap_3()
             .px_4()
@@ -559,6 +633,7 @@ impl CellInspectorView {
             .border_color(cx.theme().border)
             .text_xs()
             .text_color(cx.theme().muted_foreground)
+            .children(mode_toggle)
             .child(
                 h_flex()
                     .id("cell-inspector-size")
@@ -772,26 +847,30 @@ impl Render for CellInspectorView {
                 cx,
             )
         } else {
-            let content_width = if !self.wrap {
-                let gutter_width = self.gutter_width;
-                Some(*self.max_line_width.get_or_insert_with(|| {
-                    let candidates = self
-                        .content
-                        .as_ref()
-                        .map(|c| c.width_candidates.clone())
-                        .unwrap_or_default();
-                    if candidates.is_empty() {
-                        return px(0.);
-                    }
-                    let measured = candidates
-                        .iter()
-                        .map(|line| measure_line_width(line, code_font_size, &code_style, window))
-                        .fold(px(0.), Pixels::max);
-                    measured + gutter_width + px(40.)
-                }))
-            } else {
-                None
+            let widest = *self.max_line_width.get_or_insert_with(|| {
+                self.content
+                    .as_ref()
+                    .map(|c| c.width_candidates.as_slice())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|line| measure_line_width(line, code_font_size, &code_style, window))
+                    .fold(px(0.), Pixels::max)
+            });
+            // Before the first layout the width is not known, so the lines
+            // count as fitting. The width probe then renders the view again.
+            let fits = |reserve: Pixels| {
+                self.viewport_width
+                    .get()
+                    .is_none_or(|width| widest + self.gutter_width + reserve <= width)
             };
+            let show_wrap = !fits(corner_reserve(1, rem_size));
+            let reserve = corner_reserve(if show_wrap { 2 } else { 1 }, rem_size);
+            if reserve != self.corner_reserve {
+                // The reserve changes where lines wrap.
+                self.corner_reserve = reserve;
+                self.list.remeasure();
+            }
+            let content_width = (!self.wrap).then(|| widest + self.gutter_width + reserve);
             let rows = list(
                 self.list.clone(),
                 cx.processor(|this, position, _, cx| this.render_chunk(position, cx)),
@@ -816,10 +895,13 @@ impl Render for CellInspectorView {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
+                .relative()
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .overflow_hidden()
+                .child(self.width_probe(cx))
                 .child(scroller)
+                .child(self.render_corner(show_wrap, cx))
                 .vertical_scrollbar(&self.list)
                 .when(!self.wrap, |el| el.horizontal_scrollbar(&self.h_scroll))
                 .into_any_element()
@@ -831,7 +913,6 @@ impl Render for CellInspectorView {
             .size_full()
             .min_h_0()
             .min_w_0()
-            .when(has_text, |col| col.child(self.render_toolbar(cx)))
             .when(skipped_for_size, |col| {
                 col.child(
                     div()

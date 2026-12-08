@@ -30,6 +30,23 @@ need it.
   digits. In the transposed layout, all values are left-aligned, next to
   their column names.
 - **Selected tab.** The selected query tab grows to show its full title.
+- **No dot separators.** Do not join parts of a line with a middle dot (·),
+  a bullet, or a similar character. There is almost always a better
+  structure:
+  - Counts and short facts in a bar: one neutral tag (chip) for each fact,
+    as in the Result toolbar and the chart controls bar.
+  - A name and its detail: text hierarchy and a gap. Show the name in the
+    foreground color or in medium weight, and the detail in muted text, as
+    on the query reference chips in the assistant.
+  - Different kinds of information: separate lines, for example a title
+    with status and details below it in a tooltip.
+  - A qualified name: its own syntax in the code font (`schema.table`), or
+    object icons.
+  - A part that repeats what the user typed or sees near it: remove it.
+
+  An accessible label that joins parts can use a comma. Known gap: some
+  sign-in status text, the assistant tool previews, and the mention labels
+  still use dots.
 - **Settings controls end at the right.** In Settings and the connection
   editor, every control ends at the right edge of its row, so switches line
   up with dropdowns and steppers.
@@ -39,7 +56,8 @@ need it.
 Peer surfaces must look and behave the same.
 
 - **Toolbars.** The Logs, Result, and Activity toolbars have the same height.
-  Counts are tags (chips). Actions are icon buttons with tooltips.
+  Counts are tags (chips), also in the chart controls bar. Use
+  `ResultSummary::neutral_tag`. Actions are icon buttons with tooltips.
 - **Tooltips.** All tooltips have one look. The title has regular weight.
   The title has medium weight only when secondary lines (status, detail, or
   metadata) are below it. Status and details always go below the title. The

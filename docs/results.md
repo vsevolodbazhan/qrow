@@ -120,12 +120,15 @@ Qrow detects JSON values and formats them with 2-space indentation and syntax
 highlighting. For Spark, Trino, and Postgres nested values that are not JSON
 (for example structs, maps, arrays, and records), Qrow formats the structure
 with indentation. To switch views, click the detected format (for example
-**JSON** or **Array**) or **Raw**. Plain text has no other view. Line numbers
-show where each line starts. Lines wrap by default. Click **Disable line
-wrap** to scroll long lines sideways. Click **Copy value** (or **Copy
-formatted value**) to copy the displayed text to the clipboard. The footer
-shows the size of the value and its number of lines, or of characters for a
-value of one line. A NULL or an empty string shows only a short message.
+**JSON** or **Array**) or **Raw** in the footer. Plain text has no other view.
+Line numbers show where each line starts. The footer also shows the size of
+the value and its number of lines, or of characters for a value of one line.
+
+**Copy value** (or **Copy formatted value**) is in the top-right corner of
+the value. It copies the displayed text to the clipboard. Lines wrap by
+default. When a line does not fit, **Disable line wrap** shows next to it.
+Click it to scroll long lines sideways. Wrapped text keeps clear of these
+buttons. A NULL or an empty string shows only a short message.
 
 Limitations:
 
@@ -133,6 +136,8 @@ Limitations:
 - JSON syntax highlighting skips formatted text larger than 256 KB.
 - The inspector reads only downloaded rows in the result tab.
 - A wrapped line continues at the left edge, not under its indentation.
+- With line wrap off, a long first line scrolls under **Copy value** and
+  **Disable line wrap**.
 - The sheet can cover the inspected cell when the cell is on the right side of
   the result table.
 
@@ -177,9 +182,11 @@ Limitations:
   sort as text.
 - **Line** charts downsample to at most 500 points. **Bar** charts show at most
   the top 30 categories (largest by absolute value). **Scatter** plots sample at
-  most 4,000 points. The summary at the right of the controls bar (or the info
-  button at narrow widths) reports sampling, category caps, and skipped `NULL`
-  or non-numeric rows.
+  most 4,000 points. Neutral tags at the right of the controls bar show the
+  chart scope: rows, points, or values, sampling, category caps, histogram
+  bins, and rows skipped because of `NULL` or non-numeric values. At narrow
+  widths, click **Show chart details** to read the same counts in
+  **Chart Details**.
 - The chart type, column, aggregation, and bin choices stay in memory and do
   not save to the workspace.
 
