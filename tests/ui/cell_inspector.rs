@@ -615,6 +615,9 @@ fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_sw
             tooltip.right() <= window.viewport_size().width,
             "{tooltip:?}"
         );
+        // The type wraps inside the tooltip instead of running past it.
+        let text = window.find("tooltip-content").bounds();
+        assert!(text.right() <= tooltip.right(), "{text:?} {tooltip:?}");
     });
     // The name fits, so it has no tooltip.
     app.hover(cx, "cell-inspector-title");
