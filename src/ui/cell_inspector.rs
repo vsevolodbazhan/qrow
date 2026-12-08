@@ -469,6 +469,7 @@ impl CellInspectorView {
                         }))
                         .child(
                             Tab::new()
+                                .focusable(true)
                                 .aria_label(format!("Show formatted {format_label}"))
                                 .child(
                                     h_flex()
@@ -485,13 +486,16 @@ impl CellInspectorView {
                                 ),
                         )
                         .child(
-                            Tab::new().aria_label("Show raw value").child(
-                                div()
-                                    .id("cell-inspector-mode-raw")
-                                    .test_support()
-                                    .aria_label("Raw")
-                                    .child("Raw"),
-                            ),
+                            Tab::new()
+                                .focusable(true)
+                                .aria_label("Show raw value")
+                                .child(
+                                    div()
+                                        .id("cell-inspector-mode-raw")
+                                        .test_support()
+                                        .aria_label("Raw")
+                                        .child("Raw"),
+                                ),
                         ),
                 )
             })

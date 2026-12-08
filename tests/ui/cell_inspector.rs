@@ -6,8 +6,8 @@ use crate::support::*;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    ClipboardItem, InputEvent as _, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, TestAppContext,
+    ClipboardItem, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, TestAppContext, Window,
 };
 use qrow::{
     model::{SavedTab, Workspace},
@@ -242,6 +242,41 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
     app.click(cx, "cell-inspector-copy");
     app.settle(cx);
     assert_eq!(copied(cx).as_deref(), Some(raw_json));
+
+    // The mode tabs are in the Tab order, and Enter selects the focused one.
+    // A pointer press did not focus the Raw tab.
+    let mode_tab = |window: &mut Window, ix: usize| {
+        window.within("cell-inspector-mode").find(ix).focused() == Some(true)
+    };
+    app.update(cx, |window, _| assert!(!mode_tab(window, 1)));
+    let mut presses = 0;
+    while !app.update(cx, |window, _| mode_tab(window, 0)) {
+        presses += 1;
+        assert!(presses <= 10, "Tab did not reach the formatted mode tab");
+        app.press(cx, "tab");
+        app.settle(cx);
+    }
+    // A keyboard click needs the key down and the key up.
+    app.update(cx, |window, cx| {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+    });
+    app.settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    app.click(cx, "cell-inspector-copy");
+    app.settle(cx);
+    assert!(copied(cx).unwrap().contains("\"b\": 2"));
+    app.click(cx, "cell-inspector-mode-raw");
+    app.settle(cx);
 
     // Toggle line wrap.
     app.click(cx, "cell-inspector-wrap");

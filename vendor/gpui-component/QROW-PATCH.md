@@ -130,6 +130,12 @@ Qrow changes these files:
   ends in an ellipsis, and the suffix, like a close button, keeps its size.
   Before, the bar scrolled and clipped the close button of the last tab under
   the bar suffix.
+- `src/tab/tab.rs`: `Tab::focusable` (new, false by default) puts a tab in
+  the Tab focus order. Its focus ring has the ring color of a button, but
+  sits inside the edge of the tab, because the tab bar clips what is drawn
+  outside it. Enter or Space then
+  selects it, and a pointer press does not move the focus. The Cell Value
+  Inspector uses it for its format and Raw switch.
 - `src/tab/tab_bar.rs`: a vertical wheel also scrolls a tab bar, which has
   nothing to scroll vertically. Before, only a horizontal swipe scrolled it.
   A bar of the `Tab` variant that tracks its scroll shows a short gradient

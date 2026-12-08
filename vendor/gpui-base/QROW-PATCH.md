@@ -205,3 +205,7 @@ as one unit.
   overlay does not trap `Tab`/`Shift+Tab` inside the drawer. The unit test
   `non_modal_sheet_without_overlay_does_not_register_focus_trap` in
   `src/sheet.rs` and Qrow's `cell_inspector` UI test check this behavior.
+- `src/tabs.rs`: `Tab` keeps a focus handle given with `track_focus` and
+  applies it after its `test_support` wrapper, so UI tests can observe the
+  focus of a focusable tab. GPUI Kit's `Tab::focusable` (see the
+  gpui-component `QROW-PATCH.md`) uses it.

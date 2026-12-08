@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, InteractiveElement, Interactivity, IntoElement,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, Interactivity, IntoElement,
     MouseButton, ParentElement, Refineable as _, RenderOnce, Role, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::FluentBuilder as _,
     relative,
@@ -32,6 +32,7 @@ pub struct Tab {
     accessibility_label: Option<SharedString>,
     position_in_set: Option<usize>,
     size_of_set: Option<usize>,
+    focus: Option<FocusHandle>,
 }
 
 impl Tab {
@@ -48,6 +49,7 @@ impl Tab {
             accessibility_label: None,
             position_in_set: None,
             size_of_set: None,
+            focus: None,
         }
     }
 
@@ -142,6 +144,12 @@ impl InteractiveElement for Tab {
     fn interactivity(&mut self) -> &mut Interactivity {
         self.base.interactivity()
     }
+
+    // Applied in `render`, after `test_support`, so tests observe the focus.
+    fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
 }
 
 impl StatefulInteractiveElement for Tab {}
@@ -154,6 +162,7 @@ impl RenderOnce for Tab {
         self.base
             .id(self.id)
             .test_support()
+            .when_some(self.focus, |this, focus| this.track_focus(&focus))
             .role(Role::Tab)
             // Match Button's neutral control geometry: a fixed-size tab
             // centers ordinary content, while callers still own its size,
