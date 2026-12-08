@@ -134,7 +134,7 @@ const INPUT: &str = "Input";
 pub(crate) const WORKSPACE: &str = "Qrow";
 /// The key context of a side sheet, like the dbt details. The window draws
 /// sheets outside the workspace.
-const SHEET: &str = "Sheet";
+pub(super) const SHEET: &str = "Sheet";
 
 /// The default shortcut of a command.
 #[derive(Clone, Copy, Debug)]
@@ -377,6 +377,23 @@ fn base_commands() -> Vec<Command> {
             Window,
             Unset,
             [(InspectCell, None)]
+        ),
+        // The Cell Value Inspector is a side sheet, outside the workspace.
+        command!(
+            "previous_inspected_row",
+            "Previous Inspected Row",
+            Results,
+            Window,
+            Keys("up"),
+            [(PreviousInspectedRow, Some(SHEET))]
+        ),
+        command!(
+            "next_inspected_row",
+            "Next Inspected Row",
+            Results,
+            Window,
+            Keys("down"),
+            [(NextInspectedRow, Some(SHEET))]
         ),
         command!(
             "pin_result",

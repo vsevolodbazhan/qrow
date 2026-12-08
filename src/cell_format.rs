@@ -196,10 +196,11 @@ impl FormattedCell {
         self.formatted.is_some()
     }
 
-    /// Human-readable size summary such as `4.2 KB · 128 lines` or `18 chars`.
-    pub fn size_summary(&self, formatted_mode: bool) -> String {
+    /// Size facts for the inspector tags, such as `["4.2 KB", "128 lines"]`
+    /// or `["18 B", "18 chars"]`. Empty for `NULL`.
+    pub fn size_tags(&self, formatted_mode: bool) -> Vec<String> {
         if self.is_null() {
-            return String::new();
+            return Vec::new();
         }
         let lines = if formatted_mode {
             self.formatted
@@ -209,15 +210,16 @@ impl FormattedCell {
             self.raw_line_count
         };
         let size = format_bytes(self.byte_len);
-        if lines > 1 {
-            format!("{size} · {} lines", crate::logs::group_digits(lines))
+        let count = if lines > 1 {
+            format!("{} lines", crate::logs::group_digits(lines))
         } else {
             format!(
-                "{size} · {} {}",
+                "{} {}",
                 crate::logs::group_digits(self.char_len),
                 if self.char_len == 1 { "char" } else { "chars" }
             )
-        }
+        };
+        vec![size, count]
     }
 }
 
@@ -731,7 +733,16 @@ mod tests {
         assert!(cell.is_null());
         assert_eq!(cell.format, DetectedFormat::Null);
         assert!(!cell.has_formatted());
-        assert_eq!(cell.size_summary(false), "");
+        assert!(cell.size_tags(false).is_empty());
+    }
+
+    #[test]
+    fn size_tags_name_bytes_and_lines_or_characters() {
+        let json = FormattedCell::new(Some(r#"{"a":1,"b":[2,3]}"#), "string");
+        assert_eq!(json.size_tags(false), ["17 B", "17 chars"]);
+        assert_eq!(json.size_tags(true), ["17 B", "7 lines"]);
+        let one = FormattedCell::new(Some("x"), "string");
+        assert_eq!(one.size_tags(false), ["1 B", "1 char"]);
     }
 
     #[test]

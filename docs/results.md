@@ -106,24 +106,35 @@ To open the inspector:
 - Select a cell and click **Inspect cell** in the result toolbar, or select
   **View → Inspect cell**.
 
-The sheet header shows the column name, the column type, and the row number.
-Use **Previous row** and **Next row** in the header to step through rows in the
-same column. While the sheet stays open, selecting another cell in the result
-table updates the inspector automatically. Press **Escape** or click the close
-button to close the sheet and return focus to the table.
+The sheet header shows the column name, the column type in a tag, and the row
+number, for example **Row 3 of 2,250**. When a long name or type does not fit,
+point to it to see it in full in a tooltip. Use **Previous row** and **Next row**
+next to the row number, or press Up and Down while the sheet has focus, to
+step through rows in the same column. The footer shows these keys. To change
+them, set **Previous Inspected Row** and **Next Inspected Row** in
+**Settings → Shortcuts**. While the sheet stays open, selecting another cell
+in the result table updates the inspector automatically. Press **Escape** or
+click the close button to close the sheet and return focus to the table.
 
 Qrow detects JSON values and formats them with 2-space indentation and syntax
 highlighting. For Spark, Trino, and Postgres nested values that are not JSON
 (for example structs, maps, arrays, and records), Qrow formats the structure
-with indentation. Click **Formatted** or **Raw** to switch views. Click
-**Wrap lines** to wrap or unwrap long lines. Click **Copy value** (or **Copy
-formatted value**) to copy the displayed text to the clipboard.
+with indentation. To switch views, click the detected format (for example
+**JSON** or **Array**) or **Raw**. Plain text has no other view. Line numbers
+show where each line starts. Lines wrap by default. Click **Disable line
+wrap** to scroll long lines sideways. Click **Copy value** (or **Copy
+formatted value**) to copy the displayed text to the clipboard. The footer
+shows the size of the value and its number of lines, or of characters for a
+value of one line. A NULL or an empty string shows only a short message.
 
 Limitations:
 
 - Automatic formatting skips values larger than 1 MB and shows the raw text.
 - JSON syntax highlighting skips formatted text larger than 256 KB.
 - The inspector reads only downloaded rows in the result tab.
+- A wrapped line continues at the left edge, not under its indentation.
+- The sheet can cover the inspected cell when the cell is on the right side of
+  the result table.
 
 ## Browse and copy
 

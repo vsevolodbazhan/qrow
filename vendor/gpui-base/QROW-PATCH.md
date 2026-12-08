@@ -60,6 +60,11 @@ Qrow changes these files:
   text, as over Markdown text. Before, it stayed an arrow, so the SQL of the
   dbt details sheet did not look selectable. GPUI tests cannot read the
   cursor, so this change has no test.
+- `src/selectable_text.rs`: `SelectableText::text_layout` gives the layout of
+  the text. The Cell Value Inspector reads it while it paints to put each
+  line number next to the first row of its line, also when a line wraps.
+  Before, the layout was private. GPUI tests cannot read painted text, so
+  check the numbers on screen.
 - `src/text/inline.rs` and `src/text/mod.rs`: the table that keeps the shaped
   text of a Markdown paragraph for the next frame removes the entries of
   dropped paragraphs when it grows to twice the size after its last cleanup,

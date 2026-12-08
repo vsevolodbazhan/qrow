@@ -33,7 +33,8 @@ const STATUS_BAR_ICONS: [&str; 5] = [
 // Sign-ins sidebars use `ClipboardPaste`.
 // The result toolbar uses `FileCode` for Copy query, `Pin`,
 // `RotateCwSquare` for Transpose result, and `Eye` for Inspect cell. The Cell
-// Value Inspector uses `TextWrap` for Wrap lines. The Logs toolbar uses `Trash`
+// Value Inspector uses `TextWrap` for Wrap lines and `Braces` for its
+// formatted view. The Logs toolbar uses `Trash`
 // for Clear. The Connections search uses `ListFilter`.
 // The conversation list toggle uses `List`. The status bar Updates button uses
 // `CircleFadingArrowUp`. The Shortcuts settings page uses `Keyboard` for
@@ -72,6 +73,7 @@ gpui_kit::assets::icon_assets!(
         Code,
         GitBranch,
         TextWrap,
+        Braces,
     ]
 );
 
