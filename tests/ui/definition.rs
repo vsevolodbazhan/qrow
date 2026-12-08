@@ -495,6 +495,92 @@ fn a_dbt_table_shows_its_description_and_opens_its_dbt_details(cx: &mut TestAppC
     wait_selected(&app, cx, "plain");
 }
 
+/// Moves the pointer to `position` without a modifier.
+fn point_to(app: &TestApp, cx: &mut TestAppContext, position: gpui_kit::Point<gpui_kit::Pixels>) {
+    use gpui_kit::InputEvent as _;
+    app.update(cx, |window, cx| {
+        window.dispatch_event(
+            gpui_kit::MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: gpui_kit::Modifiers::none(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn the_dbt_description_shows_only_over_the_name(cx: &mut TestAppContext) {
+    let (app, schema) = launch_dbt(cx);
+    // The name ends the first line and the text.
+    let sql = format!("SELECT *\nFROM {schema}.{DBT_TABLE}");
+    type_at(&app, cx, &sql, 0);
+    let start = sql.rfind(DBT_TABLE).unwrap();
+    let name = app
+        .qrow
+        .update(cx, |qrow, cx| {
+            qrow.sql_text_bounds(start..start + DBT_TABLE.len(), cx)
+        })
+        .unwrap()
+        .expect("the name shows");
+    let hover = |app: &TestApp, cx: &mut TestAppContext| {
+        app.qrow
+            .update(cx, |qrow, _| qrow.sql_hover_text())
+            .unwrap()
+    };
+    let wait_for_hover = |app: &TestApp, cx: &mut TestAppContext| {
+        for _ in 0..50 {
+            if hover(app, cx).is_some() {
+                return;
+            }
+            app.pass_time(cx, Duration::from_millis(100));
+        }
+        panic!("no hover box");
+    };
+    let line_height = name.size.height;
+    // Right of the end of the line and below the last line, the pointer is
+    // not over the name. Both positions used to resolve to the end of the
+    // name.
+    let off_name = [
+        gpui_kit::point(name.right() + gpui_kit::px(40.), name.center().y),
+        gpui_kit::point(name.center().x, name.center().y + line_height * 3.),
+    ];
+    for position in off_name {
+        point_to(&app, cx, position);
+        app.pass_time(cx, Duration::from_millis(1000));
+        assert_eq!(
+            hover(&app, cx),
+            None,
+            "a box with the pointer at {position:?}"
+        );
+    }
+
+    // The last character of the name shows the box.
+    point_to(
+        &app,
+        cx,
+        gpui_kit::point(name.right() - gpui_kit::px(2.), name.center().y),
+    );
+    wait_for_hover(&app, cx);
+    app.wait_for(cx, "sql-hover");
+
+    // A move off the name to those positions closes it at once.
+    for position in off_name {
+        point_to(&app, cx, gpui_kit::point(name.center().x, name.center().y));
+        wait_for_hover(&app, cx);
+        point_to(&app, cx, position);
+        app.settle(cx);
+        assert_eq!(
+            hover(&app, cx),
+            None,
+            "a box with the pointer at {position:?}"
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn show_in_schema_tree_selects_a_table_that_dbt_builds(cx: &mut TestAppContext) {
     let (app, schema) = launch_dbt(cx);

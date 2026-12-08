@@ -453,8 +453,10 @@ its dbt details. The editor marks names in SQL up to 64 KB.
 
 Point to a table or column that a dbt resource builds. After a short pause, a
 box below the name shows the start of its dbt description, as the details box
-of the suggestions does. A name without a dbt description shows no box. The
-box closes when the pointer moves away, and on a key, a click, or a scroll.
+of the suggestions does. A name without a dbt description shows no box. The box
+shows only while the pointer is on the characters of the name. Empty space
+after the end of a line or below the last line shows no box. The box closes
+when the pointer moves off the name, and on a key, a click, or a scroll.
 
 To find a schema, table, view, or column in the schema tree, right-click its
 name and select **Show in schema tree**, or run it from the

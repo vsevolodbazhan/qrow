@@ -2410,7 +2410,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     ) {
         let position = window.mouse_position();
         let offset = (self.last_bounds.is_some() && self.input_bounds.contains(&position))
-            .then(|| self.index_for_mouse_position(position).0);
+            .then(|| self.glyph_index_for_mouse_position(position))
+            .flatten();
         M::on_modifiers_changed(self, offset, event, window, cx);
         cx.notify();
     }
@@ -2433,9 +2434,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
+        // Qrow patch: the hover popover and the Cmd-hover underline take the
+        // glyph under the pointer. Before, they took the closest caret
+        // offset, so a pointer past the end of a line hovered the name at
+        // the end of that line.
+        let hovered = self.glyph_index_for_mouse_position(event.position);
+        M::on_mouse_move(self, hovered, event, window, cx);
+
         // Show diagnostic popover on mouse move
         let (offset, _) = self.index_for_mouse_position(event.position);
-        M::on_mouse_move(self, offset, event, window, cx);
 
         if self.is_code_editor() {
             if let Some(diagnostic) = self
@@ -3129,6 +3136,40 @@ impl<M: InputModeKind> InputBaseState<M> {
             .unwrap_or(0);
 
         (self.text.len(), false, columns_past_line_end)
+    }
+
+    /// Qrow patch: the text offset of the glyph under `position`, or `None`
+    /// when no glyph is under it: past the end of a line, over the line
+    /// numbers, or below the last line.
+    ///
+    /// [`Self::index_for_mouse_position`] places a caret, so it resolves every
+    /// position to the closest offset. Hover must not: a pointer to the right
+    /// of a line is not over the last word of that line.
+    pub(crate) fn glyph_index_for_mouse_position(&self, position: Point<Pixels>) -> Option<usize> {
+        let bounds = self.last_bounds.as_ref()?;
+        let last_layout = self.last_layout.as_ref()?;
+        let inner_position =
+            position - bounds.origin - point(last_layout.line_number_width, px(0.));
+        if inner_position.x < px(0.) {
+            return None;
+        }
+
+        let mut y_offset = last_layout.visible_top;
+        for (vi, line_layout) in last_layout.lines.iter().enumerate() {
+            let pos = inner_position - point(px(0.), y_offset);
+            if pos.y < px(0.) {
+                return None;
+            }
+            let height = line_layout.size(last_layout.line_height).height;
+            if pos.y < height {
+                let local_index = line_layout.index_for_position(pos, last_layout)?;
+                let line_start_offset = last_layout.visible_line_byte_offsets[vi];
+                return Some(self.resolve_index(line_start_offset + local_index));
+            }
+            y_offset += height;
+        }
+
+        None
     }
 
     /// Map a display byte index back to a text offset, undoing the mask expansion when the input
