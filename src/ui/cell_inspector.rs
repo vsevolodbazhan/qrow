@@ -1057,6 +1057,7 @@ impl Qrow {
                         px(0.),
                         None,
                         false,
+                        None,
                         cx,
                     ),
                 ))
@@ -1065,7 +1066,7 @@ impl Qrow {
                         ResultSummary::neutral_tag(cx)
                             .min_w_0()
                             .flex_shrink_1()
-                            .font_family(code_font)
+                            .font_family(code_font.clone())
                             .font_weight(FontWeight::NORMAL)
                             .child(truncated_header_text(
                                 "cell-inspector-type",
@@ -1073,6 +1074,7 @@ impl Qrow {
                                 px(0.),
                                 Some(px(200.)),
                                 false,
+                                Some(code_font),
                                 cx,
                             )),
                     )
@@ -1390,13 +1392,15 @@ fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Header text that ends with an ellipsis when truncated and shows a plain
-/// GPUI Kit tooltip only when the laid-out text is actually cut.
+/// GPUI Kit tooltip only when the laid-out text is actually cut. The tooltip
+/// uses `tooltip_font` when given, so code such as a type keeps its font.
 fn truncated_header_text(
     id: &'static str,
     text: SharedString,
     min_width: Pixels,
     max_width: Option<Pixels>,
     muted_small: bool,
+    tooltip_font: Option<SharedString>,
     cx: &App,
 ) -> impl IntoElement {
     let cut = Rc::new(Cell::new(false));
@@ -1425,6 +1429,9 @@ fn truncated_header_text(
             move |window, cx| {
                 Tooltip::new(tooltip_text.clone())
                     .max_w(rems(32.))
+                    .when_some(tooltip_font.clone(), |tooltip, font| {
+                        tooltip.font_family(font)
+                    })
                     .build(window, cx)
             },
         )
