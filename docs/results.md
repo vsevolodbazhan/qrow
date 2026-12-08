@@ -120,12 +120,15 @@ Qrow detects JSON values and formats them with 2-space indentation and syntax
 highlighting. For Spark, Trino, and Postgres nested values that are not JSON
 (for example structs, maps, arrays, and records), Qrow formats the structure
 with indentation. To switch views, click the detected format (for example
-**JSON** or **Array**) or **Raw**. Plain text has no other view. Line numbers
-show where each line starts. Lines wrap by default. Click **Disable line
-wrap** to scroll long lines sideways. Click **Copy value** (or **Copy
-formatted value**) to copy the displayed text to the clipboard. The footer
-shows the size of the value and its number of lines, or of characters for a
-value of one line. A NULL or an empty string shows only a short message.
+**JSON** or **Array**) or **Raw** in the footer. Plain text has no other view.
+Line numbers show where each line starts. The footer also shows the size of
+the value and its number of lines, or of characters for a value of one line.
+
+**Copy value** (or **Copy formatted value**) is in the top-right corner of
+the value. It copies the displayed text to the clipboard. Lines wrap by
+default. When a line does not fit, **Disable line wrap** shows next to it.
+Click it to scroll long lines sideways. The text keeps clear of these
+buttons. A NULL or an empty string shows only a short message.
 
 Limitations:
 
