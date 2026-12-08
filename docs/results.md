@@ -127,7 +127,7 @@ the value and its number of lines, or of characters for a value of one line.
 **Copy value** (or **Copy formatted value**) is in the top-right corner of
 the value. It copies the displayed text to the clipboard. Lines wrap by
 default. When a line does not fit, **Disable line wrap** shows next to it.
-Click it to scroll long lines sideways. The text keeps clear of these
+Click it to scroll long lines sideways. Wrapped text keeps clear of these
 buttons. A NULL or an empty string shows only a short message.
 
 Limitations:
@@ -136,6 +136,8 @@ Limitations:
 - JSON syntax highlighting skips formatted text larger than 256 KB.
 - The inspector reads only downloaded rows in the result tab.
 - A wrapped line continues at the left edge, not under its indentation.
+- With line wrap off, a long first line scrolls under **Copy value** and
+  **Disable line wrap**.
 - The sheet can cover the inspected cell when the cell is on the right side of
   the result table.
 
