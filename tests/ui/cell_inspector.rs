@@ -240,6 +240,14 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
         let icon_lead = lead(window, 0, "cell-inspector-mode-formatted-content");
         let text_lead = lead(window, 1, "cell-inspector-mode-raw");
         assert_eq!(text_lead - icon_lead, px(3.));
+        // The labels have about the vertical space of the size tags.
+        let raw_tab = window.within("cell-inspector-mode").find(1).bounds();
+        let raw = window.find("cell-inspector-mode-raw").bounds();
+        assert!(raw.top() - raw_tab.top() >= px(4.), "{raw:?} {raw_tab:?}");
+        assert!(
+            raw_tab.bottom() - raw.bottom() >= px(4.),
+            "{raw:?} {raw_tab:?}"
+        );
         // Lines wrap by default.
         assert_eq!(
             label(window, "cell-inspector-wrap").as_deref(),
@@ -607,6 +615,9 @@ fn cell_inspector_truncates_long_type_header_and_syncs_on_keyboard_result_tab_sw
             tooltip.right() <= window.viewport_size().width,
             "{tooltip:?}"
         );
+        // The type wraps inside the tooltip instead of running past it.
+        let text = window.find("tooltip-content").bounds();
+        assert!(text.right() <= tooltip.right(), "{text:?} {tooltip:?}");
     });
     // The name fits, so it has no tooltip.
     app.hover(cx, "cell-inspector-title");

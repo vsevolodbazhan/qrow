@@ -54,6 +54,9 @@ const GUTTER_PADDING: f32 = 12.;
 /// so the space before the icon ink is that of a small icon button.
 const FORMATTED_TAB_ICON_PULL: f32 = 3.;
 
+/// Height of the small segmented JSON / Raw toggle in the footer.
+const MODE_TOGGLE_HEIGHT: f32 = 24.;
+
 /// Space in rems between the corner buttons and the right edge of the value,
 /// so Copy lines up under the close button of the sheet.
 const CORNER_INSET: f32 = 0.75;
@@ -468,7 +471,10 @@ impl CellInspectorView {
         Some(
             TabBar::new("cell-inspector-mode")
                 .segmented()
-                .xsmall()
+                // The small size gives the labels the space of the size tags
+                // next to it. The labels keep the extra-small text of the
+                // footer.
+                .small()
                 .selected_index(match self.mode {
                     DisplayMode::Formatted => 0,
                     DisplayMode::Raw => 1,
@@ -496,6 +502,7 @@ impl CellInspectorView {
                                 // button with a label.
                                 .ml(px(-FORMATTED_TAB_ICON_PULL))
                                 .gap_1()
+                                .text_xs()
                                 .items_center()
                                 .child(Icon::new(AssetIconName::Braces).xsmall())
                                 .child(
@@ -515,6 +522,7 @@ impl CellInspectorView {
                             div()
                                 .id("cell-inspector-mode-raw")
                                 .test_support()
+                                .text_xs()
                                 .aria_label("Raw")
                                 .child("Raw"),
                         ),
@@ -622,9 +630,10 @@ impl CellInspectorView {
             .id("cell-inspector-footer")
             .test_support()
             .flex_shrink_0()
-            // The height fits the JSON / Raw toggle, so the footer does not
-            // change height when rows change between JSON and plain values.
-            .min_h(rems(2.5))
+            // The height fits the JSON / Raw toggle, its padding, and the top
+            // border, so the footer does not change height when rows change
+            // between JSON and plain values.
+            .min_h(px(MODE_TOGGLE_HEIGHT + 1.) + rems(1.).to_pixels(window.rem_size()))
             .items_center()
             .gap_3()
             .px_4()
@@ -1048,6 +1057,7 @@ impl Qrow {
                         px(0.),
                         None,
                         false,
+                        None,
                         cx,
                     ),
                 ))
@@ -1056,7 +1066,7 @@ impl Qrow {
                         ResultSummary::neutral_tag(cx)
                             .min_w_0()
                             .flex_shrink_1()
-                            .font_family(code_font)
+                            .font_family(code_font.clone())
                             .font_weight(FontWeight::NORMAL)
                             .child(truncated_header_text(
                                 "cell-inspector-type",
@@ -1064,6 +1074,7 @@ impl Qrow {
                                 px(0.),
                                 Some(px(200.)),
                                 false,
+                                Some(code_font),
                                 cx,
                             )),
                     )
@@ -1381,13 +1392,15 @@ fn chunk_ranges(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Header text that ends with an ellipsis when truncated and shows a plain
-/// GPUI Kit tooltip only when the laid-out text is actually cut.
+/// GPUI Kit tooltip only when the laid-out text is actually cut. The tooltip
+/// uses `tooltip_font` when given, so code such as a type keeps its font.
 fn truncated_header_text(
     id: &'static str,
     text: SharedString,
     min_width: Pixels,
     max_width: Option<Pixels>,
     muted_small: bool,
+    tooltip_font: Option<SharedString>,
     cx: &App,
 ) -> impl IntoElement {
     let cut = Rc::new(Cell::new(false));
@@ -1416,6 +1429,9 @@ fn truncated_header_text(
             move |window, cx| {
                 Tooltip::new(tooltip_text.clone())
                     .max_w(rems(32.))
+                    .when_some(tooltip_font.clone(), |tooltip, font| {
+                        tooltip.font_family(font)
+                    })
                     .build(window, cx)
             },
         )

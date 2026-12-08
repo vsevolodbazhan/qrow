@@ -126,10 +126,20 @@ impl Render for Tooltip {
                 .gap_3()
                 .refine_style(&self.style)
                 .map(|this| {
-                    this.child(div().map(|this| match self.content {
-                        TooltipContext::Text(ref text) => this.child(text.clone()),
-                        TooltipContext::Element(ref builder) => this.child(builder(window, cx)),
-                    }))
+                    // Qrow: the content can shrink, so text wraps inside a
+                    // tooltip with a maximum width instead of running past it.
+                    this.child(
+                        div()
+                            .id("tooltip-content")
+                            .test_support()
+                            .min_w_0()
+                            .map(|this| match self.content {
+                                TooltipContext::Text(ref text) => this.child(text.clone()),
+                                TooltipContext::Element(ref builder) => {
+                                    this.child(builder(window, cx))
+                                }
+                            }),
+                    )
                 })
                 .when_some(key_binding, |this, kbd| {
                     this.child(

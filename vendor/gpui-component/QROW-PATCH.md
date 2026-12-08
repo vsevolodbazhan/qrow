@@ -72,6 +72,10 @@ Qrow changes these files:
   checks the fix.
 - `src/tooltip.rs`: with the `test-support` feature, a tooltip is the observed
   element `tooltip`, so application tests can find an open tooltip.
+- `src/tooltip.rs`: the content of a tooltip can shrink below its text width,
+  so text wraps inside a tooltip with a maximum width. Before, a long column
+  type in the Cell Value Inspector ran past the tooltip and the window. With
+  the `test-support` feature, the content is the element `tooltip-content`.
 - `Cargo.toml`: `cargo machete` ignores the `log` dependency, which the crate
   declares but does not use.
 - `src/setting/page.rs`: selecting a group in the Settings sidebar scrolls the
