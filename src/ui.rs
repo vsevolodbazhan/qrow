@@ -1019,8 +1019,9 @@ pub struct Qrow {
     completion_auto_pending: Option<sql_completion::AutoCompletionPending>,
     /// Programmatic edit `(tab_id, text_revision)` that must not arm pause autocomplete.
     completion_auto_suppressed: Option<(Uuid, u64)>,
-    /// Latest user-typed edit `(tab_id, text_revision)` for pause autocomplete re-arming.
-    completion_last_user_edit: Option<(Uuid, u64)>,
+    /// Edit `(tab_id, text_revision)` that arrived while a popup was open, consumed
+    /// once the matching observe pass decides whether the popup closed.
+    completion_pending_edit_rearm: Option<(Uuid, u64)>,
     /// For each connection, the idle report count of its catalog when the
     /// suggestions last started a read. Until the next report, the read
     /// counts as running, so the list does not show the last error.
@@ -1459,7 +1460,7 @@ impl Qrow {
             completion: None,
             completion_auto_pending: None,
             completion_auto_suppressed: None,
-            completion_last_user_edit: None,
+            completion_pending_edit_rearm: None,
             completion_reads: std::collections::HashMap::new(),
             completion_statements: None,
             pending_definition: None,
@@ -3613,6 +3614,7 @@ impl Qrow {
     }
     /// Open the Settings window, or bring the open one to the front.
     fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_auto_completion();
         if let Some(handle) = self.settings_window {
             if handle
                 .update(cx, |_, window, _| window.activate_window())

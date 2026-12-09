@@ -348,9 +348,6 @@ impl Qrow {
             profile.database_type,
             self.settings.sql_style().keyword_case,
         );
-        if trigger == Trigger::Auto && !should_auto_open(&request, &completion) {
-            return;
-        }
         let auto_opened = match trigger {
             Trigger::Auto => true,
             Trigger::Open => false,
@@ -358,9 +355,17 @@ impl Qrow {
                 previous.as_ref().is_some_and(|popup| popup.auto_opened)
             }
         };
-        if (trigger == Trigger::Edit || (trigger == Trigger::Metadata && auto_opened))
+        if auto_opened && !should_auto_open(&request, &completion) {
+            if trigger != Trigger::Auto {
+                cx.notify();
+            }
+            return;
+        }
+        if trigger == Trigger::Edit
+            && !auto_opened
             && completion.items.is_empty()
-            && (auto_opened || (completion.missing.is_empty() && completion.empty_schema.is_none()))
+            && completion.missing.is_empty()
+            && completion.empty_schema.is_none()
         {
             cx.notify();
             return;
@@ -478,6 +483,7 @@ impl Qrow {
 
     pub(super) fn cancel_auto_completion(&mut self) {
         self.completion_auto_pending = None;
+        self.completion_pending_edit_rearm = None;
     }
 
     /// Marks the programmatic edit at `(tab, text_revision)` so its change
@@ -507,11 +513,12 @@ impl Qrow {
             self.cancel_auto_completion();
             return;
         }
-        self.completion_last_user_edit = Some((tab_id, text_revision));
         if self.active_completion().is_none() {
+            self.completion_pending_edit_rearm = None;
             self.schedule_auto_completion(tab_id, window, cx);
         } else {
-            self.cancel_auto_completion();
+            self.completion_auto_pending = None;
+            self.completion_pending_edit_rearm = Some((tab_id, text_revision));
         }
     }
 
@@ -528,6 +535,7 @@ impl Qrow {
             .is_some_and(|popup| popup.tab() == tab_id)
         {
             self.update_completion(Trigger::Edit, cx);
+            let pending_rearm = self.completion_pending_edit_rearm.take();
             if self.active_completion().is_none()
                 && let Some(tab) = self
                     .tabs
@@ -535,7 +543,7 @@ impl Qrow {
                     .filter(|tab| tab.saved.id == tab_id)
             {
                 let text_revision = tab.input.read(cx).text_revision();
-                if self.completion_last_user_edit == Some((tab_id, text_revision)) {
+                if pending_rearm == Some((tab_id, text_revision)) {
                     self.schedule_auto_completion(tab_id, window, cx);
                 }
             }
@@ -639,6 +647,10 @@ impl Qrow {
         if !self.settings.editor_autocomplete
             || !self.settings.editor_autocomplete_on_pause
             || self.active_completion().is_some()
+            || self.form.is_some()
+            || self.tab_form.is_some()
+            || self.result_form.is_some()
+            || self.palette.is_some()
         {
             return;
         }

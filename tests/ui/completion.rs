@@ -1513,9 +1513,25 @@ fn autocomplete_on_pause_stays_quiet_for_spaces_single_chars_exact_matches_and_c
     app.press(cx, "enter");
     assert_sql(&app, cx, "SELECT * FROM avia\n");
 
-    app.type_sql(cx, "SELECT");
+    input_sql(&app, cx, "select");
     advance(&app, cx, 500);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
+    app.press(cx, "enter");
+    assert_sql(&app, cx, "select\n");
+
+    // Continuing to type past an auto-opened popup until a sole exact match closes it too.
+    input_sql(&app, cx, "sel");
+    advance(&app, cx, 400);
+    app.wait_for(cx, "sql-completion");
+    assert_eq!(items(&app, cx), ["SELECT"]);
+    app.update(cx, |window, cx| window.input("ect", cx));
+    cx.run_until_parked();
+    app.update(cx, |window, cx| window.render_frame(cx));
+    app.wait_gone(cx, "sql-completion");
+    advance(&app, cx, 500);
+    assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
+    app.press(cx, "enter");
+    assert_sql(&app, cx, "select\n");
 
     // Moving the cursor cancels a pending pause timer and does not arm a new one.
     input_sql(&app, cx, "SELECT * FROM av");
@@ -1527,10 +1543,39 @@ fn autocomplete_on_pause_stays_quiet_for_spaces_single_chars_exact_matches_and_c
     advance(&app, cx, 500);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
+    // Cursor-only jump from an auto-opened popup onto another partial token does not rearm it.
+    input_sql(&app, cx, "se; sel");
+    app.update(cx, |window, cx| {
+        for _ in 0.."; sel".len() {
+            window.press("left", cx);
+        }
+        window.input("l", cx);
+    });
+    cx.run_until_parked();
+    app.update(cx, |window, cx| window.render_frame(cx));
+    advance(&app, cx, 400);
+    app.wait_for(cx, "sql-completion");
+    assert_eq!(items(&app, cx), ["SELECT"]);
+    app.press(cx, "end");
+    app.wait_gone(cx, "sql-completion");
+    advance(&app, cx, 500);
+    assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
+
     // Escape cancels a pending pause timer.
     input_sql(&app, cx, "SELECT * FROM av");
     advance(&app, cx, 150);
     app.press(cx, "escape");
+    advance(&app, cx, 500);
+    assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
+
+    // Opening a modal (focus loss) cancels a pending pause timer.
+    input_sql(&app, cx, "SELECT * FROM av");
+    advance(&app, cx, 150);
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    advance(&app, cx, 500);
+    app.press(cx, "secondary-w");
+    app.wait_gone(cx, "settings-content");
     advance(&app, cx, 500);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 }

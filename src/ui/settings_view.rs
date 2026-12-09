@@ -1331,7 +1331,7 @@ fn appearance_page(
                 ))
                 .item(setting_item(
                     "Autocomplete",
-                    "Suggest names, keywords, and functions when you press Tab.",
+                    "Suggest names, keywords, and functions on Tab.",
                     &[
                         "editor",
                         "sql",
@@ -1359,7 +1359,7 @@ fn appearance_page(
                 ))
                 .item(setting_item(
                     "Autocomplete on Pause",
-                    "Show suggestions automatically after a brief pause while typing.",
+                    "Open suggestions after a brief typing pause.",
                     &[
                         "editor",
                         "sql",

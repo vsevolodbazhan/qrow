@@ -1070,6 +1070,7 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_auto_completion();
         // A palette that fades out is gone for the user: the new one opens.
         if self
             .palette
