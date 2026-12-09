@@ -567,6 +567,8 @@ impl Qrow {
             editor.update(cx, |editor, cx| {
                 editor.replace_all(source_sql, window, cx);
             });
+            let text_revision = editor.read(cx).text_revision();
+            self.suppress_auto_completion(new_tab_id, text_revision);
             self.tabs[index].revision = self.tabs[index].revision.saturating_add(1);
         }
         self.name_assistant_tab(new_tab_id, &fork_title);

@@ -20,12 +20,16 @@ impl Qrow {
         if replacement == text {
             return;
         }
-        tab.input.update(cx, |editor, cx| {
+        let tab_id = tab.saved.id;
+        let input = tab.input.clone();
+        input.update(cx, |editor, cx| {
             let scroll = editor.scroll_offset();
             editor.replace_all(replacement, window, cx);
             editor.set_selected_range(selection, cx);
             editor.set_scroll_offset(scroll, cx);
         });
+        let text_revision = input.read(cx).text_revision();
+        self.suppress_auto_completion(tab_id, text_revision);
     }
 }
 

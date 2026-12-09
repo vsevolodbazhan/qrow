@@ -217,6 +217,8 @@ pub struct Settings {
     /// Suggest names from the cached metadata when Tab follows a name in
     /// the SQL editor.
     pub editor_autocomplete: bool,
+    /// Open SQL suggestions automatically after a brief pause while typing.
+    pub editor_autocomplete_on_pause: bool,
     /// Fade content when switching tabs and panels.
     pub smooth_transitions: bool,
     pub logs_font_family: String,
@@ -266,6 +268,7 @@ impl Default for Settings {
             editor_smooth_caret: false,
             editor_smooth_scrolling: false,
             editor_autocomplete: true,
+            editor_autocomplete_on_pause: false,
             smooth_transitions: false,
             logs_font_family: MONOSPACE_FONT_FAMILY.into(),
             logs_font_size: 13.,

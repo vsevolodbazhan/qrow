@@ -21,7 +21,15 @@ use gpui_kit::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Duration;
 use uuid::Uuid;
+
+/// How long typing pauses before automatic completion opens after a dot.
+const AUTO_COMPLETE_DOT_DELAY: Duration = Duration::from_millis(400);
+/// How long typing pauses before automatic completion opens after a partial name or keyword.
+const AUTO_COMPLETE_WORD_DELAY: Duration = Duration::from_millis(800);
+/// Minimum character count of an unqualified prefix for automatic completion on pause.
+const AUTO_COMPLETE_MIN_PREFIX_CHARS: usize = 2;
 
 /// The most rows that the list shows without scrolling.
 const MAX_ROWS: usize = 8;
@@ -52,10 +60,20 @@ const FOOTER_BUTTON_GAP: f32 = 4.;
 pub(super) enum Trigger {
     /// The user asked for suggestions.
     Open,
+    /// The user paused after an edit and automatic suggestions opened.
+    Auto,
     /// The text or the cursor of the editor changed.
     Edit,
     /// The cached metadata changed.
     Metadata,
+}
+
+/// A pending pause-triggered autocomplete timer bound to one editor revision and cursor.
+pub(super) struct AutoCompletionPending {
+    tab: Uuid,
+    text_revision: u64,
+    cursor: usize,
+    _task: Task<()>,
 }
 
 /// Cache key for the measured popup layout.
@@ -81,6 +99,9 @@ pub(super) struct CompletionPopup {
     loaded: bool,
     /// Whether Qrow ever read the schema list of the connection.
     read: bool,
+    /// Whether the popup opened automatically after a typing pause rather than
+    /// from an explicit Tab request.
+    auto_opened: bool,
     selected: usize,
     scroll: UniformListScrollHandle,
     /// The reads that this popup started, so that it starts each once.
@@ -168,6 +189,9 @@ impl Qrow {
     /// Refresh or Retry of the open popup, or the popup when it is closed.
     fn refresh_completion(&mut self, cx: &mut Context<Self>) {
         let tab = self.tabs[self.active].saved.id;
+        if let Some(popup) = self.completion.as_mut().filter(|popup| popup.tab == tab) {
+            popup.auto_opened = false;
+        }
         if let Some(popup) = self.completion.as_ref().filter(|popup| popup.tab == tab) {
             let profile = popup.profile;
             let scopes = self.completion_retry_scopes(popup);
@@ -237,7 +261,7 @@ impl Qrow {
     ) {
         let tab = &self.tabs[self.active];
         let tab_id = tab.saved.id;
-        if trigger != Trigger::Open
+        if !matches!(trigger, Trigger::Open | Trigger::Auto)
             && self
                 .completion
                 .as_ref()
@@ -324,7 +348,21 @@ impl Qrow {
             profile.database_type,
             self.settings.sql_style().keyword_case,
         );
+        let auto_opened = match trigger {
+            Trigger::Auto => true,
+            Trigger::Open => false,
+            Trigger::Edit | Trigger::Metadata => {
+                previous.as_ref().is_some_and(|popup| popup.auto_opened)
+            }
+        };
+        if auto_opened && !should_auto_open(&request, &completion) {
+            if trigger != Trigger::Auto {
+                cx.notify();
+            }
+            return;
+        }
         if trigger == Trigger::Edit
+            && !auto_opened
             && completion.items.is_empty()
             && completion.missing.is_empty()
             && completion.empty_schema.is_none()
@@ -337,21 +375,23 @@ impl Qrow {
             .map(|popup| popup.requested.clone())
             .unwrap_or_default();
         // A request by the user can read what the list needs, like Run can
-        // open a session. A read that failed waits for Retry or for the
-        // next Tab.
+        // open a session. Pause-triggered suggestions stay strictly cache-only.
+        // A read that failed waits for Retry or for the next Tab.
         // The first read of a connection waits for Refresh. Tab reads it
         // again only after a failed read.
         // A connection with Refresh off reads nothing. Its list only says so.
-        for need in completion.missing.iter().filter(|_| browses) {
-            let failed = completion.errors.iter().any(|(failed, _)| failed == need);
-            if requested.contains(need)
-                || (*need == Need::Schemas && !(trigger == Trigger::Open && failed))
-                || (trigger != Trigger::Open && failed)
-            {
-                continue;
+        if !auto_opened {
+            for need in completion.missing.iter().filter(|_| browses) {
+                let failed = completion.errors.iter().any(|(failed, _)| failed == need);
+                if requested.contains(need)
+                    || (*need == Need::Schemas && !(trigger == Trigger::Open && failed))
+                    || (trigger != Trigger::Open && failed)
+                {
+                    continue;
+                }
+                requested.insert(need.clone());
+                self.read_for_completion(profile.id, need_scope(need), cx);
             }
-            requested.insert(need.clone());
-            self.read_for_completion(profile.id, need_scope(need), cx);
         }
         let description = previous.as_ref().and_then(|popup| popup.description.take());
         let width = previous
@@ -382,6 +422,7 @@ impl Qrow {
             browses,
             loaded,
             read,
+            auto_opened,
             selected,
             scroll,
             requested,
@@ -440,7 +481,222 @@ impl Qrow {
         }
     }
 
+    pub(super) fn cancel_auto_completion(&mut self) {
+        self.completion_auto_pending = None;
+        self.completion_pending_edit_rearm = None;
+    }
+
+    /// Marks the programmatic edit at `(tab, text_revision)` so its change
+    /// event does not arm pause-triggered autocomplete.
+    pub(super) fn suppress_auto_completion(&mut self, tab: Uuid, text_revision: u64) {
+        self.completion_auto_suppressed = Some((tab, text_revision));
+        self.cancel_auto_completion();
+    }
+
+    /// Records a SQL editor text change and arms pause-triggered autocomplete
+    /// when the edit came from the user.
+    pub(super) fn note_completion_edit(
+        &mut self,
+        tab_id: Uuid,
+        assistant_edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.saved.id == tab_id) else {
+            return;
+        };
+        let text_revision = tab.input.read(cx).text_revision();
+        if assistant_edit || self.completion_auto_suppressed == Some((tab_id, text_revision)) {
+            if self.completion_auto_suppressed == Some((tab_id, text_revision)) {
+                self.completion_auto_suppressed = None;
+            }
+            self.cancel_auto_completion();
+            return;
+        }
+        if self.active_completion().is_none() {
+            self.completion_pending_edit_rearm = None;
+            self.schedule_auto_completion(tab_id, window, cx);
+        } else {
+            self.completion_auto_pending = None;
+            self.completion_pending_edit_rearm = Some((tab_id, text_revision));
+        }
+    }
+
+    /// Follows editor text and cursor updates for open and pending completion.
+    pub(super) fn handle_completion_observe(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .completion
+            .as_ref()
+            .is_some_and(|popup| popup.tab() == tab_id)
+        {
+            self.update_completion(Trigger::Edit, cx);
+            let pending_rearm = self.completion_pending_edit_rearm.take();
+            if self.active_completion().is_none()
+                && let Some(tab) = self
+                    .tabs
+                    .get(self.active)
+                    .filter(|tab| tab.saved.id == tab_id)
+            {
+                let text_revision = tab.input.read(cx).text_revision();
+                if pending_rearm == Some((tab_id, text_revision)) {
+                    self.schedule_auto_completion(tab_id, window, cx);
+                }
+            }
+            return;
+        }
+        if let Some(pending) = &self.completion_auto_pending
+            && pending.tab == tab_id
+        {
+            let still_same = self
+                .tabs
+                .get(self.active)
+                .filter(|tab| tab.saved.id == tab_id)
+                .is_some_and(|tab| {
+                    let editor = tab.input.read(cx);
+                    editor.text_revision() == pending.text_revision
+                        && editor.cursor() == pending.cursor
+                        && editor.selected_range().is_empty()
+                });
+            if !still_same {
+                self.cancel_auto_completion();
+            }
+        }
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.saved.id == tab_id)
+        {
+            self.preload_completion(tab_id);
+        }
+    }
+
+    fn schedule_auto_completion(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_auto_completion();
+        if !self.settings.editor_autocomplete || !self.settings.editor_autocomplete_on_pause {
+            return;
+        }
+        let Some(tab) = self
+            .tabs
+            .get(self.active)
+            .filter(|tab| tab.saved.id == tab_id)
+        else {
+            return;
+        };
+        if !tab.input.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let (text_revision, cursor, selection_empty) = {
+            let editor = tab.input.read(cx);
+            (
+                editor.text_revision(),
+                editor.cursor(),
+                editor.selected_range().is_empty(),
+            )
+        };
+        if !selection_empty {
+            return;
+        }
+        let Some(request) = self.auto_completion_fits(cx) else {
+            return;
+        };
+        let delay = auto_completion_delay(&request);
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.fire_auto_completion(tab_id, text_revision, cursor, window, cx);
+            });
+        });
+        self.completion_auto_pending = Some(AutoCompletionPending {
+            tab: tab_id,
+            text_revision,
+            cursor,
+            _task: task,
+        });
+    }
+
+    fn fire_auto_completion(
+        &mut self,
+        tab_id: Uuid,
+        text_revision: u64,
+        cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_pending = self
+            .completion_auto_pending
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.tab == tab_id
+                    && pending.text_revision == text_revision
+                    && pending.cursor == cursor
+            });
+        if !matches_pending {
+            return;
+        }
+        self.completion_auto_pending = None;
+        if !self.settings.editor_autocomplete
+            || !self.settings.editor_autocomplete_on_pause
+            || self.active_completion().is_some()
+            || self.form.is_some()
+            || self.tab_form.is_some()
+            || self.result_form.is_some()
+            || self.palette.is_some()
+        {
+            return;
+        }
+        let Some(tab) = self
+            .tabs
+            .get(self.active)
+            .filter(|tab| tab.saved.id == tab_id)
+        else {
+            return;
+        };
+        if !tab.input.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        {
+            let editor = tab.input.read(cx);
+            if editor.text_revision() != text_revision
+                || editor.cursor() != cursor
+                || !editor.selected_range().is_empty()
+            {
+                return;
+            }
+        }
+        let Some(request) = self.auto_completion_fits(cx) else {
+            return;
+        };
+        self.update_completion_inner(Trigger::Auto, Some(request), cx);
+    }
+
+    /// Whether the cursor position is eligible for pause-triggered completion:
+    /// after a dot, or after a partial identifier/keyword with no selection.
+    fn auto_completion_fits(&mut self, cx: &App) -> Option<Request> {
+        let tab = &self.tabs[self.active];
+        if !tab.input.read(cx).selected_range().is_empty() {
+            return None;
+        }
+        let profile = tab
+            .saved
+            .profile
+            .and_then(|id| self.profiles.iter().find(|profile| profile.id == id))?;
+        let database_type = profile.database_type;
+        self.completion_request(database_type, cx)
+            .filter(auto_completion_eligible)
+    }
+
     pub(super) fn close_completion(&mut self, cx: &mut Context<Self>) {
+        self.cancel_auto_completion();
         if self.completion.take().is_some() {
             cx.notify();
         }
@@ -491,11 +747,15 @@ impl Qrow {
         };
         let replace = popup.request.replace.clone();
         let insert = item.insert.clone();
-        tab.input.update(cx, |state, cx| {
+        let tab_id = popup.tab;
+        let input = tab.input.clone();
+        input.update(cx, |state, cx| {
             state.set_selected_range(replace, cx);
             state.replace(insert, window, cx);
             state.focus(window, cx);
         });
+        let text_revision = input.read(cx).text_revision();
+        self.suppress_auto_completion(tab_id, text_revision);
         cx.notify();
     }
 
@@ -542,6 +802,8 @@ impl Qrow {
                 if this.active_completion().is_some() {
                     this.close_completion(cx);
                     cx.stop_propagation();
+                } else {
+                    this.cancel_auto_completion();
                 }
             }))
     }
@@ -550,6 +812,7 @@ impl Qrow {
     /// list without names, or opens the list after a name. Elsewhere, and
     /// when no name fits, Tab indents as before.
     fn tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_auto_completion();
         if !self.settings.editor_autocomplete {
             return;
         }
@@ -1809,9 +2072,138 @@ fn stale_tooltip(schemas: &[String]) -> Option<String> {
     }
 }
 
+fn auto_completion_delay(request: &Request) -> Duration {
+    match &request.place {
+        completion::Place::Qualified { .. } if request.prefix.is_empty() => AUTO_COMPLETE_DOT_DELAY,
+        _ => AUTO_COMPLETE_WORD_DELAY,
+    }
+}
+
+fn auto_completion_eligible(request: &Request) -> bool {
+    if request.indents {
+        return false;
+    }
+    match &request.place {
+        completion::Place::Qualified { .. } => true,
+        completion::Place::Relation | completion::Place::Column => {
+            request.prefix.chars().count() >= AUTO_COMPLETE_MIN_PREFIX_CHARS
+        }
+    }
+}
+
+fn should_auto_open(request: &Request, completion: &Completion) -> bool {
+    if completion.items.is_empty() {
+        return false;
+    }
+    if !request.prefix.is_empty() && completion.items.len() == 1 {
+        let item = &completion.items[0];
+        if item.qualifier.is_none() && same_case_insensitive(&item.name, &request.prefix) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_case_insensitive(left: &str, right: &str) -> bool {
+    if left.is_ascii() && right.is_ascii() {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left.to_lowercase() == right.to_lowercase()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn auto_completion_eligibility_and_delay_follow_cursor_context() {
+        let req = |sql: &str| {
+            completion::request(sql, sql.len(), crate::model::DatabaseType::Kyuubi).unwrap()
+        };
+        let dot = req("SELECT * FROM avia.");
+        assert!(auto_completion_eligible(&dot));
+        assert_eq!(auto_completion_delay(&dot), AUTO_COMPLETE_DOT_DELAY);
+
+        let qualified_prefix = req("SELECT * FROM avia.b");
+        assert!(auto_completion_eligible(&qualified_prefix));
+        assert_eq!(
+            auto_completion_delay(&qualified_prefix),
+            AUTO_COMPLETE_WORD_DELAY
+        );
+
+        let word = req("SELECT * FROM av");
+        assert!(auto_completion_eligible(&word));
+        assert_eq!(auto_completion_delay(&word), AUTO_COMPLETE_WORD_DELAY);
+
+        let keyword = req("SELECT * FROM avia.bookings or");
+        assert!(auto_completion_eligible(&keyword));
+        assert_eq!(auto_completion_delay(&keyword), AUTO_COMPLETE_WORD_DELAY);
+
+        // Whitespace and single-character unqualified tokens do not trigger on pause.
+        assert!(!auto_completion_eligible(&req("SELECT * FROM ")));
+        assert!(!auto_completion_eligible(&req(
+            "SELECT * FROM avia.bookings WHERE "
+        )));
+        assert!(!auto_completion_eligible(&req(
+            "SELECT * FROM avia.bookings b"
+        )));
+        assert!(!auto_completion_eligible(&req("  ")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn auto_completion_suppresses_empty_and_single_exact_matches() {
+        let req = |sql: &str| {
+            completion::request(sql, sql.len(), crate::model::DatabaseType::Kyuubi).unwrap()
+        };
+        let item = |name: &str, qualifier: Option<&str>| Item {
+            kind: ItemKind::Keyword,
+            name: name.into(),
+            qualifier: qualifier.map(Into::into),
+            insert: name.into(),
+            matches: Vec::new(),
+            source: None,
+            detail: "keyword".into(),
+            relation: None,
+            comment: None,
+            empty: false,
+        };
+        let empty = Completion {
+            items: Vec::new(),
+            missing: Vec::new(),
+            errors: Vec::new(),
+            stale: Vec::new(),
+            empty_schema: None,
+        };
+        assert!(!should_auto_open(&req("SELECT * FROM av"), &empty));
+
+        let exact = Completion {
+            items: vec![item("avia", None)],
+            ..empty.clone()
+        };
+        assert!(!should_auto_open(&req("SELECT * FROM avia"), &exact));
+        assert!(!should_auto_open(&req("SELECT * FROM AVIA"), &exact));
+        assert!(should_auto_open(&req("SELECT * FROM av"), &exact));
+
+        // Ambiguous qualified match or multiple matches still open.
+        let qualified = Completion {
+            items: vec![item("amount", Some("b"))],
+            ..empty.clone()
+        };
+        assert!(should_auto_open(
+            &req("SELECT amount FROM a JOIN b"),
+            &qualified
+        ));
+
+        let multiple = Completion {
+            items: vec![item("OR", None), item("ORDER BY", None)],
+            ..empty
+        };
+        assert!(should_auto_open(
+            &req("SELECT * FROM avia.bookings WHERE x = 1 or"),
+            &multiple
+        ));
+    }
 
     #[::core::prelude::v1::test]
     fn refresh_names_the_schemas_only_when_the_footer_counts_them() {

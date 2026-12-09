@@ -1109,7 +1109,9 @@ fn appearance_page(
     let smooth_caret = settings.editor_smooth_caret;
     let smooth_scrolling = settings.editor_smooth_scrolling;
     let autocomplete = settings.editor_autocomplete;
+    let autocomplete_on_pause = settings.editor_autocomplete_on_pause;
     let autocomplete_owner = owner.clone();
+    let autocomplete_on_pause_owner = owner.clone();
     let smooth_transitions = settings.smooth_transitions;
     let composer_caret = settings.assistant_smooth_caret;
     let composer_resize = settings.assistant_smooth_resize;
@@ -1329,7 +1331,7 @@ fn appearance_page(
                 ))
                 .item(setting_item(
                     "Autocomplete",
-                    "Suggest names from cached metadata when you press Tab.",
+                    "Suggest names, keywords, and functions on Tab.",
                     &[
                         "editor",
                         "sql",
@@ -1349,6 +1351,38 @@ fn appearance_page(
                                     this.settings.editor_autocomplete = *next;
                                     if !*next {
                                         this.close_completion(cx);
+                                    }
+                                    this.changed(cx);
+                                });
+                            })
+                    },
+                ))
+                .item(setting_item(
+                    "Autocomplete on Pause",
+                    "Open suggestions after a brief typing pause.",
+                    &[
+                        "editor",
+                        "sql",
+                        "completion",
+                        "suggestions",
+                        "autocomplete",
+                        "pause",
+                        "delay",
+                        "automatic",
+                        "auto",
+                        "intellisense",
+                    ],
+                    move |_: &mut Window, _: &mut App| {
+                        let owner = autocomplete_on_pause_owner.clone();
+                        Switch::new("editor-autocomplete-on-pause")
+                            .checked(autocomplete_on_pause)
+                            .disabled(!autocomplete)
+                            .accessibility_label("Autocomplete on Pause")
+                            .on_click(move |next, _, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.settings.editor_autocomplete_on_pause = *next;
+                                    if !*next {
+                                        this.cancel_auto_completion();
                                     }
                                     this.changed(cx);
                                 });
