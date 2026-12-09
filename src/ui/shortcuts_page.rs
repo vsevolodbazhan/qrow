@@ -1238,6 +1238,7 @@ impl Qrow {
                 settings.editor_smooth_caret != defaults.editor_smooth_caret,
                 settings.editor_smooth_scrolling != defaults.editor_smooth_scrolling,
                 settings.editor_autocomplete != defaults.editor_autocomplete,
+                settings.editor_autocomplete_on_pause != defaults.editor_autocomplete_on_pause,
                 settings.assistant.sql_keyword_case != defaults.assistant.sql_keyword_case,
                 settings.logs_font_family != defaults.logs_font_family,
                 settings.logs_font_size != defaults.logs_font_size,

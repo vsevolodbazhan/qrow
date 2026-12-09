@@ -1015,6 +1015,12 @@ pub struct Qrow {
     menu: Option<ContextMenu>,
     /// The autocomplete popup of the SQL editor.
     completion: Option<sql_completion::CompletionPopup>,
+    /// Pending pause-triggered autocomplete timer for the active SQL editor.
+    completion_auto_pending: Option<sql_completion::AutoCompletionPending>,
+    /// Programmatic edit `(tab_id, text_revision)` that must not arm pause autocomplete.
+    completion_auto_suppressed: Option<(Uuid, u64)>,
+    /// Latest user-typed edit `(tab_id, text_revision)` for pause autocomplete re-arming.
+    completion_last_user_edit: Option<(Uuid, u64)>,
     /// For each connection, the idle report count of its catalog when the
     /// suggestions last started a read. Until the next report, the read
     /// counts as running, so the list does not show the last error.
@@ -1451,6 +1457,9 @@ impl Qrow {
             result_form: None,
             menu: None,
             completion: None,
+            completion_auto_pending: None,
+            completion_auto_suppressed: None,
+            completion_last_user_edit: None,
             completion_reads: std::collections::HashMap::new(),
             completion_statements: None,
             pending_definition: None,
@@ -1614,7 +1623,7 @@ impl Qrow {
                 .default_value(saved.sql.clone())
         });
         self.install_definitions(&input, tab_id, cx);
-        let subscription = cx.subscribe(&input, move |this, _, event, cx| {
+        let subscription = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
             if matches!(event, InputEvent::Blur) {
                 this.close_completion(cx);
             }
@@ -1622,10 +1631,11 @@ impl Qrow {
                 this.preload_completion(tab_id);
             }
             if matches!(event, InputEvent::Change) {
+                let mut assistant_edit = false;
                 if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.saved.id == tab_id) {
                     // Only an assistant edit needs the text: it does not
                     // count as a change of the user.
-                    let assistant_edit = tab
+                    assistant_edit = tab
                         .pending_assistant_edit
                         .take()
                         .is_some_and(|edit| tab.input.read(cx).value() == edit.as_str());
@@ -1634,23 +1644,12 @@ impl Qrow {
                     }
                 }
                 this.sql_changed(cx);
+                this.note_completion_edit(tab_id, assistant_edit, window, cx);
             }
         });
         // The autocomplete popup follows the cursor and the text.
-        let observe = cx.observe(&input, move |this, _, cx| {
-            if this
-                .completion
-                .as_ref()
-                .is_some_and(|popup| popup.tab() == tab_id)
-            {
-                this.update_completion(sql_completion::Trigger::Edit, cx);
-            } else if this
-                .tabs
-                .get(this.active)
-                .is_some_and(|tab| tab.saved.id == tab_id)
-            {
-                this.preload_completion(tab_id);
-            }
+        let observe = cx.observe_in(&input, window, move |this, _, window, cx| {
+            this.handle_completion_observe(tab_id, window, cx);
         });
         let run_highlight =
             run_highlight::track(&input, saved.id, self.tab_database_type(saved.profile), cx);
@@ -3785,6 +3784,8 @@ impl Qrow {
         self.settings.editor_smooth_caret = settings.editor_smooth_caret;
         self.settings.editor_smooth_scrolling = settings.editor_smooth_scrolling;
         self.settings.editor_autocomplete = settings.editor_autocomplete;
+        self.settings.editor_autocomplete_on_pause = settings.editor_autocomplete_on_pause;
+        self.cancel_auto_completion();
         self.settings.smooth_transitions = settings.smooth_transitions;
         self.set_editor_tab_size(settings.editor_tab_size, cx);
         self.settings.assistant.sql_keyword_case = settings.assistant.sql_keyword_case;

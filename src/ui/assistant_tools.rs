@@ -2366,6 +2366,8 @@ impl Qrow {
             editor.replace_all(before_sql, window, cx);
             editor.set_scroll_offset(scroll, cx);
         });
+        let text_revision = editor.read(cx).text_revision();
+        self.suppress_auto_completion(tab_id, text_revision);
         if let Some(entry) = self
             .assistant_state
             .transcripts

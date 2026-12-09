@@ -86,6 +86,9 @@ impl Qrow {
                 editor.set_selected_range(selection, cx);
                 editor.set_scroll_offset(scroll, cx);
             });
+            let tab_id = self.tabs[self.active].saved.id;
+            let text_revision = editor.read(cx).text_revision();
+            self.suppress_auto_completion(tab_id, text_revision);
         }
         if rejected {
             format_notice(

@@ -325,6 +325,16 @@ cursor. To stop suggestions, turn
 off **Autocomplete** in the Editor section of
 [Settings](workspace.md#appearance-and-layout).
 
+Turn on **Autocomplete on Pause** in the Editor section of
+[Settings](workspace.md#appearance-and-layout) to open the list automatically
+after a short pause while you type. The list opens after a dot, after one or
+more characters following a dot, or after two or more characters of a name,
+SQL keyword, or built-in function. It does not open after spaces, when the
+typed text already matches the only suggestion, or when you move the cursor
+without typing. Pause suggestions use only cached metadata and the current
+statement. They do not read metadata from the server or show notices. **Tab**
+still opens the list immediately.
+
 The list uses the SQL statement around the cursor and the
 [metadata copy](connections.md#browse-schemas) of the
 connection. It does not run SQL while you type. While **Autocomplete** is

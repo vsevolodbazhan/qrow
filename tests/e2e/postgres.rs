@@ -742,3 +742,73 @@ fn a_read_only_connection_reads_blocks_writes_and_keeps_its_session(cx: &mut Tes
     app.run_complete(cx, "SELECT pg_backend_pid()::text AS value");
     app.wait_cell(cx, 0, 1, &pid);
 }
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
+fn autocomplete_on_pause_completes_live_postgres_schema_table_and_keyword(cx: &mut TestAppContext) {
+    let schema = format!("qrow_pause_{}", uuid::Uuid::new_v4().simple());
+    let (mut workspace, credentials) = workspace("");
+    workspace.settings.editor_autocomplete_on_pause = true;
+    workspace.profiles[0].catalog.include = vec![schema.clone()];
+    workspace.profiles[0].catalog.refresh = qrow::model::CatalogRefresh::Manual;
+    let profile_id = workspace.profiles[0].id;
+    let app = TestApp::launch_with(cx, workspace, credentials);
+
+    app.run_complete(cx, &format!("CREATE SCHEMA {schema}"));
+    app.run_complete(
+        cx,
+        &format!("CREATE TABLE {schema}.flights (flight_id INT, fare INT)"),
+    );
+    app.run_complete(
+        cx,
+        &format!("INSERT INTO {schema}.flights VALUES (42, 100)"),
+    );
+
+    // Cache metadata for the new schema and table via the tree.
+    app.toggle_connection(cx, profile_id);
+    app.wait_until(
+        cx,
+        "the schema in the tree",
+        std::time::Duration::from_secs(15),
+        |window, _| crate::support::labelled(window, &schema).is_some(),
+    );
+    app.click_labelled(cx, &schema);
+    app.wait_until(
+        cx,
+        "the table in the tree",
+        std::time::Duration::from_secs(15),
+        |window, _| crate::support::labelled(window, "flights").is_some(),
+    );
+
+    // Pause after a partial schema name opens completion and inserts the schema.
+    let prefix = &schema[..10];
+    app.type_sql(cx, &format!("SELECT * FROM {prefix}"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    app.wait_for(cx, "sql-completion");
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+
+    // Pause after a dot opens the cached table and inserts it.
+    app.update(cx, |window, cx| window.input(".", cx));
+    app.settle(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(220));
+    app.wait_for(cx, "sql-completion");
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+
+    // Pause after " or" suggests ORDER BY; run the completed query.
+    app.update(cx, |window, cx| window.input(" or", cx));
+    app.settle(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    app.wait_for(cx, "sql-completion");
+    app.press(cx, "enter");
+    app.wait_gone(cx, "sql-completion");
+    app.update(cx, |window, cx| window.input(" 1", cx));
+    app.settle(cx);
+    app.click(cx, "run");
+    app.wait_cell(cx, 0, 1, "42");
+    app.wait_cell(cx, 0, 2, "100");
+}
