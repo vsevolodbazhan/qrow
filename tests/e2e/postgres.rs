@@ -784,7 +784,7 @@ fn autocomplete_on_pause_completes_live_postgres_schema_table_and_keyword(cx: &m
     let prefix = &schema[..10];
     app.type_sql(cx, &format!("SELECT * FROM {prefix}"));
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(400));
+        .advance_clock(std::time::Duration::from_millis(850));
     app.wait_for(cx, "sql-completion");
     app.press(cx, "enter");
     app.wait_gone(cx, "sql-completion");
@@ -793,7 +793,7 @@ fn autocomplete_on_pause_completes_live_postgres_schema_table_and_keyword(cx: &m
     app.update(cx, |window, cx| window.input(".", cx));
     app.settle(cx);
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(220));
+        .advance_clock(std::time::Duration::from_millis(450));
     app.wait_for(cx, "sql-completion");
     app.press(cx, "enter");
     app.wait_gone(cx, "sql-completion");
@@ -802,7 +802,7 @@ fn autocomplete_on_pause_completes_live_postgres_schema_table_and_keyword(cx: &m
     app.update(cx, |window, cx| window.input(" or", cx));
     app.settle(cx);
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(400));
+        .advance_clock(std::time::Duration::from_millis(850));
     app.wait_for(cx, "sql-completion");
     app.press(cx, "enter");
     app.wait_gone(cx, "sql-completion");

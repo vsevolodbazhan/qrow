@@ -1367,7 +1367,7 @@ fn autocomplete_on_pause_is_opt_in_saved_disabled_when_off_and_resettable(cx: &m
 
     // Off by default: pausing after a partial schema does not open the popup.
     app.type_sql(cx, "SELECT * FROM av");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Enable Autocomplete on Pause in Settings.
@@ -1392,7 +1392,7 @@ fn autocomplete_on_pause_is_opt_in_saved_disabled_when_off_and_resettable(cx: &m
     app.press(cx, "secondary-w");
     app.wait_gone(cx, "settings-content");
     app.type_sql(cx, "SELECT * FROM av");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Turning Autocomplete back on restores pause-triggered suggestions, and Reset resets it.
@@ -1417,13 +1417,14 @@ fn autocomplete_on_pause_opens_for_partial_schema_keyword_and_dot_after_delay(
 
     // Typing resets the debounce timer; pausing opens matching schemas.
     input_sql(&app, cx, "SELECT * FROM av");
-    advance(&app, cx, 200);
+    advance(&app, cx, 450);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
     app.update(cx, |window, cx| window.input("i", cx));
-    app.settle(cx);
-    advance(&app, cx, 200);
+    cx.run_until_parked();
+    app.update(cx, |window, cx| window.render_frame(cx));
+    advance(&app, cx, 450);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
-    advance(&app, cx, 200);
+    advance(&app, cx, 400);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["avia", "avia_archive"]);
     app.press(cx, "enter");
@@ -1431,16 +1432,16 @@ fn autocomplete_on_pause_opens_for_partial_schema_keyword_and_dot_after_delay(
     assert_sql(&app, cx, "SELECT * FROM avia");
 
     // Accepting a completion does not re-open on pause even when longer matches exist.
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Right after a dot, the shorter dot delay opens tables.
     app.update(cx, |window, cx| window.input(".", cx));
     cx.run_until_parked();
     app.update(cx, |window, cx| window.render_frame(cx));
-    advance(&app, cx, 100);
+    advance(&app, cx, 250);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
-    advance(&app, cx, 100);
+    advance(&app, cx, 200);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["avia_archive", "bookings", "daily"]);
     app.press(cx, "down");
@@ -1450,9 +1451,9 @@ fn autocomplete_on_pause_opens_for_partial_schema_keyword_and_dot_after_delay(
 
     // One character after a dot opens after the word pause delay.
     input_sql(&app, cx, "SELECT * FROM avia.b");
-    advance(&app, cx, 200);
+    advance(&app, cx, 450);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
-    advance(&app, cx, 200);
+    advance(&app, cx, 400);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["bookings"]);
     app.press(cx, "escape");
@@ -1460,7 +1461,7 @@ fn autocomplete_on_pause_opens_for_partial_schema_keyword_and_dot_after_delay(
 
     // Partial SQL keyword ("or" -> ORDER BY) opens after the pause.
     input_sql(&app, cx, "SELECT * FROM avia.bookings or");
-    advance(&app, cx, 400);
+    advance(&app, cx, 850);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["ORDER BY"]);
     app.press(cx, "tab");
@@ -1469,7 +1470,7 @@ fn autocomplete_on_pause_opens_for_partial_schema_keyword_and_dot_after_delay(
 
     // Inside WHERE, "or" shows both OR and ORDER BY.
     input_sql(&app, cx, "SELECT * FROM avia.bookings WHERE amount = 1 or");
-    advance(&app, cx, 400);
+    advance(&app, cx, 850);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["OR", "ORDER BY"]);
     app.press(cx, "down");
@@ -1490,7 +1491,7 @@ fn autocomplete_on_pause_stays_quiet_for_spaces_single_chars_exact_matches_and_c
 
     // Whitespace pauses do not open automatically, while Tab still opens immediately.
     app.type_sql(cx, "SELECT * FROM ");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
     app.press(cx, "tab");
     app.wait_for(cx, "sql-completion");
@@ -1498,49 +1499,49 @@ fn autocomplete_on_pause_stays_quiet_for_spaces_single_chars_exact_matches_and_c
     app.wait_gone(cx, "sql-completion");
 
     app.type_sql(cx, "SELECT * FROM avia.bookings WHERE ");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Single-character unqualified names (such as table aliases) do not trigger.
     app.type_sql(cx, "SELECT * FROM avia.bookings b");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Single exact match does not open, so Enter inserts a newline.
     app.type_sql(cx, "SELECT * FROM avia");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
     app.press(cx, "enter");
     assert_sql(&app, cx, "SELECT * FROM avia\n");
 
     input_sql(&app, cx, "select");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
     app.press(cx, "enter");
     assert_sql(&app, cx, "select\n");
 
     // Continuing to type past an auto-opened popup until a sole exact match closes it too.
     input_sql(&app, cx, "sel");
-    advance(&app, cx, 400);
+    advance(&app, cx, 850);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["SELECT"]);
     app.update(cx, |window, cx| window.input("ect", cx));
     cx.run_until_parked();
     app.update(cx, |window, cx| window.render_frame(cx));
     app.wait_gone(cx, "sql-completion");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
     app.press(cx, "enter");
     assert_sql(&app, cx, "select\n");
 
     // Moving the cursor cancels a pending pause timer and does not arm a new one.
     input_sql(&app, cx, "SELECT * FROM av");
-    advance(&app, cx, 150);
+    advance(&app, cx, 300);
     app.press(cx, "left");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
     app.press(cx, "right");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Cursor-only jump from an auto-opened popup onto another partial token does not rearm it.
@@ -1553,30 +1554,30 @@ fn autocomplete_on_pause_stays_quiet_for_spaces_single_chars_exact_matches_and_c
     });
     cx.run_until_parked();
     app.update(cx, |window, cx| window.render_frame(cx));
-    advance(&app, cx, 400);
+    advance(&app, cx, 850);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["SELECT"]);
     app.press(cx, "end");
     app.wait_gone(cx, "sql-completion");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Escape cancels a pending pause timer.
     input_sql(&app, cx, "SELECT * FROM av");
-    advance(&app, cx, 150);
+    advance(&app, cx, 300);
     app.press(cx, "escape");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 
     // Opening a modal (focus loss) cancels a pending pause timer.
     input_sql(&app, cx, "SELECT * FROM av");
-    advance(&app, cx, 150);
+    advance(&app, cx, 300);
     app.dispatch(cx, OpenSettings);
     app.wait_for(cx, "settings-content");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     app.press(cx, "secondary-w");
     app.wait_gone(cx, "settings-content");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| window.try_find("sql-completion").is_none()));
 }
 
@@ -1603,12 +1604,12 @@ fn autocomplete_on_pause_never_fetches_uncached_metadata_or_shows_toasts(cx: &mu
 
     // Without cached metadata, pausing on a schema or dot does not open, toast, or fetch.
     app.type_sql(cx, "SELECT * FROM av");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| {
         window.try_find("sql-completion").is_none() && toast_title(window).is_none()
     }));
     app.type_sql(cx, "SELECT * FROM avia.");
-    advance(&app, cx, 500);
+    advance(&app, cx, 1000);
     assert!(app.update(cx, |window, _| {
         window.try_find("sql-completion").is_none() && toast_title(window).is_none()
     }));
@@ -1619,8 +1620,8 @@ fn autocomplete_on_pause_never_fetches_uncached_metadata_or_shows_toasts(cx: &mu
     );
 
     // Local SQL keywords still work on pause, and typing past them closes cleanly with no toast.
-    app.type_sql(cx, "sel");
-    advance(&app, cx, 400);
+    input_sql(&app, cx, "sel");
+    advance(&app, cx, 850);
     app.wait_for(cx, "sql-completion");
     assert_eq!(items(&app, cx), ["SELECT"]);
     app.update(cx, |window, cx| window.input("z", cx));

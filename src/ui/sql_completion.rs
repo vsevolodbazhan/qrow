@@ -25,9 +25,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// How long typing pauses before automatic completion opens after a dot.
-const AUTO_COMPLETE_DOT_DELAY: Duration = Duration::from_millis(180);
+const AUTO_COMPLETE_DOT_DELAY: Duration = Duration::from_millis(400);
 /// How long typing pauses before automatic completion opens after a partial name or keyword.
-const AUTO_COMPLETE_WORD_DELAY: Duration = Duration::from_millis(350);
+const AUTO_COMPLETE_WORD_DELAY: Duration = Duration::from_millis(800);
 /// Minimum character count of an unqualified prefix for automatic completion on pause.
 const AUTO_COMPLETE_MIN_PREFIX_CHARS: usize = 2;
 
