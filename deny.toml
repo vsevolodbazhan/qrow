@@ -5,15 +5,15 @@ targets = ["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc", "aarch64-apple-d
 # These inherited maintenance advisories have no compatible fixed releases.
 # Each waiver expires; scripts/core/policy.py enforces the dates.
 ignore = [
-    { id = "RUSTSEC-2024-0384", reason = "instant via GPUI Component notify 7. Requires upstream notify migration. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2024-0436", reason = "paste in GPUI Component and Metal bindings. Requires upstream macro migration. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0206", reason = "rustybuzz via GPUI SVG rendering. Requires upstream usvg migration. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via GPUI SVG font parsing. Requires upstream font stack migration. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 via the Linux D-Bus stack. Unmaintained; migrate with upstream to zbus 6. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 via the Linux D-Bus stack. Unmaintained; migrate with upstream to zbus 6. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 via the Linux D-Bus stack. Unmaintained; migrate with upstream to zbus 6. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono via Qrow and GPUI Kit. Unmaintained; Qrow migration in #339, GPUI Kit with upstream. review-by: 2026-12-11" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz via Qrow. Unmaintained; migrate in #339. review-by: 2026-12-11" },
+    { id = "RUSTSEC-2024-0384", reason = "instant via GPUI Component notify 7. Requires upstream notify migration. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2024-0436", reason = "paste in GPUI Component and Metal bindings. Requires upstream macro migration. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz via GPUI SVG rendering. Requires upstream usvg migration. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser via GPUI SVG font parsing. Requires upstream font stack migration. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 via the Linux D-Bus stack. Unmaintained; migrate with upstream to zbus 6. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 via the Linux D-Bus stack. Unmaintained; migrate with upstream to zbus 6. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 via the Linux D-Bus stack. Unmaintained; migrate with upstream to zbus 6. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono via Qrow and GPUI Kit. Unmaintained; Qrow migration in #339, GPUI Kit with upstream. review-by: 2027-03-14" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz via Qrow. Unmaintained; migrate in #339. review-by: 2027-03-14" },
 ]
 
 [licenses]
