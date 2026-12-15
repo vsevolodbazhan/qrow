@@ -2,7 +2,28 @@
 
 use super::verify::Digest;
 use anyhow::{Context, Result, ensure};
-use std::io::Write;
+use std::{
+    io::Write,
+    time::{Duration, SystemTime},
+};
+
+/// The server refused a request because this network made too many: GitHub
+/// allows 60 API requests an hour from one IP address without a sign-in, for
+/// all programs on that network together.
+#[derive(Debug)]
+pub struct RateLimited {
+    pub host: String,
+    /// How long until the server accepts requests again, when it says.
+    pub retry_in: Option<Duration>,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} limits requests from this network", self.host)
+    }
+}
+
+impl std::error::Error for RateLimited {}
 
 /// Reads a response body of at most `limit` bytes.
 pub(super) async fn bytes(client: &reqwest::Client, url: &str, limit: u64) -> Result<Vec<u8>> {
@@ -92,11 +113,50 @@ async fn send(client: &reqwest::Client, url: &str, limit: u64) -> Result<reqwest
         .await
         .with_context(|| format!("Could not connect to {}", host(url)))?;
     let status = response.status();
+    if let Some(retry_in) = rate_limit(status, response.headers(), SystemTime::now()) {
+        return Err(RateLimited {
+            host: host(url),
+            retry_in,
+        }
+        .into());
+    }
     ensure!(status.is_success(), "{} returned HTTP {status}", host(url));
     if let Some(length) = response.content_length() {
         ensure!(length <= limit, "The response from {url} is too large");
     }
     Ok(response)
+}
+
+/// `Some` when a response refuses a request because of a rate limit, with the
+/// wait that its headers give. GitHub answers HTTP 403 or 429. Its primary
+/// limit sets `x-ratelimit-remaining: 0` and the reset time in
+/// `x-ratelimit-reset`; its secondary limit sets `retry-after`. A 403 without
+/// these headers is a different refusal.
+fn rate_limit(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now: SystemTime,
+) -> Option<Option<Duration>> {
+    use reqwest::StatusCode;
+    if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+    };
+    let seconds = |name: &str| header(name).and_then(|value| value.parse::<u64>().ok());
+    if let Some(wait) = seconds("retry-after") {
+        return Some(Some(Duration::from_secs(wait)));
+    }
+    if header("x-ratelimit-remaining") == Some("0") {
+        let reset = seconds("x-ratelimit-reset")
+            .map(|reset| SystemTime::UNIX_EPOCH + Duration::from_secs(reset));
+        return Some(reset.map(|reset| reset.duration_since(now).unwrap_or_default()));
+    }
+    (status == StatusCode::TOO_MANY_REQUESTS).then_some(None)
 }
 
 fn host(url: &str) -> String {
@@ -119,6 +179,61 @@ mod tests {
         );
         assert_eq!(next_link(r#"<https://x/?page=1>; rel="prev""#), None);
         assert_eq!(next_link("garbage"), None);
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> reqwest::header::HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    reqwest::header::HeaderName::from_static(name),
+                    value.parse().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reads_the_wait_of_a_rate_limit() {
+        use reqwest::StatusCode;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let primary = headers(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1600"),
+        ]);
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            assert_eq!(
+                rate_limit(status, &primary, now),
+                Some(Some(Duration::from_secs(600)))
+            );
+        }
+        let secondary = headers(&[("retry-after", "60")]);
+        assert_eq!(
+            rate_limit(StatusCode::FORBIDDEN, &secondary, now),
+            Some(Some(Duration::from_secs(60)))
+        );
+        // A reset time in the past: the limit is over.
+        let past = headers(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "10")]);
+        assert_eq!(
+            rate_limit(StatusCode::FORBIDDEN, &past, now),
+            Some(Some(Duration::ZERO))
+        );
+        assert_eq!(
+            rate_limit(StatusCode::TOO_MANY_REQUESTS, &headers(&[]), now),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn other_refusals_are_not_rate_limits() {
+        use reqwest::StatusCode;
+        let now = SystemTime::now();
+        let remaining = headers(&[("x-ratelimit-remaining", "12")]);
+        assert_eq!(rate_limit(StatusCode::FORBIDDEN, &remaining, now), None);
+        assert_eq!(rate_limit(StatusCode::FORBIDDEN, &headers(&[]), now), None);
+        let limited = headers(&[("x-ratelimit-remaining", "0")]);
+        assert_eq!(rate_limit(StatusCode::NOT_FOUND, &limited, now), None);
+        assert_eq!(rate_limit(StatusCode::OK, &limited, now), None);
     }
 
     #[test]

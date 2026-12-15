@@ -21,6 +21,9 @@ struct Releases {
     base: String,
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    /// While set, every request gets HTTP 403 with this `Retry-After`, like
+    /// GitHub's rate limit.
+    limit: Arc<Mutex<Option<u64>>>,
     key: minisign::KeyPair,
     releases: Mutex<Vec<serde_json::Value>>,
     _downloads: tempfile::TempDir,
@@ -33,7 +36,8 @@ impl Releases {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (served, recorded) = (files.clone(), requests.clone());
+        let limit: Arc<Mutex<Option<u64>>> = Arc::default();
+        let (served, recorded, limited) = (files.clone(), requests.clone(), limit.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -52,8 +56,16 @@ impl Releases {
                     Some(body) => ("200 OK", body),
                     None => ("404 Not Found", Vec::new()),
                 };
+                let (status, body, extra) = match *limited.lock().unwrap() {
+                    Some(wait) => (
+                        "403 Forbidden",
+                        Vec::new(),
+                        format!("Retry-After: {wait}\r\n"),
+                    ),
+                    None => (status, body, String::new()),
+                };
                 let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -65,6 +77,7 @@ impl Releases {
             base,
             files,
             requests,
+            limit,
             key: minisign::KeyPair::generate_unencrypted_keypair().unwrap(),
             releases: Mutex::default(),
             downloads: downloads.path().join("updates"),
@@ -138,6 +151,11 @@ impl Releases {
 
     fn requests(&self) -> Vec<String> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// Refuses all requests for `wait` seconds, or accepts them again.
+    fn limit(&self, wait: Option<u64>) {
+        *self.limit.lock().unwrap() = wait;
     }
 }
 
@@ -373,6 +391,70 @@ fn a_failed_automatic_check_runs_again_within_the_hour(cx: &mut TestAppContext) 
         cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
     }
+    cx.run_until_parked();
+    app.wait_for(cx, "update-available");
+    assert_eq!(releases.requests(), ["/releases", "/releases"]);
+}
+
+#[gpui_kit::test]
+fn a_rate_limited_check_on_request_says_when_to_try_again(cx: &mut TestAppContext) {
+    let releases = Releases::start();
+    releases.publish("v0.6.0", "Qrow-0.6.0-x86_64.dmg", b"dmg");
+    releases.limit(Some(5 * 60));
+    let app = TestApp::launch_with_updates(cx, Workspace::default(), releases.setup(homebrew()));
+    app.click(cx, "update-button");
+    app.wait_for(cx, "update-check-rate-limited");
+    app.update(cx, |window, _| {
+        assert!(shows(
+            window,
+            "GitHub limits requests from this network. Try again in 5 minutes."
+        ));
+        assert!(
+            labelled(
+                window,
+                "Updates, GitHub limits requests from this network. Try again later."
+            )
+            .is_some()
+        );
+        // The limit is not an error of Qrow: Activity has no unread error.
+        assert_eq!(
+            label(window, "toggle-activity").as_deref(),
+            Some("Activity")
+        );
+    });
+    app.dispatch(cx, qrow::ui::ToggleActivity);
+    app.wait_for(cx, "activity");
+    let activity = app.copy_activity(cx);
+    assert!(
+        activity.contains(
+            "Could not check for updates: 127.0.0.1 limits requests from this network. \
+             Try again in 5 minutes."
+        ),
+        "{activity}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_rate_limited_automatic_check_waits_until_the_limit_ends(cx: &mut TestAppContext) {
+    let releases = Releases::start();
+    releases.publish("v0.6.0", "Qrow-0.6.0-x86_64.dmg", b"dmg");
+    releases.limit(Some(5 * 60));
+    let app = TestApp::launch_with_updates(cx, Workspace::default(), releases.setup(homebrew()));
+    run_first_check(cx);
+    assert_eq!(releases.requests(), ["/releases"]);
+    releases.limit(None);
+    // The timer ticks every minute. A failed check waits an hour, but this
+    // one waits only until the limit ends.
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        releases.requests(),
+        ["/releases"],
+        "no retry before the limit ends"
+    );
+    cx.executor().advance_clock(Duration::from_secs(60));
     cx.run_until_parked();
     app.wait_for(cx, "update-available");
     assert_eq!(releases.requests(), ["/releases", "/releases"]);
