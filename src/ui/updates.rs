@@ -26,6 +26,20 @@ const TICK: Duration = Duration::from_secs(60);
 const RETRY_TICKS: u32 = 60;
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// The ticks to skip so that the next try comes after `wait`.
+fn retry_ticks(wait: Duration) -> u32 {
+    let ticks = wait.as_secs().div_ceil(TICK.as_secs());
+    u32::try_from(ticks).unwrap_or(u32::MAX).clamp(1, 24 * 60)
+}
+
+/// `wait` in whole minutes, rounded up, for example "3 minutes".
+fn minutes(wait: Duration) -> String {
+    match wait.as_secs().div_ceil(60).max(1) {
+        1 => "1 minute".into(),
+        count => format!("{count} minutes"),
+    }
+}
+
 /// The update state of the window.
 #[derive(Default)]
 pub(super) struct Updates {
@@ -446,6 +460,45 @@ impl Qrow {
                     self.updates.announced = None;
                 }
                 self.announce_update(&version, &setup, window, cx);
+            }
+            Err(error) if error.is::<update::RateLimited>() => {
+                // Other programs on this network can use up GitHub's limit.
+                // Nothing is wrong with Qrow, so this is not an error; the
+                // next try waits until GitHub accepts requests again.
+                let wait = error
+                    .downcast_ref::<update::RateLimited>()
+                    .and_then(|limited| limited.retry_in);
+                eprintln!("Update check failed: {error:#}");
+                let again = match wait {
+                    Some(wait) => format!("Try again in {}.", minutes(wait)),
+                    None => "Try again later.".into(),
+                };
+                self.log_update(
+                    Severity::Info,
+                    format!("Could not check for updates: {error:#}. {again}"),
+                    cx,
+                );
+                self.updates.retry_after = wait.map_or(RETRY_TICKS, retry_ticks);
+                self.updates.failed_since_check = true;
+                self.updates.status = if manual {
+                    window.push_notification(
+                        toast::notice(
+                            NotificationType::Warning,
+                            "update-check-rate-limited",
+                            "Could not check for updates",
+                            Some(
+                                format!("GitHub limits requests from this network. {again}").into(),
+                            ),
+                        )
+                        .id::<UpdateNotice>(),
+                        cx,
+                    );
+                    Status::Failed(
+                        "GitHub limits requests from this network. Try again later.".into(),
+                    )
+                } else {
+                    Status::Idle
+                };
             }
             Err(error) => {
                 // An automatic check fails quietly, for example offline, and

@@ -18,6 +18,7 @@ pub mod verify;
 pub mod version;
 
 pub use feed::Candidate;
+pub use fetch::RateLimited;
 pub use install::{Install, Manager, Os};
 pub use version::{Channel, Version};
 

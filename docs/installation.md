@@ -193,6 +193,13 @@ also goes to the GitHub server that stores release files. The requests
 contain the Qrow version and no workspace data. Development builds do not
 check for updates.
 
+GitHub accepts 60 requests an hour from one network address without a
+sign-in. All programs on that network share this limit. When the limit
+is used, the check fails with **GitHub limits requests from this
+network** and tells you when to try again. This is not an error in Qrow,
+so Activity does not show it as an error. An automatic check tries again
+when the limit ends.
+
 ## Verify a download
 
 Each release has a `SHA256SUMS` file with the checksums of all packages, and a
