@@ -1,0 +1,109 @@
+{
+  "name": "Qrow",
+  "theme": "One Dark",
+  "mode": "dark",
+  "sources": {
+    "theme": "src/one-dark.json",
+    "adjustments": "src/themes.rs",
+    "defaults": "crates/qrow-core/src/model.rs",
+    "gallery": "assets/screenshots/one-dark/README.md"
+  },
+  "colors": {
+    "background": "#1e2024",
+    "foreground": "#abb2bf",
+    "muted.foreground": "#969eae",
+    "sidebar.background": "#26292f",
+    "popover.background": "#26292f",
+    "title_bar.background": "#30343c",
+    "status_bar.background": "#30343c",
+    "border": "#3b414c",
+    "tab.active.foreground": "#d7dae0",
+    "primary.background": "#61afef",
+    "primary.foreground": "#1e2024",
+    "primary.hover.background": "#78baf2",
+    "primary.active.background": "#528bcc",
+    "ring": "#61afef",
+    "selection.background": "#1d4ed8",
+    "list.active.background": "#354157",
+    "table.even.background": "#23262b",
+    "success.background": "#98c379",
+    "warning.background": "#e5c07b",
+    "danger.background": "#e06c75",
+    "info.background": "#61afef",
+    "link": "#61afef"
+  },
+  "editor": {
+    "editor.foreground": "#abb2bf",
+    "editor.background": "#1e2024",
+    "editor.active_line.background": "#26292f",
+    "editor.line_number": "#737e91",
+    "editor.active_line_number": "#d7dae0",
+    "editor.invisible": "#596273"
+  },
+  "syntax": {
+    "keyword": "#c678dd",
+    "operator": "#c678dd",
+    "string": "#98c379",
+    "number": "#d19a66",
+    "boolean": "#d19a66",
+    "function": "#61afef",
+    "type": "#e5c07b",
+    "variable": "#abb2bf",
+    "comment": "#7f899b"
+  },
+  "typography": {
+    "interface": {
+      "family": "IBM Plex Sans",
+      "size": 14
+    },
+    "results": {
+      "inherits": "interface",
+      "numericDigits": "tabular"
+    },
+    "assistant": {
+      "family": "IBM Plex Sans",
+      "size": 14,
+      "lineHeight": 1.6
+    },
+    "editor": {
+      "family": "JetBrains Mono",
+      "size": 13,
+      "lineHeight": 1.2,
+      "ligatures": true,
+      "tabSize": 2
+    },
+    "logs": {
+      "family": "JetBrains Mono",
+      "size": 13,
+      "lineHeight": 1.2
+    },
+    "charts": {
+      "family": "IBM Plex Sans",
+      "size": 10
+    }
+  },
+  "geometry": {
+    "unit": "logical px",
+    "scale": 1,
+    "radius": 6,
+    "radiusLarge": 8,
+    "catalogRowHeight": 30,
+    "completionRowHeight": 26
+  },
+  "grid": {
+    "headers": "left",
+    "numbers": "right",
+    "text": "left",
+    "transposed": "left"
+  },
+  "motion": {
+    "smoothCaret": false,
+    "smoothScrolling": false,
+    "smoothTransitions": false
+  },
+  "assets": {
+    "macOSIcon": "assets/app-icons/macos/qrow.png",
+    "fonts": "assets/fonts",
+    "connectionIcons": "assets/connection-type-icons"
+  }
+}
