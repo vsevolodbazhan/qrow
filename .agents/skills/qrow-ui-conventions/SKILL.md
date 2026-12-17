@@ -9,6 +9,15 @@ These rules come from the owner's decisions and from bugs that came back more
 than once. They add Qrow-specific choices to the GPUI Kit Design Guides
 (`gpui-kit-design-guides`). When the two disagree, follow this skill.
 
+## One Dark reference
+
+Read [brand.json](../../../assets/brand.json) for One Dark colors, default
+fonts, sizes, and grid alignment. Compare the result with the
+[native screenshots](../../../assets/screenshots/one-dark/README.md).
+Use semantic roles from `cx.theme()` in the app so that other themes work.
+When a default changes, check the source files listed in the JSON and update
+the reference in the same change.
+
 ## Owner decisions
 
 Do not propose changes that undo these. Ask the owner first if a task seems to
