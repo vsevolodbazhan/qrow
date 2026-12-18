@@ -78,8 +78,8 @@ h1 { margin: 20px 0 0; color: var(--fg-strong); font-size: clamp(40px, 6vw, 56px
 
 /* Screenshot with a soft shadow. */
 .stage {
-  max-width: 1200px; margin: 40px auto 0;
-  margin-inline: max(var(--gutter), calc((100% - 1200px) / 2));
+  max-width: 960px; margin: 40px auto 0;
+  margin-inline: max(var(--gutter), calc((100% - 960px) / 2));
 }
 .stage .showcase { display: flex; width: fit-content; margin: 0 auto 16px; }
 .shot { margin: 0; }
@@ -138,7 +138,7 @@ code { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color
 .statusbar { margin-top: 96px; background: var(--chrome); border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
 .statusbar-inner {
   /* Same width as the screenshot, so the text lines up with its edges. */
-  max-width: calc(1200px + 2 * var(--gutter)); min-height: 36px; margin: 0 auto; padding: 0 var(--gutter);
+  max-width: calc(960px + 2 * var(--gutter)); min-height: 36px; margin: 0 auto; padding: 0 var(--gutter);
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
 }
 .status-right { display: flex; align-items: center; gap: 2px; margin-right: -8px; }

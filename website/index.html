@@ -20,6 +20,10 @@
   <link rel="icon" type="image/png" href="icons/favicon-64.png">
   <link rel="apple-touch-icon" href="icons/qrow-256.png">
   <link rel="preload" href="fonts/IBMPlexSans-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" as="image" href="media/hero.webp"
+        imagesrcset="media/hero-960.webp 960w, media/hero.webp 1920w"
+        imagesizes="(max-width: 600px) calc(100vw - 32px), (max-width: 1008px) calc(100vw - 48px), 960px"
+        fetchpriority="high">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -47,19 +51,31 @@
         <button class="segment" type="button" role="tab" id="feature-results" aria-controls="shot-results">Results</button>
       </div>
       <div role="tabpanel" class="shot" id="shot-hero" aria-labelledby="feature-hero" tabindex="0">
-        <img src="media/hero.webp" width="2560" height="1640"
+        <img src="media/hero.webp"
+             srcset="media/hero-960.webp 960w, media/hero.webp 1920w"
+             sizes="(max-width: 600px) calc(100vw - 32px), (max-width: 1008px) calc(100vw - 48px), 960px"
+             width="1920" height="1230" fetchpriority="high"
              alt="The schema tree, a route query, and its results">
       </div>
       <div role="tabpanel" class="shot" id="shot-dbt" aria-labelledby="feature-dbt" tabindex="0" hidden>
-        <img loading="lazy" src="media/dbt.webp" width="2560" height="1640"
+        <img src="media/dbt.webp"
+             srcset="media/dbt-960.webp 960w, media/dbt.webp 1920w"
+             sizes="(max-width: 600px) calc(100vw - 32px), (max-width: 1008px) calc(100vw - 48px), 960px"
+             width="1920" height="1230" fetchpriority="low" decoding="async"
              alt="Booking revenue by route beside dbt column descriptions, key tests, and parent and child models">
       </div>
       <div role="tabpanel" class="shot" id="shot-assistant" aria-labelledby="feature-assistant" tabindex="0" hidden>
-        <img loading="lazy" src="media/assistant.webp" width="2560" height="1640"
+        <img src="media/assistant.webp"
+             srcset="media/assistant-960.webp 960w, media/assistant.webp 1920w"
+             sizes="(max-width: 600px) calc(100vw - 32px), (max-width: 1008px) calc(100vw - 48px), 960px"
+             width="1920" height="1230" fetchpriority="low" decoding="async"
              alt="The assistant checks two dbt models and their lineage, then runs two queries to explain 840 extra rows after a join">
       </div>
       <div role="tabpanel" class="shot" id="shot-results" aria-labelledby="feature-results" tabindex="0" hidden>
-        <img loading="lazy" src="media/results.webp" width="2560" height="1640"
+        <img src="media/results.webp"
+             srcset="media/results-960.webp 960w, media/results.webp 1920w"
+             sizes="(max-width: 600px) calc(100vw - 32px), (max-width: 1008px) calc(100vw - 48px), 960px"
+             width="1920" height="1230" fetchpriority="low" decoding="async"
              alt="A route query with a bar chart of total departures by carrier">
       </div>
     </div>

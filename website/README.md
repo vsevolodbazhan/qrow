@@ -104,9 +104,12 @@ Run this command with `cwebp` after you update the
 sh website/optimize-media.sh
 ```
 
-The script converts the original windows to lossless WebP at 2560 × 1640
-pixels. It uses `workbench.png`, `dbt-details.png`, `assistant-dbt.png`, and
-`chart.png` in tab order. Keep each view as a single, unmodified capture.
+The script converts the original windows to WebP images at 1920 × 1230 and
+960 × 615 pixels. It uses `workbench.png`, `dbt-details.png`,
+`assistant-dbt.png`, and `chart.png` in tab order. Keep each view as a single,
+unmodified capture. The page preloads **Workbench** with high priority and loads
+the other three views in the background with low priority so tab switches do not
+wait for a download.
 
 Run the [browser test](../scripts/e2e/website.py) from the repository root.
 Install Chromium before the first run.

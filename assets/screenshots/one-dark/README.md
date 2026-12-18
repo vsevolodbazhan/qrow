@@ -8,8 +8,8 @@ The dbt details and assistant investigation images use 120% interface
 scale and a local Postgres database with synthetic data. A local test
 harness called the dbt tools and ran both queries through Qrow.
 
-The other images show the demo. Images with a result grid use 120%
-interface scale. The other demo images use 100%. The demo returns the
+The other images show the demo. Images with a result grid and `chart.png` use
+120% interface scale. The other demo images use 100%. The demo returns the
 same sample rows for each query. A local test harness supplied the
 assistant reply. For colors and type sizes, see [brand.json](../../brand.json).
 
