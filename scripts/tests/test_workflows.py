@@ -1,6 +1,7 @@
 """CI ownership, dependency order, source identity, and release artifact promotion."""
 from pathlib import Path
 import re
+import shlex
 import sys
 import unittest
 from unittest.mock import patch
@@ -9,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/qtest"))
 sys.path.insert(0, str(ROOT / "scripts/ci"))
 import catalog  # noqa: E402
+import cli  # noqa: E402
 import platforms  # noqa: E402
 
 VALIDATION = ".github/workflows/test.yml"
@@ -375,6 +377,29 @@ class ValidationGraphTests(unittest.TestCase):
             self.assertIn("--report-only", body)
         self.assertEqual(needs(job("perf-backend")), ["plan"])
         self.assertEqual(needs(job("perf-macos-arm64")), ["plan", "build-macos-arm64"])
+        macos_perf = job("perf-macos-arm64")
+        self.assertIn("./qtest install cargo-nextest", macos_perf)
+        self.assertLess(macos_perf.index("./qtest install cargo-nextest"), macos_perf.index("./qtest run "))
+
+    def test_workflow_qtest_invocations_parse_with_qtest_cli(self):
+        parser = cli.parser()
+        pattern = re.compile(r"(?:\./qtest|python scripts/qtest)\s+([^\n#]+)")
+        invocations = []
+        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for line_no, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), 1):
+                match = pattern.search(line)
+                if not match:
+                    continue
+                raw = re.split(r"\s*(?:\|\||&&|\||;)\s*", match.group(1), maxsplit=1)[0]
+                argv = [token for token in shlex.split(raw) if not re.fullmatch(r"\$\{[^}]+\}", token)]
+                invocations.append((workflow.relative_to(ROOT).as_posix(), line_no, raw, argv))
+        self.assertGreaterEqual(len(invocations), 10)
+        for path, line_no, raw, argv in invocations:
+            with self.subTest(location=f"{path}:{line_no}", command=raw):
+                try:
+                    parser.parse_args(argv)
+                except SystemExit as error:
+                    self.fail(f"Invalid qtest invocation at {path}:{line_no}: {raw!r} (exit {error.code})")
 
     def test_docker_prefetch_reads_all_pinned_server_images(self):
         import importlib.util
