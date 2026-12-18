@@ -10,9 +10,9 @@ Select **Workbench**, **dbt**, **Assistant**, or **Results** above the image.
 Use the left and right arrow keys to change views. **Home** and **End** select
 the first and last views. Without JavaScript, only **Workbench** is visible.
 
-The examples use synthetic data. **Assistant** shows a sample conversation
-about a join that counts some bookings twice. **Results** combines two
-separate views of the same data in one image.
+All four images show the app in demo mode with synthetic data.
+**Assistant** shows a suggested query to compare fares by carrier and route.
+**Results** shows a bar chart of departures by carrier.
 
 ## Downloads
 
@@ -102,18 +102,16 @@ Run this command with `cwebp` after you update the
 sh website/optimize-media.sh
 ```
 
-The script converts `workbench.png` and `completion.png` to
-`media/hero.webp` and `media/dbt.webp`. The other two images are custom
-illustrations. Update `media/assistant.webp` and `media/results.webp`
-separately when the assistant or the result views change. Use lossless
-WebP at 2560 × 1640 pixels for all four images.
+The script converts the original windows to lossless WebP at 2560 × 1640
+pixels. It uses `workbench.png`, `completion.png`, `assistant.png`, and
+`chart.png` in tab order. Keep each view as a single, unmodified capture.
 
 Run the [browser test](../scripts/e2e/website.py) from the repository root.
 Install Chromium before the first run.
 
 ```sh
 uv run --with playwright playwright install chromium
-uv run --with playwright python scripts/e2e/website.py
+uv run --with playwright --with pillow python scripts/e2e/website.py
 ```
 
 ## Update the social preview

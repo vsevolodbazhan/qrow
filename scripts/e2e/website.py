@@ -2,12 +2,27 @@
 
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
 SITE = Path(__file__).resolve().parents[2] / "website"
 
 
+def check_screenshots():
+    gallery = SITE.parent / "assets/screenshots/one-dark"
+    for asset, capture in [
+        ("hero", "workbench"),
+        ("dbt", "completion"),
+        ("assistant", "assistant"),
+        ("results", "chart"),
+    ]:
+        with Image.open(gallery / f"{capture}.png") as source, Image.open(SITE / f"media/{asset}.webp") as web:
+            assert source.size == web.size, asset
+            assert source.convert("RGBA").tobytes() == web.convert("RGBA").tobytes(), asset
+
+
 def main():
+    check_screenshots()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         for width in (320, 1280):
