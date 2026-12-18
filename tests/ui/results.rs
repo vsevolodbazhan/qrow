@@ -773,8 +773,7 @@ fn a_held_drag_scrolls_back_to_the_first_row_and_column(cx: &mut TestAppContext)
         app.press(cx, "down");
         app.settle(cx);
     }
-    // Columns are at least 190 points wide, so the selection at column 11
-    // has the first column outside the view and column 10 beside it.
+    // Move far enough to scroll the first column out of the view.
     for _ in 0..10 {
         app.press(cx, "right");
         app.settle(cx);
@@ -798,6 +797,22 @@ fn a_held_drag_scrolls_back_to_the_first_row_and_column(cx: &mut TestAppContext)
         assert!(first.bounds().left() >= number.bounds().right());
         assert!(first.bounds().right() <= window.viewport_size().width);
     });
+}
+
+#[gpui_kit::test]
+fn content_widths_survive_viewport_changes(cx: &mut TestAppContext) {
+    let app = demo(cx);
+    let mut initial = None;
+    for width in [1280., 900., 1100., 1450., 1024.] {
+        cx.simulate_window_resize(app.window, gpui_kit::size(px(width), px(820.)));
+        app.settle(cx);
+        app.update(cx, |window, _| {
+            let widths = [1usize, 2, 3].map(|i| window.find(("col-header", i)).bounds().size.width);
+            // Carrier must fit Singapore Airlines; route only has two airport codes.
+            assert!(widths[0] < widths[1], "{widths:?}");
+            assert_eq!(initial.get_or_insert(widths), &widths);
+        });
+    }
 }
 
 #[gpui_kit::test]

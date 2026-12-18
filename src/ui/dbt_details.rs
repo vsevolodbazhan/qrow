@@ -130,6 +130,7 @@ impl Qrow {
                 .read_with(cx, |this, _| this.status_bar_height.get())
                 .unwrap_or_default();
             sheet
+                .shadow_none()
                 .size(
                     (window.viewport_size().width * SHEET_WIDTH)
                         .clamp(px(MIN_SHEET_WIDTH), px(MAX_SHEET_WIDTH)),

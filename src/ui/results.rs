@@ -185,7 +185,9 @@ pub struct Results {
     /// The number of rows that the last statement without a result set changed.
     row_count: Option<u64>,
     headers: Vec<Column>,
-    /// The width of each result column that shows its full header.
+    /// Freeze the sample at the first nonempty delivery, even on a font change.
+    sample_rows: usize,
+    /// Initial standard widths, independent of manual resizing.
     widths: Vec<Pixels>,
     /// The width of the column names of the transposed layout.
     names_width: Pixels,
@@ -225,6 +227,7 @@ impl Default for Results {
             empty_message: None,
             headers: vec![],
             widths: vec![],
+            sample_rows: 0,
             names_width: px(0.),
             laid_out: 0..0,
             names: vec![],
@@ -300,7 +303,7 @@ impl Results {
 
     pub fn schema(&mut self, columns: Vec<DataColumn>, cx: &App) {
         let scale = self.ui_scale;
-        let header = HeaderMeasure::new(scale, cx);
+        let header = ColumnMeasure::new(scale, cx);
         let least = px(scale * MIN_COLUMN_WIDTH);
         self.widths = columns
             .iter()
@@ -323,20 +326,63 @@ impl Results {
             .map(|column| is_numeric(&column.data_type))
             .collect();
         self.columns = columns;
+        if self.sample_rows > 0 {
+            self.fit_values(&header);
+        }
         self.data_revision = self.data_revision.wrapping_add(1);
-        self.layout();
+        self.layout(cx);
     }
 
-    /// Build the table columns for the layout and the current page.
-    fn layout(&mut self) {
+    fn fit_values(&mut self, measure: &ColumnMeasure) {
+        for (column, width) in self.widths.iter_mut().enumerate() {
+            let values =
+                (0..self.sample_rows).map(|i| self.rows[i].get(column).and_then(|v| v.as_deref()));
+            *width = measure.fit(*width, values);
+        }
+    }
+
+    /// Append only the new columns when a transposed page is still loading.
+    /// Existing columns keep their measured or manually adjusted widths.
+    fn append_transposed(&mut self, measure: &ColumnMeasure, padding: Edges<Pixels>) {
+        let page = self.page();
+        let least = self.px(MIN_COLUMN_WIDTH);
+        for row in self.laid_out.end.max(page.start)..page.end {
+            let name = (row + 1).to_string();
+            let header = measure.text(&name, false) + self.px(18.);
+            let values = self.rows[row]
+                .iter()
+                .take(SAMPLE_SIZE)
+                .map(Option::as_deref);
+            let width = measure.fit(least.max(header), values);
+            self.headers.push(
+                Column::new(format!("row-{row}"), name)
+                    .min_width(least)
+                    .width(width)
+                    .paddings(padding)
+                    .movable(false),
+            );
+        }
+        self.laid_out = page;
+    }
+
+    fn padding(&self) -> Edges<Pixels> {
         // At 100% scale, the inner 4px inset keeps the original 6px text offset.
-        let padding = Edges {
+        Edges {
             top: self.px(3.),
             bottom: self.px(3.),
             left: self.px(2.),
             right: self.px(2.),
-        };
+        }
+    }
+
+    fn layout(&mut self, cx: &App) {
+        let padding = self.padding();
         let least = self.px(MIN_COLUMN_WIDTH);
+        let measure = ColumnMeasure::new(self.ui_scale, cx);
+        if self.sample_rows == 0 && !self.rows.is_empty() {
+            self.sample_rows = self.rows.len().min(SAMPLE_SIZE);
+            self.fit_values(&measure);
+        }
         self.headers.clear();
         self.laid_out = 0..0;
         if self.columns.is_empty() {
@@ -351,7 +397,6 @@ impl Results {
                 .movable(false),
         );
         if self.transposed {
-            let page = self.page();
             self.headers.push(
                 Column::new("names", "Column")
                     .width(self.names_width)
@@ -359,14 +404,7 @@ impl Results {
                     .fixed_left()
                     .movable(false),
             );
-            self.headers.extend(page.clone().map(|row| {
-                Column::new(format!("row-{row}"), (row + 1).to_string())
-                    .min_width(least)
-                    .width(least)
-                    .paddings(padding)
-                    .movable(false)
-            }));
-            self.laid_out = page;
+            self.append_transposed(&measure, padding);
         } else {
             self.headers
                 .extend(self.columns.iter().zip(&self.widths).enumerate().map(
@@ -384,7 +422,8 @@ impl Results {
     /// Whether the table columns no longer match the rows of the page.
     /// Only the transposed layout has a column for each row.
     fn layout_stale(&self) -> bool {
-        self.transposed && self.laid_out != self.page()
+        (self.sample_rows == 0 && !self.rows.is_empty())
+            || (self.transposed && self.laid_out != self.page())
     }
 
     /// The number of fixed table columns: the row numbers, and the column
@@ -665,22 +704,26 @@ impl Results {
         super::panel_empty_state(message, cx)
     }
 }
-/// Measures the name and the data type of a column header, so that a narrow
-/// default width does not cut the data type.
-struct HeaderMeasure {
+/// Measure headers and cell previews with the fonts used in the grid.
+struct ColumnMeasure {
     // A cache of its own, because the measure runs outside a window.
     text: WindowTextSystem,
     font: Font,
     /// The font of the column name, which the header shows in medium weight.
     name_font: Font,
+    value_font: Font,
     rem: Pixels,
     scale: f32,
 }
-impl HeaderMeasure {
+impl ColumnMeasure {
     fn new(scale: f32, cx: &App) -> Self {
         let font = font(cx.theme().font_family.clone());
         Self {
             text: WindowTextSystem::new(cx.text_system().clone()),
+            value_font: Font {
+                features: tabular_numbers(),
+                ..font.clone()
+            },
             name_font: Font {
                 weight: FontWeight::MEDIUM,
                 ..font.clone()
@@ -693,13 +736,13 @@ impl HeaderMeasure {
     /// The width of the text at 12/14 rem, or at 10/14 rem when `small`.
     fn text(&self, text: &str, small: bool) -> Pixels {
         let size = self.rem * if small { 10. / 14. } else { 12. / 14. };
+        self.measure(text, size, if small { &self.font } else { &self.name_font })
+    }
+
+    fn measure(&self, text: &str, size: Pixels, font: &Font) -> Pixels {
         let run = TextRun {
             len: text.len(),
-            font: if small {
-                self.font.clone()
-            } else {
-                self.name_font.clone()
-            },
+            font: font.clone(),
             color: Hsla::default(),
             background_color: None,
             underline: None,
@@ -707,6 +750,20 @@ impl HeaderMeasure {
         };
         self.text.layout_line(text, size, &[run], None).width
     }
+    fn fit<'a>(&self, mut width: Pixels, values: impl Iterator<Item = Option<&'a str>>) -> Pixels {
+        let limit = px(MAX_VALUE_WIDTH * self.scale);
+        for value in values {
+            if width >= limit {
+                break;
+            }
+            let text = cell_preview(value.unwrap_or("NULL"));
+            let value_width = self.measure(text, self.rem * (12. / 14.), &self.value_font);
+            // Column padding, inner text insets and room for rounding.
+            width = width.max((value_width + px(14. * self.scale)).min(limit));
+        }
+        width
+    }
+
     /// The column width that shows the full header, including the paddings
     /// of the table cell and of `render_th`.
     fn width(&self, column: &DataColumn) -> Pixels {
@@ -815,9 +872,11 @@ impl Results {
     }
 }
 
-/// The least width of a result column, in points of the 100% scale, also
-/// when a drag resizes it: room for an 18-character name and a short type.
-const MIN_COLUMN_WIDTH: f32 = 190.;
+/// Automatic sizing samples only the first batch. Manual resizing can
+/// go below the header width or above the value cap.
+const SAMPLE_SIZE: usize = 32;
+const MIN_COLUMN_WIDTH: f32 = 48.;
+const MAX_VALUE_WIDTH: f32 = 320.;
 
 /// The most width of the column names of the transposed layout, in points
 /// of the 100% scale. A longer name is cut and shows in full in a tooltip.
@@ -1660,16 +1719,34 @@ pub fn select_page(table: &Entity<TableState<Results>>, page: usize, cx: &mut Ap
 /// Build the table columns again, for example after a new schema, a scale
 /// change, or a new layout.
 pub fn refresh(state: &mut TableState<Results>, cx: &mut Context<TableState<Results>>) {
-    state.delegate_mut().layout();
+    state.delegate_mut().layout(cx);
     state.refresh(cx);
 }
 
-/// Add table columns for new rows of the page. Call after rows arrive.
+/// Keep manual widths when another batch extends a transposed page.
+pub fn remember_resize(
+    state: &mut TableState<Results>,
+    event: &gpui_kit::component::table::TableEvent,
+    _: &mut Context<TableState<Results>>,
+) {
+    if let gpui_kit::component::table::TableEvent::ColumnWidthsChanged(widths) = event {
+        for (header, width) in state.delegate_mut().headers.iter_mut().zip(widths) {
+            header.width = *width;
+        }
+    }
+}
+
+/// Fit the first batch and add transposed columns as rows arrive.
 pub fn rows_changed(state: &mut TableState<Results>, cx: &mut Context<TableState<Results>>) {
     let data = state.delegate_mut();
     data.data_revision = data.data_revision.wrapping_add(1);
-    if state.delegate().layout_stale() {
-        refresh(state, cx);
+    if data.layout_stale() {
+        if data.transposed && !data.laid_out.is_empty() {
+            data.append_transposed(&ColumnMeasure::new(data.ui_scale, cx), data.padding());
+            state.refresh(cx);
+        } else {
+            refresh(state, cx);
+        }
     }
     cx.notify();
 }
@@ -1926,7 +2003,7 @@ mod tests {
                 .collect();
             assert!(results.layout_stale());
             assert!(results.pagination.select(1, results.rows.len()));
-            results.layout();
+            results.layout(cx);
             assert!(!results.layout_stale());
             // A table column for each row of the page, named by its number.
             assert_eq!(results.headers.len(), 252);
@@ -1966,6 +2043,69 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn fit_uses_the_first_batch_and_keeps_long_values_bounded(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        cx.update(|cx| {
+            let mut results = Results::default();
+            results.schema(
+                vec![
+                    column("id", "INT"),
+                    column("a", "TEXT"),
+                    column("b", "TEXT"),
+                ],
+                cx,
+            );
+            let id = results.headers[1].width;
+            results.rows.extend(vec![
+                vec![Some("42".into()), None, Some("界".repeat(800))],
+                vec![Some("43".into()), Some("Singapore Airlines".into()), None],
+            ]);
+            results.layout(cx);
+            assert_eq!(results.headers[1].width, id);
+            assert!(results.headers[2].width > id);
+            assert_eq!(results.headers[3].width, px(super::MAX_VALUE_WIDTH));
+            results
+                .rows
+                .extend(vec![vec![Some("9".repeat(100)), None, None]]);
+            assert!(!results.layout_stale());
+            results.set_ui_scale(1.2, cx);
+            assert!(results.headers[1].width < id * 1.5);
+            assert_eq!(results.headers[3].width, px(super::MAX_VALUE_WIDTH * 1.2));
+            results.clear();
+            results.schema(vec![column("id", "INT")], cx);
+            results.rows.extend(vec![vec![None]; super::SAMPLE_SIZE]);
+            results.rows.extend(vec![vec![Some("9".repeat(100))]]);
+            results.layout(cx);
+            assert!(results.headers[1].width < id * 1.5);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transposed_values_fit_independently_and_keep_manual_widths(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        cx.update(|cx| {
+            let mut results = Results {
+                transposed: true,
+                ..Results::default()
+            };
+            results.schema(vec![column("s", "TEXT")], cx);
+            results.rows.extend(vec![
+                vec![Some("X".into())],
+                vec![Some("Singapore Airlines".into())],
+            ]);
+            results.layout(cx);
+            assert!(results.headers[2].width < results.headers[3].width);
+            assert_eq!(results.headers[2].min_width, px(super::MIN_COLUMN_WIDTH));
+            results.headers[2].width = px(401.);
+            results.rows.extend(vec![vec![Some("W".repeat(200))]]);
+            results.append_transposed(&super::ColumnMeasure::new(1., cx), results.padding());
+            assert_eq!(results.headers[2].width, px(401.));
+            assert_eq!(results.headers[4].width, px(super::MAX_VALUE_WIDTH));
+            assert!(!results.layout_stale());
+        });
+    }
+
+    #[gpui_kit::test]
     fn columns_widen_to_show_the_full_header(cx: &mut TestAppContext) {
         cx.update(crate::ui::init);
         cx.update(|cx| {
@@ -1980,13 +2120,11 @@ mod tests {
                 cx,
             );
             let widths: Vec<_> = results.headers.iter().map(|c| c.width).collect();
-            assert_eq!(widths[1], px(super::MIN_COLUMN_WIDTH));
-            assert_eq!(widths[2], px(super::MIN_COLUMN_WIDTH));
+            assert!(widths[1] < widths[2]);
             assert!(widths[3] > widths[2]);
-            // An 18-character name and a short type fit in the least width.
-            assert_eq!(widths[4], px(super::MIN_COLUMN_WIDTH));
+            assert!(widths[4] > widths[2]);
 
-            let header = super::HeaderMeasure::new(1., cx);
+            let header = super::ColumnMeasure::new(1., cx);
             let text =
                 header.text("a_much_longer_column_name", false) + header.text("BIGINT", true);
             assert!(widths[3] > text);

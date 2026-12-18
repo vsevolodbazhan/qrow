@@ -1,3 +1,4 @@
+// The showcase and Install section share keyboard navigation.
 // Install section: select the visitor's system and processor, link the
 // download buttons to the files of the latest stable release, and copy
 // commands. Without this script, or if GitHub does not answer, the page shows
@@ -89,6 +90,21 @@
       });
       if (focus) buttons[selected].focus();
     };
+  }
+
+  function setupShowcase() {
+    const group = $(".showcase");
+    const tabs = $$("button", group);
+    const panels = tabs.map((tab) => document.getElementById(tab.getAttribute("aria-controls")));
+    const mark = segments(tabs, "aria-selected", select);
+
+    function select(index, focus) {
+      mark(index, focus);
+      panels.forEach((panel, i) => { panel.hidden = i !== index; });
+    }
+
+    select(0, false);
+    group.hidden = false;
   }
 
   function setupSelectors(state, render) {
@@ -211,5 +227,6 @@
     render();
   }
 
+  setupShowcase();
   main();
 })();

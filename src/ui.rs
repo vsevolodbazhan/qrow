@@ -1724,6 +1724,7 @@ impl Qrow {
             {
                 results.set_export_profile(profile);
             }
+            cx.subscribe_self(results::remember_resize).detach();
             // The results delegate owns the selection: a range of cells.
             TableState::new(results, window, cx)
                 .col_selectable(false)
