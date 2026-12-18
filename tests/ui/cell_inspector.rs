@@ -212,6 +212,9 @@ fn cell_inspector_formats_json_nested_and_empty_cells(cx: &mut TestAppContext) {
         ..Workspace::default()
     };
     let app = TestApp::launch_with(cx, workspace, credentials);
+    // Keep the nested cell visible beside the inspector when JSON reaches the width cap.
+    cx.simulate_window_resize(app.window, gpui_kit::size(px(1600.), px(800.)));
+    app.settle(cx);
     app.click(cx, "run");
     app.wait_until(cx, "query rows", Duration::from_secs(10), |window, _| {
         cell(window, 0, 1).is_some()
