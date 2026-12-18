@@ -12,8 +12,8 @@ def check_screenshots():
     gallery = SITE.parent / "assets/screenshots/one-dark"
     for asset, capture in [
         ("hero", "workbench"),
-        ("dbt", "completion"),
-        ("assistant", "assistant"),
+        ("dbt", "dbt-details"),
+        ("assistant", "assistant-dbt"),
         ("results", "chart"),
     ]:
         with Image.open(gallery / f"{capture}.png") as source, Image.open(SITE / f"media/{asset}.webp") as web:

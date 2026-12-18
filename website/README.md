@@ -10,8 +10,10 @@ Select **Workbench**, **dbt**, **Assistant**, or **Results** above the image.
 Use the left and right arrow keys to change views. **Home** and **End** select
 the first and last views. Without JavaScript, only **Workbench** is visible.
 
-All four images show the app in demo mode with synthetic data.
-**Assistant** shows a suggested query to compare fares by carrier and route.
+All four images use synthetic data. **dbt** shows the bookings model,
+its column tests, and its lineage. **Assistant** shows how a join adds
+840 rows. A local test harness used the dbt tools and ran two queries
+on a local Postgres database.
 **Results** shows a bar chart of departures by carrier.
 
 ## Downloads
@@ -103,7 +105,7 @@ sh website/optimize-media.sh
 ```
 
 The script converts the original windows to lossless WebP at 2560 × 1640
-pixels. It uses `workbench.png`, `completion.png`, `assistant.png`, and
+pixels. It uses `workbench.png`, `dbt-details.png`, `assistant-dbt.png`, and
 `chart.png` in tab order. Keep each view as a single, unmodified capture.
 
 Run the [browser test](../scripts/e2e/website.py) from the repository root.
