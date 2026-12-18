@@ -86,8 +86,8 @@ keeps the layout. A new result tab starts in the standard layout. A change
 of layout keeps the selection and scrolls it into view.
 
 A change of layout resets the column widths that you changed. In the
-transposed layout, a page change and new rows on the current page also
-reset the widths.
+transposed layout, a page change resets the widths. New rows on the
+current page keep the widths that you set.
 
 Selection and copy follow the layout on the screen. See
 [Select and copy cells](#select-and-copy-cells). Exports always use the
@@ -229,14 +229,19 @@ When columns are hidden past an edge, the cut column fades into that edge, in
 the header and in each row. The fade uses the color of the row: a stripe, the
 hover color, or the selection. An edge without hidden columns has no fade.
 
-Each column is at least 190 points wide at 100% scale, also when you drag its
-boundary. This width fits a name of about 18 characters and a short type. A
-column is wider when its name and type need more space. Column names start at
+Qrow fits each column to its name, data type, and up to 32 values from the
+first batch of rows. Later rows do not move the columns. In the transposed
+layout, Qrow uses the first 32 fields of each row. At 100% scale, values
+can increase the initial width to 320 points. A longer header can make
+the column wider. Drag a boundary to make a column wider or reduce it
+to a minimum of 48 points.
+
+Column names start at
 the left of the header, with the type after the name. Numbers align at the
 right of their cells and use digits of equal width. A header shows a hover
 color. If a column is too narrow for its name, the name ends in an ellipsis.
 Point to the header to see the full name in a tooltip.
-Drag a column boundary to change its width. Drag the divider above Results
+Drag the divider above Results
 to change the editor height.
 
 ### Select and copy cells

@@ -478,6 +478,28 @@ fn query_results_page_and_recover_after_a_sql_error(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn result_widths_fit_the_first_rows_and_stay_fixed_on_fetch(cx: &mut TestAppContext) {
+    let (workspace, credentials) = workspace(
+        "SELECT i AS id, CASE WHEN i = 1001 THEN repeat('w', 100) ELSE 'Singapore Airlines' END AS name \
+         FROM generate_series(1, 1001) i",
+    );
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.click(cx, "run");
+    app.wait_status(cx, "Preview: More rows available");
+    let widths = |cx: &mut TestAppContext| {
+        app.update(cx, |window, _| {
+            [1usize, 2].map(|i| window.find(("col-header", i)).bounds().size.width)
+        })
+    };
+    let original = widths(cx);
+    assert!(original[0] < original[1]);
+    app.click(cx, "next-page");
+    app.wait_cell(cx, 0, 1, "1001");
+    assert_eq!(widths(cx), original);
+}
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn a_statement_without_a_result_set_shows_the_rows_it_changed(cx: &mut TestAppContext) {
     let (workspace, credentials) = workspace("CREATE TEMP TABLE row_count (id int)");
     let app = TestApp::launch_with(cx, workspace, credentials);
