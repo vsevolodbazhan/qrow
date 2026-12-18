@@ -8,7 +8,7 @@
 
 :root {
   color-scheme: dark;
-  --bg: #27292e; /* the panel color as stored in the screenshot, so both render the same */
+  --bg: #27292e;
   --chrome: #30343c;
   --hover: #3b414c;
   --border: #3b414c;
@@ -81,6 +81,7 @@ h1 { margin: 20px 0 0; color: var(--fg-strong); font-size: clamp(40px, 6vw, 56px
   max-width: 1200px; margin: 40px auto 0;
   margin-inline: max(var(--gutter), calc((100% - 1200px) / 2));
 }
+.stage .showcase { display: flex; width: fit-content; margin: 0 auto 16px; }
 .shot { margin: 0; }
 .shot img { width: 100%; filter: drop-shadow(0 24px 48px rgba(0, 0, 0, 0.5)); }
 
@@ -151,6 +152,7 @@ a.status-item:hover { background: var(--hover); color: var(--fg-strong); }
   .app-icon { width: 80px; height: 80px; border-radius: 18px; }
   .lede { font-size: 16.5px; }
   .stage { margin-top: 32px; }
+  .showcase .segment { padding-inline: clamp(4px, 3vw - 4px, 14px); }
   .install { margin-top: 64px; }
   .statusbar { margin-top: 64px; }
 }

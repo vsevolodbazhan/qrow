@@ -4,6 +4,16 @@ This directory contains the Qrow landing page at <https://qrow.dev>: one
 static page with the download links and the installation steps. It has no
 build step.
 
+## Explore Qrow
+
+Select **Workbench**, **dbt**, **Assistant**, or **Results** above the image.
+Use the left and right arrow keys to change views. **Home** and **End** select
+the first and last views. Without JavaScript, only **Workbench** is visible.
+
+The examples use synthetic data. **Assistant** shows a sample conversation
+about a join that counts some bookings twice. **Results** combines two
+separate views of the same data in one image.
+
 ## Downloads
 
 The **Install** button scrolls to the Install section. The section selects
@@ -83,21 +93,28 @@ for f in IBMPlexSans-Regular IBMPlexSans-Medium IBMPlexSans-SemiBold; do
 done
 ```
 
-## Update the screenshot
+## Update the showcase
 
-The page uses the first screenshot of the project README,
-[assets/screenshots/demo.png](../assets/screenshots/demo.png).
-After a change of that file, make the web media again:
+Run this command with `cwebp` after you update the
+[One Dark screenshots](../assets/screenshots/one-dark/README.md):
 
 ```sh
 sh website/optimize-media.sh
 ```
 
-The script crops the screenshot to the window, removes the macOS shadow,
-and writes `website/media/hero.webp`. The WebP image is lossless, so its
-colors stay exact. The page background
-(`--bg` in `styles.css`) uses the panel color of the screenshot, `#27292e`.
-Check it again after a new screenshot.
+The script converts `workbench.png` and `completion.png` to
+`media/hero.webp` and `media/dbt.webp`. The other two images are custom
+illustrations. Update `media/assistant.webp` and `media/results.webp`
+separately when the assistant or the result views change. Use lossless
+WebP at 2560 × 1640 pixels for all four images.
+
+Run the [browser test](../scripts/e2e/website.py) from the repository root.
+Install Chromium before the first run.
+
+```sh
+uv run --with playwright playwright install chromium
+uv run --with playwright python scripts/e2e/website.py
+```
 
 ## Update the social preview
 
