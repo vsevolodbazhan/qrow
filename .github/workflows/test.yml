@@ -1024,8 +1024,9 @@ jobs:
         with:
           name: candidate-macos-arm64
           path: target/package
+      - run: ./qtest install cargo-nextest
       - name: Record macOS performance measurements
-        run: ./qtest run perf-ui perf-e2e perf-package --runtime native --report-only --install
+        run: ./qtest run perf-ui perf-e2e perf-package --runtime native --report-only
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
