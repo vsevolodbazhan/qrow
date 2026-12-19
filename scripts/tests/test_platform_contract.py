@@ -348,6 +348,70 @@ class SmokeReadinessTests(unittest.TestCase):
                 self.assertEqual(observer.call_count, 2)
                 stop.assert_called_once_with(process)
 
+    def test_probe_timeout_retries_within_overall_deadline(self):
+        from unittest.mock import MagicMock
+        for system, stdout in (('macos', b''), ('linux', b'4242\n')):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as directory:
+                process = MagicMock(pid=12345)
+                process.poll.return_value = None
+                evidence = Path(directory) / 'smoke.log'
+                timeouts = []
+
+                def run(command, **kwargs):
+                    timeouts.append(kwargs['timeout'])
+                    if len(timeouts) == 1:
+                        raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+                    return subprocess.CompletedProcess(command, 0, stdout=stdout)
+
+                with patch.dict(qualify.os.environ, {'QROW_WINDOW_OBSERVER': '/synthetic/window-ready'}), \
+                        patch.object(qualify.subprocess, 'Popen', return_value=process), \
+                        patch.object(qualify.subprocess, 'run', side_effect=run), \
+                        patch.object(qualify.time, 'monotonic', side_effect=[0, 1, 55]), \
+                        patch.object(qualify.time, 'sleep') as sleep, patch.object(qualify, 'stop_tree') as stop:
+                    qualify.smoke(Path('/synthetic/qrow'), system, evidence)
+                self.assertEqual(timeouts, [qualify.SMOKE_PROBE_TIMEOUT, 5])
+                sleep.assert_not_called()
+                stop.assert_called_once_with(process)
+
+    def test_persistent_probe_timeout_fails_at_overall_deadline(self):
+        from unittest.mock import MagicMock
+        process = MagicMock(pid=12345)
+        process.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'smoke.log'
+
+            def run(command, **kwargs):
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+            with patch.dict(qualify.os.environ, {'QROW_WINDOW_OBSERVER': '/synthetic/window-ready'}), \
+                    patch.object(qualify.subprocess, 'Popen', return_value=process), \
+                    patch.object(qualify.subprocess, 'run', side_effect=run) as observer, \
+                    patch.object(qualify.time, 'monotonic', side_effect=[0, 1, 21, 61]), \
+                    patch.object(qualify.time, 'sleep'), patch.object(qualify, 'stop_tree') as stop:
+                with self.assertRaisesRegex(TimeoutError, 'window observer timed out'):
+                    qualify.smoke(Path('/synthetic/qrow'), 'macos', evidence)
+            self.assertEqual(observer.call_count, 2)
+            stop.assert_called_once_with(process)
+
+    def test_process_exit_during_last_probe_timeout_reports_exit_code(self):
+        from unittest.mock import MagicMock
+        process = MagicMock(pid=12345, returncode=137)
+        process.poll.side_effect = [None, 137]
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / 'smoke.log'
+
+            def run(command, **kwargs):
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+
+            with patch.dict(qualify.os.environ, {'QROW_WINDOW_OBSERVER': '/synthetic/window-ready'}), \
+                    patch.object(qualify.subprocess, 'Popen', return_value=process), \
+                    patch.object(qualify.subprocess, 'run', side_effect=run), \
+                    patch.object(qualify.time, 'monotonic', side_effect=[0, 50, 61]), \
+                    patch.object(qualify.time, 'sleep'), patch.object(qualify, 'stop_tree') as stop:
+                with self.assertRaisesRegex(RuntimeError, 'exited before readiness: 137'):
+                    qualify.smoke(Path('/synthetic/qrow'), 'macos', evidence)
+            stop.assert_called_once_with(process)
+
 class CommonGateTests(unittest.TestCase):
     def evidence(self, root, full=False):
         import builds
