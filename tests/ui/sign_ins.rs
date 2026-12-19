@@ -1628,3 +1628,72 @@ fn successful_trino_query_retry_clears_the_previous_authentication_error(cx: &mu
     assert!(app.saved().sign_ins.is_empty());
     assert_eq!(opens.load(Ordering::SeqCst), 2);
 }
+
+#[gpui_kit::test]
+fn mcp_shares_oidc_and_respects_query_and_browser_cancellation(cx: &mut TestAppContext) {
+    use crate::support::mcp::Client;
+    use serde_json::json;
+    let provider = Provider::start();
+    let (workspace, sign_in) = unreachable_workspace(&provider);
+    let id = workspace.profiles[0].id;
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = opens.clone();
+    let app = TestApp::launch_with_sign_ins(
+        cx,
+        workspace,
+        MemoryCredentials::default(),
+        SignIns::new(
+            trust(),
+            Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+        ),
+    );
+    let mut client = Client::enable(&app, cx, id);
+    for request in [10, 11] {
+        client.send(json!({"jsonrpc":"2.0","id":request,"method":"tools/call","params":{"name":"run_query","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
+    }
+    app.wait_until(cx, "browser sign-in", WAIT, |_, _| {
+        opens.load(Ordering::SeqCst) > 0
+    });
+    client.send(
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}),
+    );
+    client
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    open_sign_ins(&app, cx);
+    app.context_menu(cx, format!("sign-in-{}", sign_in.id));
+    app.choose(cx, "popup-menu", "Cancel sign-in");
+    let reply = client.receive(&app, cx);
+    assert_eq!(reply["id"], 11);
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(reply["result"]["content"][0]["text"], "Sign-in cancelled.");
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn mcp_renews_a_rejected_oidc_refresh_before_connecting(cx: &mut TestAppContext) {
+    let provider = Provider::start();
+    provider.set_access_ttl(10);
+    let (workspace, sign_in) = unreachable_workspace(&provider);
+    let id = workspace.profiles[0].id;
+    let app = launch(cx, &provider, workspace);
+    let mut client = crate::support::mcp::Client::enable(&app, cx, id);
+    open_sign_ins(&app, cx);
+    app.context_menu(cx, format!("sign-in-{}", sign_in.id));
+    app.choose(cx, "popup-menu", "Sign in…");
+    wait_row(&app, cx, &sign_in, "alice@qrow.test");
+    provider.revoke("alice");
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            serde_json::json!({"connection_id":id,"sql":"SELECT 1"}),
+        )
+        .unwrap_err();
+    assert!(error.contains("Query failed"), "{error}");
+    assert_eq!(provider.authorization_grants(), 2);
+}

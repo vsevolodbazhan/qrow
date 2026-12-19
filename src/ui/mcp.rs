@@ -26,28 +26,50 @@ pub(super) struct Access {
     pub allowed: HashSet<Uuid>,
     pub error: bool,
     running: Vec<Running>,
+    waiting: Vec<WaitingSignIn>,
     stopping: Vec<Worker>,
     results: Vec<Preview>,
 }
 
-struct Running {
+struct Submission {
     client: Client,
     request: Value,
+    connection: Uuid,
+    sql: String,
+    started: Instant,
+}
+
+impl Submission {
+    fn deadline(&self) -> Instant {
+        self.started + query::TIMEOUT
+    }
+}
+
+struct Running {
+    job: Submission,
     worker: Worker,
     preview: Preview,
-    started: Instant,
-    deadline: Instant,
+    can_retry_sign_in: bool,
+}
+
+struct WaitingSignIn {
+    job: Submission,
+    sign_in: Uuid,
 }
 
 impl Running {
     fn poll(&mut self) -> Option<Result<(), &'static str>> {
-        if !self.client.connected() {
+        if !self.job.client.connected() {
             return Some(Err("Client disconnected."));
         }
-        if self.deadline <= Instant::now() {
+        if self.job.deadline() <= Instant::now() {
             return Some(Err("Query timed out."));
         }
         for event in self.worker.events.try_iter() {
+            // Once connected, SQL may have reached the server. Never replay it.
+            if matches!(event, Event::Connected) {
+                self.can_retry_sign_in = false;
+            }
             match self.preview.accept(event) {
                 Ok(false) => {}
                 Ok(true) => return Some(Ok(())),
@@ -72,6 +94,7 @@ impl Access {
         self.server = None;
         self.allowed.clear();
         self.results.clear();
+        self.waiting.clear();
         for query in std::mem::take(&mut self.running) {
             self.retire(query.worker);
         }
@@ -84,13 +107,30 @@ impl Access {
     }
 
     pub fn busy(&self) -> bool {
-        !self.running.is_empty()
+        !self.running.is_empty() || !self.waiting.is_empty()
     }
 
     pub fn busy_for(&self, connection: Uuid) -> bool {
+        self.running.iter().any(|q| q.job.connection == connection)
+            || self.waiting.iter().any(|w| w.job.connection == connection)
+    }
+
+    pub(super) fn waiting_sign_ins(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.waiting.iter().map(|w| w.sign_in)
+    }
+
+    fn active_count(&self) -> usize {
+        self.running.len() + self.waiting.len()
+    }
+
+    fn has_active_request(&self, client: Uuid, request: &Value) -> bool {
         self.running
             .iter()
-            .any(|q| q.preview.connection == connection)
+            .any(|q| q.job.client.id == client && &q.job.request == request)
+            || self
+                .waiting
+                .iter()
+                .any(|w| w.job.client.id == client && &w.job.request == request)
     }
 
     pub fn enabled(&self) -> bool {
@@ -103,13 +143,13 @@ impl Access {
         let args = ["mcp", self.endpoint.as_ref()?.to_str()?];
         if toml {
             Some(format!(
-                "[mcp_servers.Qrow]\ncommand = {}\nargs = {}\n",
+                "[mcp_servers.qrow]\ncommand = {}\nargs = {}\n",
                 json!(command),
                 json!(args)
             ))
         } else {
             serde_json::to_string_pretty(
-                &json!({"mcpServers":{"Qrow":{"command":command,"args":args}}}),
+                &json!({"mcpServers":{"qrow":{"command":command,"args":args}}}),
             )
             .ok()
         }
@@ -184,24 +224,119 @@ impl Qrow {
         for query in self
             .mcp
             .running
-            .extract_if(.., |q| q.preview.connection == id)
+            .extract_if(.., |q| q.job.connection == id)
             .collect::<Vec<_>>()
         {
             query
+                .job
                 .client
-                .send(protocol::reply(query.request, Err("Access revoked.")));
+                .send(protocol::reply(query.job.request, Err("Access revoked.")));
             self.mcp.retire(query.worker);
             self.mcp_activity(
                 id,
                 Severity::Info,
                 &format!(
                     "Query cancelled: access revoked ({})",
-                    format_duration(query.started.elapsed())
+                    format_duration(query.job.started.elapsed())
+                ),
+                cx,
+            );
+        }
+        for wait in self
+            .mcp
+            .waiting
+            .extract_if(.., |w| w.job.connection == id)
+            .collect::<Vec<_>>()
+        {
+            wait.job
+                .client
+                .send(protocol::reply(wait.job.request, Err("Access revoked.")));
+            self.mcp_activity(
+                id,
+                Severity::Info,
+                &format!(
+                    "Query cancelled: access revoked ({})",
+                    format_duration(wait.job.started.elapsed())
                 ),
                 cx,
             );
         }
         cx.notify();
+    }
+
+    /// Whether an active MCP query worker is currently using `sign_in`.
+    pub(super) fn mcp_sign_in_busy(&self, sign_in: Uuid) -> bool {
+        self.mcp.running.iter().any(|query| {
+            self.profiles.iter().any(|profile| {
+                profile.id == query.job.connection
+                    && profile.authentication.sign_in() == Some(sign_in)
+            })
+        })
+    }
+
+    /// Starts or fails MCP queries waiting on the OIDC browser sign-in `id`.
+    pub(super) fn finish_mcp_sign_in_waits(
+        &mut self,
+        id: Uuid,
+        ended: &Result<(), Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting: Vec<_> = self
+            .mcp
+            .waiting
+            .extract_if(.., |w| w.sign_in == id)
+            .collect();
+        for wait in waiting {
+            let job = wait.job;
+            let result = match ended {
+                _ if !job.client.connected() => Err("Client disconnected."),
+                _ if job.deadline() <= Instant::now() => Err("Sign-in timed out."),
+                _ if !self.mcp.allowed.contains(&job.connection) => Err("Access revoked."),
+                Err(Some(_)) => Err("Sign-in failed. Check the Sign-ins sidebar in Qrow."),
+                Err(None) => Err("Sign-in cancelled."),
+                Ok(()) => self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == job.connection && p.authentication.sign_in() == Some(id))
+                    .ok_or("Connection not available.")
+                    .and_then(|p| query::prepare(p.clone(), &job.sql)),
+            };
+            match result {
+                Ok(profile) => self.start_mcp_worker(job, profile, false),
+                Err(message) => {
+                    let severity = if matches!(ended, Err(None)) || !job.client.connected() {
+                        Severity::Info
+                    } else {
+                        Severity::Error
+                    };
+                    self.mcp_activity(
+                        job.connection,
+                        severity,
+                        &with_duration(message, job.started.elapsed()),
+                        cx,
+                    );
+                    job.client.send(protocol::reply(job.request, Err(message)));
+                }
+            }
+        }
+    }
+
+    fn start_mcp_worker(&mut self, job: Submission, profile: Profile, can_retry_sign_in: bool) {
+        let wake = self.wake.clone();
+        let worker = Worker::with_connector(
+            Arc::new(move || {
+                let _ = wake.try_send(());
+            }),
+            self.connector.clone(),
+            self.credential_provider(),
+        );
+        worker.run(profile, job.sql.clone());
+        self.mcp.running.push(Running {
+            worker,
+            preview: Preview::new(job.connection, job.client.id),
+            job,
+            can_retry_sign_in,
+        });
     }
 
     fn mcp_activity(&self, id: Uuid, severity: Severity, message: &str, cx: &mut Context<Self>) {
@@ -246,17 +381,38 @@ impl Qrow {
                 continue;
             }
             if request["method"] == "notifications/cancelled" {
-                if let Some(index) = self.mcp.running.iter().position(|q| {
-                    q.client.id == client.id && q.request == request["params"]["requestId"]
-                }) {
+                let target = &request["params"]["requestId"];
+                if let Some(index) = self
+                    .mcp
+                    .running
+                    .iter()
+                    .position(|q| q.job.client.id == client.id && &q.job.request == target)
+                {
                     let query = self.mcp.running.swap_remove(index);
                     self.mcp.retire(query.worker);
                     self.mcp_activity(
-                        query.preview.connection,
+                        query.job.connection,
                         Severity::Info,
                         &format!(
                             "Query cancelled ({})",
-                            format_duration(query.started.elapsed())
+                            format_duration(query.job.started.elapsed())
+                        ),
+                        cx,
+                    );
+                    cx.notify();
+                } else if let Some(index) = self
+                    .mcp
+                    .waiting
+                    .iter()
+                    .position(|w| w.job.client.id == client.id && &w.job.request == target)
+                {
+                    let wait = self.mcp.waiting.swap_remove(index);
+                    self.mcp_activity(
+                        wait.job.connection,
+                        Severity::Info,
+                        &format!(
+                            "Query cancelled ({})",
+                            format_duration(wait.job.started.elapsed())
                         ),
                         cx,
                     );
@@ -265,12 +421,7 @@ impl Qrow {
                 continue;
             }
             let id = request["id"].clone();
-            if self
-                .mcp
-                .running
-                .iter()
-                .any(|q| q.client.id == client.id && q.request == id)
-            {
+            if self.mcp.has_active_request(client.id, &id) {
                 client.send(protocol::error(id, -32600, "Duplicate request ID"));
                 continue;
             }
@@ -282,12 +433,62 @@ impl Qrow {
                 Err(message) => client.send(protocol::reply(id, Err(message))),
             }
         }
+        let now = Instant::now();
+        for wait in std::mem::take(&mut self.mcp.waiting) {
+            if !wait.job.client.connected() {
+                self.mcp_activity(
+                    wait.job.connection,
+                    Severity::Info,
+                    &format!(
+                        "Client disconnected ({})",
+                        format_duration(wait.job.started.elapsed())
+                    ),
+                    cx,
+                );
+                cx.notify();
+                continue;
+            }
+            if wait.job.deadline() <= now {
+                let message = "Sign-in timed out.";
+                self.mcp_activity(
+                    wait.job.connection,
+                    Severity::Error,
+                    &with_duration(message, wait.job.started.elapsed()),
+                    cx,
+                );
+                wait.job
+                    .client
+                    .send(protocol::reply(wait.job.request, Err(message)));
+                cx.notify();
+                continue;
+            }
+            self.mcp.waiting.push(wait);
+        }
         for mut query in std::mem::take(&mut self.mcp.running) {
             let Some(outcome) = query.poll() else {
                 self.mcp.running.push(query);
                 continue;
             };
-            let connection = query.preview.connection;
+            let connection = query.job.connection;
+            if outcome == Err(query::SIGN_IN_REQUIRED)
+                && query.can_retry_sign_in
+                && query.job.client.connected()
+                && self.mcp.allowed.contains(&connection)
+                && let Some(sign_in) = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == connection)
+                    .and_then(|p| p.authentication.sign_in())
+                && (self.sign_in_changing(sign_in) || self.sign_in_needs_browser(sign_in))
+            {
+                self.mcp.retire(query.worker);
+                self.mcp.waiting.push(WaitingSignIn {
+                    job: query.job,
+                    sign_in,
+                });
+                cx.notify();
+                continue;
+            }
             let reply = outcome.and_then(|()| query.preview.page(0));
             match &reply {
                 Ok(_) => {
@@ -297,7 +498,7 @@ impl Qrow {
                         &format_completed(
                             query.preview.row_count(),
                             query.preview.truncated(),
-                            query.started.elapsed(),
+                            query.job.started.elapsed(),
                         ),
                         cx,
                     );
@@ -310,18 +511,22 @@ impl Qrow {
                 Err(message) => self.mcp_activity(
                     connection,
                     Severity::Error,
-                    &with_duration(message, query.started.elapsed()),
+                    &with_duration(message, query.job.started.elapsed()),
                     cx,
                 ),
             }
             self.mcp.retire(query.worker);
-            query.client.send(protocol::reply(query.request, reply));
+            query
+                .job
+                .client
+                .send(protocol::reply(query.job.request, reply));
             cx.notify();
         }
         self.mcp
             .running
             .iter()
-            .map(|q| q.deadline)
+            .map(|q| q.job.deadline())
+            .chain(self.mcp.waiting.iter().map(|w| w.job.deadline()))
             .chain(self.mcp.results.iter().map(|p| p.expires))
             .min()
             .map(|t| t.saturating_duration_since(Instant::now()))
@@ -379,24 +584,9 @@ impl Qrow {
                         cx,
                     );
                 })?;
-                if self.mcp.running.len() >= MAX_RUNNING {
+                if self.mcp.active_count() >= MAX_RUNNING {
                     return Err("Too many active queries. Try again later.");
                 }
-                let wake = self.wake.clone();
-                let credentials = self.credential_provider();
-                let worker = Worker::with_connector(
-                    Arc::new(move || {
-                        let _ = wake.try_send(());
-                    }),
-                    self.connector.clone(),
-                    Arc::new(move |profile| {
-                        use crate::connector::Secret;
-                        Ok(match credentials(profile)? {
-                            Secret::External(source) => Secret::External(source.cached_only()),
-                            other => other,
-                        })
-                    }),
-                );
                 self.mcp_activity_with_sql(
                     id,
                     Severity::Info,
@@ -405,16 +595,20 @@ impl Qrow {
                     false,
                     cx,
                 );
-                worker.run(profile, query.sql);
-                let started = Instant::now();
-                self.mcp.running.push(Running {
-                    worker,
-                    preview: Preview::new(query.connection_id, client.id),
+                let job = Submission {
                     client: client.clone(),
                     request: request.clone(),
-                    started,
-                    deadline: started + query::TIMEOUT,
-                });
+                    connection: query.connection_id,
+                    sql: query.sql,
+                    started: Instant::now(),
+                };
+                if let Authentication::Oidc { sign_in } = profile.authentication
+                    && (self.sign_in_changing(sign_in) || self.sign_in_needs_browser(sign_in))
+                {
+                    self.mcp.waiting.push(WaitingSignIn { job, sign_in });
+                } else {
+                    self.start_mcp_worker(job, profile, true);
+                }
                 cx.notify();
                 Ok(None)
             }
@@ -489,19 +683,23 @@ fn with_duration(message: &str, duration: Duration) -> String {
 mod tests {
     use super::{
         Access, Arc, Client, DatabaseConnector, Duration, Instant, Preview, Profile, Running, Uuid,
-        Worker, format_completed, json, mpsc, query, truncate_utf8, with_duration,
+        Worker, format_completed, json, mpsc, truncate_utf8, with_duration,
     };
 
     fn running(worker: Worker) -> Running {
         let id = Uuid::new_v4();
         let started = Instant::now();
         Running {
-            client: Client::new(id, mpsc::sync_channel(1).0),
-            request: json!(1),
+            job: super::Submission {
+                client: Client::new(id, mpsc::sync_channel(1).0),
+                request: json!(1),
+                connection: Uuid::new_v4(),
+                sql: "SELECT 1".into(),
+                started,
+            },
             worker,
             preview: Preview::new(Uuid::new_v4(), id),
-            started,
-            deadline: started + query::TIMEOUT,
+            can_retry_sign_in: false,
         }
     }
 

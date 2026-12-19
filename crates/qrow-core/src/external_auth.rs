@@ -203,7 +203,6 @@ impl Service {
             shared: self.shared.clone(),
             browser: self.browser.clone(),
             control: Control::default(),
-            cached_only: false,
             timeout: self.timeout,
         }))
     }
@@ -273,7 +272,6 @@ impl Service {
 
 #[derive(Clone)]
 pub struct Source {
-    cached_only: bool,
     entry: Arc<Entry>,
     shared: Arc<Shared>,
     browser: Browser,
@@ -281,23 +279,6 @@ pub struct Source {
     timeout: Duration,
 }
 impl Source {
-    /// Use the existing sign-in without starting or joining a browser flow.
-    pub fn cached_only(mut self) -> Self {
-        self.cached_only = true;
-        self
-    }
-
-    pub(crate) fn require_interactive(&self) -> Result<()> {
-        if self.cached_only {
-            return Err(crate::oidc::SignInError::new(
-                crate::oidc::Failure::SignInRequired,
-                "Sign in to Trino first.",
-            )
-            .into());
-        }
-        Ok(())
-    }
-
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -310,17 +291,13 @@ impl Source {
             self.entry.valid.load(Ordering::SeqCst),
             "Connection settings changed; reconnect"
         );
-        let token = self
+        Ok(self
             .entry
             .state
             .lock_unpoisoned()
             .token
             .as_ref()
-            .map(|token| Zeroizing::new(token.as_str().to_owned()));
-        if token.is_none() {
-            self.require_interactive()?;
-        }
-        Ok(token)
+            .map(|token| Zeroizing::new(token.as_str().to_owned())))
     }
     pub fn reject(&self, token: Option<&str>) {
         let mut state = self.entry.state.lock_unpoisoned();

@@ -293,9 +293,10 @@ impl Qrow {
 
     /// Whether a session that uses the sign-in runs work now.
     pub(super) fn sign_in_busy(&self, id: Uuid) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.busy && tab.sign_in_wait.is_none() && self.uses_sign_in(tab.worker_profile, id)
-        })
+        self.mcp_sign_in_busy(id)
+            || self.tabs.iter().any(|tab| {
+                tab.busy && tab.sign_in_wait.is_none() && self.uses_sign_in(tab.worker_profile, id)
+            })
     }
 
     /// Releases the sessions of a sign-in after a sign-out or a change of
@@ -826,6 +827,7 @@ impl Qrow {
             .iter()
             .filter_map(|tab| tab.sign_in_wait.as_ref().map(|wait| wait.sign_in))
             .collect();
+        needed.extend(self.mcp.waiting_sign_ins());
         needed.extend(self.sign_in_ui.attempt_connections.keys().copied());
         needed.sort();
         needed.dedup();
@@ -862,6 +864,7 @@ impl Qrow {
         ended: Result<(), Option<String>>,
         cx: &mut Context<Self>,
     ) {
+        self.finish_mcp_sign_in_waits(id, &ended, cx);
         let waiting: Vec<usize> = (0..self.tabs.len())
             .filter(|&index| {
                 self.tabs[index]

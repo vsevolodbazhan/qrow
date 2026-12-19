@@ -6,9 +6,7 @@ with the built-in [assistant](assistant.md) off.
 
 ## Connect a client
 
-1. Open the workspace. If the connection uses a browser sign-in, sign in first.
-   For Trino external authentication, run a query in a tab to sign in.
-   If the token expires, sign in again in the tab. MCP cannot open a browser.
+1. Open the workspace.
 2. Open **Settings → MCP** and turn on **Enable MCP**.
 3. Turn on only the connections that the client can use.
 4. Under **Clients**, copy the configuration for your client. If you already
@@ -25,6 +23,19 @@ with the built-in [assistant](assistant.md) off.
 The configuration has the paths to the executable and the workspace's local
 socket information. It has no database password or token. Copy it again if
 you move the app or change workspaces. The demo cannot serve MCP requests.
+
+## Browser sign-in
+
+For OpenID Connect and Trino external authentication, a query can open
+your browser. Complete the sign-in there. The query waits and then runs
+automatically. You do not need to send it again. Qrow reuses valid tokens.
+Listing connections and reading cached metadata do not start a sign-in.
+
+Only complete a sign-in that you expect. Any local process under your OS
+account can request one for an enabled connection. If you cancel the query,
+it will not run after sign-in. A shared OpenID Connect sign-in can continue
+for other requests. You can cancel it in **Sign-ins**. If you change accounts,
+enable the affected connections again.
 
 ## Control access
 

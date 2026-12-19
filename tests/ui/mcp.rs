@@ -46,12 +46,21 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     let tools = client.request(&app, cx, "tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
-    assert!(
-        tools
-            .iter()
-            .all(|t| t["inputSchema"]["additionalProperties"] == false
-                && !t.to_string().contains("tab-edit"))
-    );
+    assert!(tools.iter().all(|t| {
+        t["inputSchema"]["additionalProperties"] == false
+            && t["annotations"]["readOnlyHint"] == true
+            && t["annotations"]["destructiveHint"] == false
+            && !t.to_string().contains("tab-edit")
+    }));
+    let run_query = tools.iter().find(|t| t["name"] == "run_query").unwrap();
+    assert_eq!(run_query["annotations"]["openWorldHint"], true);
+    assert_eq!(run_query["annotations"]["idempotentHint"], false);
+    let list_connections = tools
+        .iter()
+        .find(|t| t["name"] == "list_connections")
+        .unwrap();
+    assert_eq!(list_connections["annotations"]["openWorldHint"], false);
+    assert_eq!(list_connections["annotations"]["idempotentHint"], true);
     let listed = client
         .tool(&app, cx, "list_connections", json!({}))
         .unwrap();
@@ -128,7 +137,7 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     app.click(cx, "mcp-claude");
     let config: serde_json::Value =
         serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
-    let endpoint = std::path::Path::new(config["mcpServers"]["Qrow"]["args"][1].as_str().unwrap());
+    let endpoint = std::path::Path::new(config["mcpServers"]["qrow"]["args"][1].as_str().unwrap());
     assert!(endpoint.exists());
     app.press(cx, "escape");
     app.dispatch(cx, qrow::ui::NewWorkspace);
@@ -258,7 +267,7 @@ fn mcp_keeps_both_clients_connected_during_a_burst(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn mcp_trino_external_requires_an_existing_sign_in(cx: &mut TestAppContext) {
+fn mcp_trino_external_signs_in_reuses_and_renews(cx: &mut TestAppContext) {
     use crate::support::{SignIns, trino_protocol::trust};
     use qrow::model::{Authentication, SavedTab};
     use std::sync::{
@@ -282,10 +291,18 @@ fn mcp_trino_external_requires_an_existing_sign_in(cx: &mut TestAppContext) {
                 headers: String::new(),
             },
             done(),
-            done(), // interactive tab
+            done(), // initial MCP sign-in
             done(),
-            done(),      // MCP reuses token
-            challenge(), // MCP must not retry with browser
+            done(), // MCP reuses token
+            challenge(),
+            Reply::page(json!({"token":"replacement"})),
+            Reply {
+                status: 204,
+                body: String::new(),
+                headers: String::new(),
+            },
+            done(),
+            done(),
         ],
     );
     server.profile.authentication = Authentication::TrinoExternal;
@@ -312,26 +329,25 @@ fn mcp_trino_external_requires_an_existing_sign_in(cx: &mut TestAppContext) {
     );
     let mut client = Client::enable(&app, cx, id);
     let args = json!({"connection_id":id,"sql":"SELECT 1"});
-    let required = "Sign in to this connection in Qrow first.";
-    assert_eq!(
+    assert!(
         client
-            .tool(&app, cx, "run_query", args.clone())
-            .unwrap_err(),
-        required
+            .tool(
+                &app,
+                cx,
+                "run_query",
+                json!({"connection_id":id,"sql":"DELETE FROM t"})
+            )
+            .is_err()
     );
     assert_eq!(opens.load(Ordering::SeqCst), 0);
     assert!(server.requests().is_empty());
-    app.click(cx, "run");
-    app.wait_status(cx, "Complete");
-    assert_eq!(
-        client.tool(&app, cx, "run_query", args.clone()).unwrap()["rows"],
-        json!([["1"]])
-    );
-    assert_eq!(
-        client.tool(&app, cx, "run_query", args).unwrap_err(),
-        required
-    );
-    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    for expected in [1, 1, 2] {
+        assert_eq!(
+            client.tool(&app, cx, "run_query", args.clone()).unwrap()["rows"],
+            json!([["1"]])
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), expected);
+    }
 }
 
 #[gpui_kit::test]
