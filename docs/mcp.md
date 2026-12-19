@@ -18,8 +18,9 @@ with the built-in [assistant](assistant.md) off.
 
 The prompt has the path to the executable and the argument `mcp`. If Qrow
 runs with `QROW_DATA_DIR`, the prompt also names the endpoint file in that
-directory. The prompt has no database password or token. The same setup works in all workspaces. Copy the
-prompt again if you move the app. The demo cannot serve MCP requests.
+directory. The prompt has no database password or token. The same setup
+works in all workspaces. Copy the prompt again if you move the app. The demo
+cannot serve MCP requests.
 
 Configurations from Qrow 0.8.0 also name a workspace file. If that file is
 missing, `qrow mcp` uses the current workspace.
@@ -94,9 +95,10 @@ change workspaces.
 
 ## Tools and limits
 
-The client starts `qrow mcp` with the path from the configuration. This
-process forwards [stdio messages](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-through a local socket to the running app. It does not open the workspace
+The client starts `qrow mcp`. This process reads `mcp.json` in the local
+data directory to find the socket of the running app. It forwards
+[stdio messages](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+through that socket. It does not open the workspace
 or read the credential store.
 
 | Tool | Use |
