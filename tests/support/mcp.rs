@@ -103,13 +103,19 @@ impl Client {
         assert_eq!(server_info["name"], "qrow");
         assert_eq!(server_info["title"], "Qrow");
         assert_eq!(server_info["websiteUrl"], "https://qrow.dev");
-        assert_eq!(server_info["icons"][0]["mimeType"], "image/png");
-        assert_eq!(server_info["icons"][0]["sizes"], json!(["256x256"]));
-        assert!(
-            server_info["icons"][0]["src"]
-                .as_str()
-                .is_some_and(|src| src.starts_with("data:image/png;base64,"))
-        );
+        let icons = server_info["icons"].as_array().unwrap();
+        assert_eq!(icons[0]["sizes"], json!(["64x64"]));
+        assert_eq!(icons[1]["sizes"], json!(["256x256"]));
+        for icon in icons {
+            assert_eq!(icon["mimeType"], "image/png");
+            assert!(
+                icon["src"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("data:image/png;base64,"))
+            );
+        }
+        // Some clients drop a first inline icon larger than 24 KiB.
+        assert!(icons[0]["src"].as_str().unwrap().len() <= 32 * 1024);
         client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         client
     }
