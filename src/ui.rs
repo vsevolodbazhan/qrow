@@ -2827,6 +2827,7 @@ impl Qrow {
                 let had_profiles = !self.profiles.is_empty();
                 let previous = self.profiles.iter().find(|p| p.id == id).cloned();
                 let action = profile_save_action(previous.as_ref(), &profile, password_changed);
+                let had_mcp_access = self.mcp.allowed.contains(&id);
                 self.revoke_mcp(id, cx);
                 if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == id) {
                     *existing = profile.clone();
@@ -2929,6 +2930,17 @@ impl Qrow {
                 }
                 self.form = None;
                 window.close_dialog(cx);
+                if had_mcp_access {
+                    window.push_notification(
+                        toast::notice(
+                            toast::NotificationType::Info,
+                            "mcp-access-removed",
+                            format!("MCP access turned off for {}", profile.name),
+                            Some("Restore access in Settings → MCP.".into()),
+                        ),
+                        cx,
+                    );
+                }
                 self.dirty = Some(Instant::now());
             }
             Err(error) => {
