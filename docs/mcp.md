@@ -66,7 +66,9 @@ or read the credential store.
 Qrow accepts up to eight clients and four concurrent queries. After two
 minutes, or if the client cancels or disconnects, Qrow requests cancellation.
 The database can take longer to stop. [Activity](activity.md) shows query
-events under **MCP**. It does not include the SQL or result rows.
+events under **MCP**, with the submitted or blocked SQL, the row count, and the
+duration. It does not include result rows. You can copy an MCP query from
+Activity or open it in a new tab.
 
 If the request queue is full, the client waits for space. If a query worker
 stops unexpectedly, the client receives an error. When you quit or change

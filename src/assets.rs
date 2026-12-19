@@ -79,6 +79,7 @@ gpui_kit::assets::icon_assets!(
         ChartLine,
         ChartScatter,
         ChartBar,
+        ExternalLink,
     ]
 );
 
@@ -249,6 +250,7 @@ mod tests {
             IconName::ChartLine,
             IconName::ChartScatter,
             IconName::ChartBar,
+            IconName::ExternalLink,
         ] {
             let path = icon.path();
             let bytes = Assets

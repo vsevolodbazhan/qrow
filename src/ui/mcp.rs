@@ -32,6 +32,7 @@ struct Running {
     request: Value,
     worker: Worker,
     preview: Preview,
+    started: Instant,
     deadline: Instant,
 }
 
@@ -181,7 +182,15 @@ impl Qrow {
                 .client
                 .send(protocol::reply(query.request, Err("Access revoked.")));
             self.mcp.retire(query.worker);
-            self.mcp_activity(id, Severity::Info, "Query cancelled. Access revoked.", cx);
+            self.mcp_activity(
+                id,
+                Severity::Info,
+                &format!(
+                    "Query cancelled: access revoked ({})",
+                    format_duration(query.started.elapsed())
+                ),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -192,6 +201,21 @@ impl Qrow {
             ActivityEntry::new(severity, format!("MCP: {message}")).with_source("MCP"),
             cx,
         );
+    }
+
+    fn mcp_activity_with_sql(
+        &self,
+        id: Uuid,
+        severity: Severity,
+        message: &str,
+        sql: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut entry = ActivityEntry::new(severity, format!("MCP: {message}")).with_source("MCP");
+        if sql.len() <= query::MAX_SQL && !sql.contains('\0') {
+            entry = entry.with_sql(sql);
+        }
+        self.record_activity(id, entry, cx);
     }
 
     pub(super) fn tick_mcp(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
@@ -215,7 +239,10 @@ impl Qrow {
                     self.mcp_activity(
                         query.preview.connection,
                         Severity::Info,
-                        "Query cancelled.",
+                        &format!(
+                            "Query cancelled ({})",
+                            format_duration(query.started.elapsed())
+                        ),
                         cx,
                     );
                 }
@@ -248,14 +275,28 @@ impl Qrow {
             let reply = outcome.and_then(|()| query.preview.page(0));
             match &reply {
                 Ok(_) => {
-                    self.mcp_activity(connection, Severity::Info, "Query completed.", cx);
+                    self.mcp_activity(
+                        connection,
+                        Severity::Info,
+                        &format_completed(
+                            query.preview.row_count(),
+                            query.preview.truncated(),
+                            query.started.elapsed(),
+                        ),
+                        cx,
+                    );
                     if self.mcp.results.len() >= MAX_RESULTS {
                         self.mcp.results.remove(0);
                     }
                     query.preview.expires = Instant::now() + query::RETENTION;
                     self.mcp.results.push(query.preview);
                 }
-                Err(message) => self.mcp_activity(connection, Severity::Error, message, cx),
+                Err(message) => self.mcp_activity(
+                    connection,
+                    Severity::Error,
+                    &with_duration(message, query.started.elapsed()),
+                    cx,
+                ),
             }
             self.mcp.retire(query.worker);
             query.client.send(protocol::reply(query.request, reply));
@@ -312,10 +353,11 @@ impl Qrow {
             "run_query" => {
                 let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
                 let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
-                    self.mcp_activity(
+                    self.mcp_activity_with_sql(
                         id,
                         Severity::Info,
-                        "Blocked a query by the read-only rule.",
+                        "Blocked a query by the read-only rule",
+                        &query.sql,
                         cx,
                     );
                 })?;
@@ -337,14 +379,16 @@ impl Qrow {
                         })
                     }),
                 );
-                self.mcp_activity(id, Severity::Info, "Submitted a query.", cx);
+                self.mcp_activity_with_sql(id, Severity::Info, "Submitted query", &query.sql, cx);
                 worker.run(profile, query.sql);
+                let started = Instant::now();
                 self.mcp.running.push(Running {
                     worker,
                     preview: Preview::new(query.connection_id, client.id),
                     client: client.clone(),
                     request: request.clone(),
-                    deadline: Instant::now() + query::TIMEOUT,
+                    started,
+                    deadline: started + query::TIMEOUT,
                 });
                 Ok(None)
             }
@@ -382,22 +426,73 @@ impl Qrow {
     }
 }
 
+fn format_duration(duration: Duration) -> String {
+    format!("{:.2} s", duration.as_secs_f64())
+}
+
+fn format_completed(rows: usize, truncated: bool, duration: Duration) -> String {
+    let count = crate::logs::group_digits(rows);
+    let rows = match (rows, truncated) {
+        (_, true) => format!("{count}+ rows"),
+        (1, false) => "1 row".to_owned(),
+        (_, false) => format!("{count} rows"),
+    };
+    format!("Query completed: {rows} ({})", format_duration(duration))
+}
+
+fn with_duration(message: &str, duration: Duration) -> String {
+    let duration = format_duration(duration);
+    match message.strip_suffix('.') {
+        Some(body) if !body.contains(". ") => format!("{body} ({duration})"),
+        _ => format!("{message} ({duration})"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Access, Arc, Client, DatabaseConnector, Duration, Instant, Preview, Profile, Running, Uuid,
-        Worker, json, mpsc, query,
+        Worker, format_completed, json, mpsc, query, with_duration,
     };
 
     fn running(worker: Worker) -> Running {
         let id = Uuid::new_v4();
+        let started = Instant::now();
         Running {
             client: Client::new(id, mpsc::sync_channel(1).0),
             request: json!(1),
             worker,
             preview: Preview::new(Uuid::new_v4(), id),
-            deadline: Instant::now() + query::TIMEOUT,
+            started,
+            deadline: started + query::TIMEOUT,
         }
+    }
+
+    #[test]
+    fn formats_mcp_completion_and_error_outcomes() {
+        assert_eq!(
+            format_completed(0, false, Duration::from_millis(50)),
+            "Query completed: 0 rows (0.05 s)"
+        );
+        assert_eq!(
+            format_completed(1, false, Duration::from_millis(210)),
+            "Query completed: 1 row (0.21 s)"
+        );
+        assert_eq!(
+            format_completed(1000, true, Duration::from_millis(1420)),
+            "Query completed: 1,000+ rows (1.42 s)"
+        );
+        assert_eq!(
+            with_duration("Query timed out.", Duration::from_secs(120)),
+            "Query timed out (120.00 s)"
+        );
+        assert_eq!(
+            with_duration(
+                "Query failed. Check the connection and SQL in Qrow.",
+                Duration::from_millis(450),
+            ),
+            "Query failed. Check the connection and SQL in Qrow. (0.45 s)"
+        );
     }
 
     #[test]

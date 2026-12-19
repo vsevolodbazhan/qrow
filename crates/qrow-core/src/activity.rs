@@ -33,6 +33,8 @@ pub struct ActivityEntry {
     pub timestamp: SystemTime,
     pub severity: Severity,
     pub text: String,
+    /// Optional SQL payload for entries without a query tab (for example MCP).
+    sql: Option<String>,
     /// The query tab that the entry is about, if any.
     pub tab: Option<Uuid>,
     /// What the entry is about, for its source column: the title of the tab
@@ -52,6 +54,7 @@ impl ActivityEntry {
             timestamp: SystemTime::now(),
             severity,
             text: text.into(),
+            sql: None,
             tab: None,
             title: None,
             counts: severity == Severity::Error,
@@ -67,6 +70,23 @@ impl ActivityEntry {
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.title = Some(source.into());
         self
+    }
+
+    /// Attach a SQL statement to inspect, copy, or open in a new tab.
+    pub fn with_sql(mut self, sql: impl Into<String>) -> Self {
+        let sql = sql.into();
+        if !sql.trim().is_empty() {
+            self.sql = Some(sql);
+        }
+        self
+    }
+
+    pub fn sql(&self) -> Option<&str> {
+        self.sql.as_deref()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.text.len() + self.sql.as_deref().map_or(0, str::len)
     }
 
     /// The text without the tab title.
@@ -97,6 +117,7 @@ pub fn from_refresh(event: LogEvent) -> ActivityEntry {
         severity: event.severity,
         counts: event.severity == Severity::Error && event.kind == LogKind::SchemaRefreshFinished,
         text: event.text,
+        sql: None,
         tab: None,
         title: Some("Schemas".into()),
         id: 0,
@@ -132,6 +153,7 @@ pub fn from_tab(event: &LogEvent, tab: Uuid, title: &str) -> Option<ActivityEntr
         timestamp: event.timestamp,
         severity: event.severity,
         text: format!("{title}: {text}"),
+        sql: None,
         tab: Some(tab),
         title: Some(title.to_owned()),
         counts: false,
@@ -197,7 +219,7 @@ impl ActivityLog {
             self.unseen_errors += 1;
             self.newest_unseen = Some(sequence);
         }
-        self.text_bytes += entry.text.len();
+        self.text_bytes += entry.byte_len();
         self.entries.push_back(entry);
         if self.entries.len() <= MAX_ENTRIES && self.text_bytes <= MAX_TEXT_BYTES {
             return 0;
@@ -208,7 +230,7 @@ impl ActivityLog {
         // The newest entry stays, also when it is larger than the limit.
         while self.entries.len() > 1 && (self.entries.len() > entries || self.text_bytes > bytes) {
             let old = self.entries.pop_front().unwrap();
-            self.text_bytes -= old.text.len();
+            self.text_bytes -= old.byte_len();
             removed += 1;
         }
         self.trimmed = true;
@@ -427,5 +449,21 @@ mod tests {
         );
         assert_eq!(from_tab(&fetch, tab, "Query 2"), None);
         assert!(tab_event(fetch).is_some());
+    }
+
+    #[test]
+    fn attached_sql_counts_toward_log_size_and_skips_blank_text() {
+        let blank = ActivityEntry::new(Severity::Info, "MCP: Blocked").with_sql("   \n\t ");
+        assert_eq!(blank.sql(), None);
+
+        let mut log = ActivityLog::default();
+        log.record(ActivityEntry::new(Severity::Info, "old"), 1);
+        let huge_sql = "SELECT ".to_owned() + &"a".repeat(MAX_TEXT_BYTES);
+        let entry = ActivityEntry::new(Severity::Info, "MCP: Submitted query").with_sql(huge_sql);
+        let expected_bytes = entry.text.len() + entry.sql().unwrap().len();
+        assert_eq!(log.record(entry, 2), 1);
+        assert!(log.trimmed());
+        assert_eq!(log.entries().len(), 1);
+        assert_eq!(log.text_bytes(), expected_bytes);
     }
 }

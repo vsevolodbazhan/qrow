@@ -5,7 +5,7 @@ use crate::{
     model::{Column, Row},
 };
 
-const MAX_SQL: usize = 64 * 1024;
+pub(super) const MAX_SQL: usize = 64 * 1024;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const RETENTION: Duration = Duration::from_secs(300);
@@ -49,6 +49,14 @@ impl Preview {
             bytes: 0,
             truncated: false,
         }
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(super) fn truncated(&self) -> bool {
+        self.truncated
     }
 
     pub(super) fn accept(&mut self, event: Event) -> Result<bool, &'static str> {

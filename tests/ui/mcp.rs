@@ -184,7 +184,7 @@ fn cancellation_stops_a_stalled_mcp_session(cx: &mut TestAppContext) {
     app.wait_until(cx, "cancelled transport", Duration::from_secs(5), |_, _| {
         matches!(stream.read(&mut [0; 2048]), Ok(0))
     });
-    assert!(app.activity(cx, id).contains("MCP: Query cancelled."));
+    assert!(app.activity(cx, id).contains("MCP: Query cancelled ("));
 }
 
 #[gpui_kit::test]
@@ -302,4 +302,190 @@ fn mcp_trino_external_requires_an_existing_sign_in(cx: &mut TestAppContext) {
         required
     );
     assert_eq!(opens.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestAppContext) {
+    use crate::support::{connection_row, elements};
+    use gpui_kit::{Bounds, ElementId, Pixels, Window, px};
+
+    let bounds_of_id = |window: &Window, id: ElementId| -> Bounds<Pixels> {
+        elements(window)
+            .into_iter()
+            .find(|element| element.path().last() == Some(&id))
+            .unwrap_or_else(|| panic!("missing element {id:?}"))
+            .bounds()
+    };
+
+    let server = Server::new(
+        false,
+        vec![
+            done(),
+            Reply::page(json!({
+                "id": "q1",
+                "columns": [{"name": "n", "type": "integer"}],
+                "data": (0..101).map(|n| [n]).collect::<Vec<_>>(),
+                "stats": {"state": "FINISHED"}
+            })),
+        ],
+    );
+    let profile = server.profile.clone();
+    let id = profile.id;
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(id, "").unwrap();
+    let app = TestApp::launch_with(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+        credentials,
+    );
+    let mut client = Client::enable(&app, cx, id);
+
+    let blocked_sql = "DELETE FROM orders WHERE id = 1";
+    assert!(
+        client
+            .tool(
+                &app,
+                cx,
+                "run_query",
+                json!({"connection_id": id, "sql": blocked_sql}),
+            )
+            .is_err()
+    );
+    // An oversized or NUL-containing rejected statement must not attach SQL to Activity.
+    assert!(
+        client
+            .tool(
+                &app,
+                cx,
+                "run_query",
+                json!({"connection_id": id, "sql": "SELECT \0secret"}),
+            )
+            .is_err()
+    );
+
+    let long_sql = format!(
+        "SELECT '{}' AS value\n-- line 2\n-- line 3\n-- line 4\n-- line 5\n-- line 6",
+        "長い列名".repeat(40)
+    );
+    let reply = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id": id, "sql": long_sql}),
+        )
+        .unwrap();
+    assert_eq!(reply["downloaded_rows"], 101);
+
+    app.context_menu(cx, connection_row(id));
+    app.choose(cx, "popup-menu", "Show activity");
+    app.wait_for(cx, "activity");
+
+    let copied_all = app.copy_activity(cx);
+    assert!(copied_all.contains("MCP: Blocked a query by the read-only rule\nDELETE FROM orders"));
+    assert!(!copied_all.contains("secret"));
+    assert!(copied_all.contains("MCP: Submitted query\nSELECT '"));
+    assert!(copied_all.contains("MCP: Query completed: 101 rows ("));
+
+    // Find the entry ID of the submitted long query by its expand button.
+    let submitted_id = app.update(cx, |window, _| {
+        let all = elements(window);
+        (1_u64..32)
+            .find(|&n| {
+                let target: ElementId = ("activity-expand", n).into();
+                all.iter()
+                    .any(|element| element.path().last() == Some(&target))
+            })
+            .expect("expand button on long MCP query")
+    });
+
+    let check_bounds = |app: &TestApp, cx: &mut TestAppContext| {
+        app.update(cx, |window, _| {
+            let entry_id: ElementId = ("activity-entry", submitted_id).into();
+            let entry = bounds_of_id(window, entry_id.clone());
+            let all = elements(window);
+            let block = all
+                .iter()
+                .find(|element| {
+                    element.path().contains(&entry_id)
+                        && element.path().last() == Some(&"sql".into())
+                })
+                .expect("sql block")
+                .bounds();
+            let text = all
+                .iter()
+                .find(|element| {
+                    element.path().contains(&entry_id)
+                        && element.path().last() == Some(&"sql-text".into())
+                })
+                .expect("sql-text")
+                .bounds();
+            let copy = bounds_of_id(window, ("activity-copy-query", submitted_id).into());
+            let open = bounds_of_id(window, ("activity-open-tab", submitted_id).into());
+            let expand = bounds_of_id(window, ("activity-expand", submitted_id).into());
+            assert!(copy.left() >= block.left() && expand.right() <= block.right());
+            assert!(copy.top() >= block.top() && copy.bottom() <= block.bottom());
+            assert!(copy.right() <= open.left() && open.right() <= expand.left());
+            assert!(
+                text.right() <= copy.left(),
+                "SQL must leave a separate button lane"
+            );
+            assert!(
+                block.right() <= entry.right() && entry.right() <= window.viewport_size().width
+            );
+        });
+    };
+
+    for width in [1280., 900.] {
+        cx.simulate_window_resize(app.window, gpui_kit::size(px(width), px(820.)));
+        app.settle(cx);
+        check_bounds(&app, cx);
+
+        app.click(cx, ("activity-copy-query", submitted_id));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(long_sql.clone())
+        );
+
+        let collapsed_height = app.update(cx, |window, _| {
+            bounds_of_id(window, ("activity-entry", submitted_id).into())
+                .size
+                .height
+        });
+        app.click(cx, ("activity-expand", submitted_id));
+        app.settle(cx);
+        let expanded_height = app.update(cx, |window, _| {
+            bounds_of_id(window, ("activity-entry", submitted_id).into())
+                .size
+                .height
+        });
+        assert!(
+            expanded_height > collapsed_height,
+            "expanding long SQL must grow the row: {collapsed_height:?} -> {expanded_height:?}"
+        );
+        check_bounds(&app, cx);
+
+        app.click(cx, ("activity-expand", submitted_id));
+        app.settle(cx);
+    }
+
+    let tabs_before = app.saved().tabs.len();
+    app.click(cx, ("activity-open-tab", submitted_id));
+    app.wait_gone(cx, "activity");
+    app.wait_until(
+        cx,
+        "new tab saved with MCP SQL",
+        std::time::Duration::from_secs(5),
+        |_, _| {
+            let saved = app.saved();
+            saved.tabs.len() == tabs_before + 1
+                && saved
+                    .tabs
+                    .last()
+                    .is_some_and(|tab| tab.profile == Some(id) && tab.sql == long_sql)
+        },
+    );
 }

@@ -54,14 +54,21 @@ Each entry is a row with lanes, like an entry in the
 | Keep-alive | The tab, the outcome, and the duration. A failed keep-alive tells that it closed the session. |
 | Session | Opened, closed, and idle disconnect, for each tab of the connection. |
 | Query | The tab submitted a query, then the query finished, failed, or was cancelled. |
-| [MCP](mcp.md) | A local client submitted a query, then it finished, failed, or was cancelled. Blocked statements also appear. |
+| [MCP](mcp.md) | A local client submitted a query with its SQL, then it finished with its row count and duration, failed, or was cancelled. Blocked statements also appear with their SQL. |
 | Updates | In the **Qrow** log: the result of each check, the download, and the installation. A failed automatic check is not an error, so a computer that is offline does not show an unread error every hour. A failed manual check, download, or installation is an error. |
 
-Activity does not show SQL text or query errors. Point to the entry of a tab,
-or move the keyboard focus to it, to show the **Show tab** arrow. Click it to
-see the tab of the query and its Logs, which have the details. An entry of a
-closed tab stays, without **Show tab**. The copied text of an entry of a tab
-starts with the tab name, for example `Query 3: Submitted a query`.
+Activity does not show SQL text or query errors for query tabs. Point to the
+entry of a tab, or move the keyboard focus to it, to show the **Show tab**
+arrow. Click it to see the tab of the query and its Logs, which have the
+details. An entry of a closed tab stays, without **Show tab**. The copied text
+of an entry of a tab starts with the tab name, for example `Query 3: Submitted
+a query`.
+
+Entries for [MCP](mcp.md) queries have no tab, so Activity shows their SQL in a
+code block with **Copy query** and **Open in new tab**. A query longer than
+five lines starts collapsed with **Expand query** and **Collapse query**.
+**Open in new tab** closes Activity and opens the SQL in a new tab of that
+connection. **Copy all activity** includes the SQL of MCP entries.
 
 A refresh of shared metadata goes to the Activity of the connection that ran it.
 

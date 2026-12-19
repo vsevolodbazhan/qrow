@@ -3127,6 +3127,17 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.add_tab_with_sql(profile, String::new(), window, cx)
+    }
+
+    /// Adds a new tab on `profile` populated with `sql`.
+    fn add_tab_with_sql(
+        &mut self,
+        profile: Option<Uuid>,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let number = self
             .tabs
             .iter()
@@ -3140,7 +3151,9 @@ impl Qrow {
             .max()
             .unwrap_or(0)
             + 1;
-        let tab = self.make_tab(SavedTab::new(number, profile), window, cx);
+        let mut saved = SavedTab::new(number, profile);
+        saved.sql = sql;
+        let tab = self.make_tab(saved, window, cx);
         self.tabs.push(tab);
         self.tabs.len() - 1
     }
