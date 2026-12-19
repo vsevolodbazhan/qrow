@@ -48,6 +48,21 @@ to this session. Use a database account with read-only permissions. SQL
 checks cannot detect all functions with side effects. A query can still
 read sensitive data or use substantial server resources.
 
+## Review queries in Activity
+
+Open [Activity](activity.md) (**⇧⌘U** or the **Activity** button in the status
+bar) and select the connection to see the queries that MCP clients ran. Entries
+appear under **MCP** with:
+
+- The submitted SQL, with **Copy query** and **Open query in new tab**.
+- Blocked read-only statements (up to 4 KiB), with **Copy query**.
+- The outcome, row count, and duration, without result rows.
+
+While an MCP query runs, the connection and the **Activity** button show the
+blue **In use** dot. A failed MCP query shows a red unread-error dot until you
+open Activity. Activity stays in memory only and clears when you quit Qrow or
+change workspaces.
+
 ## Tools and limits
 
 The client starts `qrow mcp` with the path from the configuration. This
@@ -65,10 +80,9 @@ or read the credential store.
 
 Qrow accepts up to eight clients and four concurrent queries. After two
 minutes, or if the client cancels or disconnects, Qrow requests cancellation.
-The database can take longer to stop. [Activity](activity.md) shows query
-events under **MCP**, with the submitted or blocked SQL, the row count, and the
-duration. It does not include result rows. You can copy an MCP query from
-Activity or open it in a new tab.
+The database can take longer to stop. See [Review queries in
+Activity](#review-queries-in-activity) to inspect the SQL, row count, and
+duration of MCP queries.
 
 If the request queue is full, the client waits for space. If a query worker
 stops unexpectedly, the client receives an error. When you quit or change
