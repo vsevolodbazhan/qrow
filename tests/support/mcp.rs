@@ -75,6 +75,11 @@ impl Client {
         };
         let init = client.request(app,cx,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains("list_connections") && text.contains("run_query"))
+        );
         let server_info = &init["result"]["serverInfo"];
         assert_eq!(server_info["name"], "qrow");
         assert_eq!(server_info["title"], "Qrow");

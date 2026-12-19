@@ -46,12 +46,21 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     let tools = client.request(&app, cx, "tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
-    assert!(
-        tools
-            .iter()
-            .all(|t| t["inputSchema"]["additionalProperties"] == false
-                && !t.to_string().contains("tab-edit"))
-    );
+    assert!(tools.iter().all(|t| {
+        t["inputSchema"]["additionalProperties"] == false
+            && t["annotations"]["readOnlyHint"] == true
+            && t["annotations"]["destructiveHint"] == false
+            && !t.to_string().contains("tab-edit")
+    }));
+    let run_query = tools.iter().find(|t| t["name"] == "run_query").unwrap();
+    assert_eq!(run_query["annotations"]["openWorldHint"], true);
+    assert_eq!(run_query["annotations"]["idempotentHint"], false);
+    let list_connections = tools
+        .iter()
+        .find(|t| t["name"] == "list_connections")
+        .unwrap();
+    assert_eq!(list_connections["annotations"]["openWorldHint"], false);
+    assert_eq!(list_connections["annotations"]["idempotentHint"], true);
     let listed = client
         .tool(&app, cx, "list_connections", json!({}))
         .unwrap();
