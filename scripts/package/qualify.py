@@ -142,6 +142,26 @@ def windows_has_visible_window(pid):
     return bool(found)
 
 
+SMOKE_TIMEOUT = 60
+SMOKE_PROBE_TIMEOUT = 20
+
+
+def _window_visible(system, pid, observer, timeout):
+    """Check whether the packaged process has a visible native window.
+    Returns None when an external observer process times out so the caller can retry within its deadline."""
+    if system == "windows":
+        return windows_has_visible_window(pid)
+    command = (["xdotool", "search", "--onlyvisible", "--pid", str(pid)]
+               if system == "linux" else [observer, str(pid)])
+    try:
+        window = subprocess.run(command, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    if system == "linux":
+        return window.returncode == 0 and bool(window.stdout.strip())
+    return window.returncode == 0
+
+
 def smoke(executable, system, evidence):
     """Wait for a native window, without a blocking read on application output."""
     with tempfile.TemporaryDirectory(prefix="qrow-package-smoke-") as workspace:
@@ -159,22 +179,24 @@ def smoke(executable, system, evidence):
         with evidence.open("wb") as log:
             process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, **spawn_options())
             try:
-                deadline = time.monotonic() + 60
-                while time.monotonic() < deadline:
+                deadline = time.monotonic() + SMOKE_TIMEOUT
+                probe_timed_out = False
+                while (now := time.monotonic()) < deadline:
                     if process.poll() is not None:
                         raise RuntimeError(f"Packaged application exited before readiness: {process.returncode}")
-                    if system == "linux":
-                        window = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(process.pid)],
-                                                capture_output=True, timeout=5)
-                        ready = window.returncode == 0 and bool(window.stdout.strip())
-                    elif system == "windows":
-                        ready = windows_has_visible_window(process.pid)
-                    else:
-                        window = subprocess.run([observer, str(process.pid)], capture_output=True, timeout=5)
-                        ready = window.returncode == 0
-                    if ready:
+                    probe_timeout = min(SMOKE_PROBE_TIMEOUT, max(1.0, deadline - now))
+                    ready = _window_visible(system, process.pid, observer, probe_timeout)
+                    if ready is True:
                         return
+                    if ready is None:
+                        probe_timed_out = True
+                        continue
+                    probe_timed_out = False
                     time.sleep(0.1)
+                if process.poll() is not None:
+                    raise RuntimeError(f"Packaged application exited before readiness: {process.returncode}")
+                if probe_timed_out:
+                    raise TimeoutError("Packaged application did not open a native window (window observer timed out)")
                 raise TimeoutError("Packaged application did not open a native window")
             finally:
                 stop_tree(process)
