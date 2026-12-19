@@ -789,7 +789,7 @@ impl Qrow {
         if self.assistant_working() {
             active.push("an assistant turn");
         }
-        if self.tabs.iter().any(|tab| tab.busy) {
+        if self.mcp.busy() || self.tabs.iter().any(|tab| tab.busy) {
             active.push("a query");
         }
         if self.sign_ins_working() {
@@ -1100,6 +1100,7 @@ impl Qrow {
         if let Some(store) = self.assistant_state.store.take() {
             let _ = store.flush(Duration::from_secs(2));
         }
+        self.mcp = mcp::Access::default();
         self.assistant_state.shutdown();
         for tab in &self.tabs {
             if let Some(worker) = &tab.worker {
@@ -1150,6 +1151,7 @@ impl Qrow {
         self.saver = Some(new_saver);
         self.dirty = None;
         self.apply_workspace_layout(workspace.layout, window);
+        self.mcp = mcp::Access::new(local_dir.as_deref());
         self.profiles = workspace.profiles;
         self.shared_catalogs = workspace.shared_catalogs;
         self.sign_ins = workspace.sign_ins;

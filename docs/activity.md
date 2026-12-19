@@ -40,7 +40,7 @@ Each entry is a row with lanes, like an entry in the
 
 1. The time of the entry. The copied text also has the date.
 2. An error icon, if the entry is an error. Errors also use the error color.
-3. The source of the entry: the tab name, or **dbt**, **Schemas**, or
+3. The source of the entry: the tab name, or **dbt**, **Schemas**, **MCP**, or
    **Sign-in** for work without a tab, or **Updates** in the **Qrow** log.
    A long tab name ends in an ellipsis. Point to it to see the full name in a
    tooltip. The tooltip shows only when the name is cut.
@@ -54,6 +54,7 @@ Each entry is a row with lanes, like an entry in the
 | Keep-alive | The tab, the outcome, and the duration. A failed keep-alive tells that it closed the session. |
 | Session | Opened, closed, and idle disconnect, for each tab of the connection. |
 | Query | The tab submitted a query, then the query finished, failed, or was cancelled. |
+| [MCP](mcp.md) | A local client submitted a query, then it finished, failed, or was cancelled. Blocked statements also appear. |
 | Updates | In the **Qrow** log: the result of each check, the download, and the installation. A failed automatic check is not an error, so a computer that is offline does not show an unread error every hour. A failed manual check, download, or installation is an error. |
 
 Activity does not show SQL text or query errors. Point to the entry of a tab,

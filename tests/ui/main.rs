@@ -24,6 +24,7 @@ use qrow_test_support::dbt_manifest;
 mod dialogs;
 mod editor_menu;
 mod export;
+mod mcp;
 mod metadata;
 mod palette;
 mod panel_motion;

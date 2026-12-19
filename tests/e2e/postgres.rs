@@ -834,3 +834,21 @@ fn autocomplete_on_pause_completes_live_postgres_schema_table_and_keyword(cx: &m
     app.wait_cell(cx, 0, 1, "42");
     app.wait_cell(cx, 0, 2, "100");
 }
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
+fn mcp_enforces_read_only_on_a_writable_postgres_profile(cx: &mut TestAppContext) {
+    use crate::support::mcp::Client;
+    use serde_json::json;
+    let (workspace, credentials) = workspace("SELECT 1");
+    let id = workspace.profiles[0].id;
+    assert!(!workspace.profiles[0].read_only);
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    let mut client = Client::enable(&app, cx, id);
+    let sql = "SELECT current_setting('transaction_read_only') AS mode";
+    let result = client
+        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .unwrap();
+    assert_eq!(result["rows"], json!([["on"]]));
+    assert!(!app.saved().profiles[0].read_only);
+}

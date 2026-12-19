@@ -1,0 +1,137 @@
+//! Exercise the application executable's stdio entry point and the real window.
+use super::TestApp;
+use gpui_kit::TestAppContext;
+use qrow::ui::OpenSettings;
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+use uuid::Uuid;
+
+pub struct Client {
+    child: Child,
+    replies: mpsc::Receiver<Value>,
+    next: u64,
+}
+
+impl Client {
+    pub fn enable(app: &TestApp, cx: &mut TestAppContext, id: Uuid) -> Self {
+        app.dispatch(cx, OpenSettings);
+        app.wait_for(cx, "settings-content");
+        app.settings_page(cx, "MCP");
+        app.click(cx, "enable-mcp");
+        app.click(cx, format!("mcp-{id}"));
+        app.click(cx, "mcp-claude");
+        let config: Value =
+            serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
+        assert_eq!(
+            config["mcpServers"]["qrow"]["args"],
+            json!(["mcp", app.data_dir().join("mcp.json")])
+        );
+        app.click(cx, "mcp-codex");
+        assert!(
+            cx.read_from_clipboard()
+                .unwrap()
+                .text()
+                .unwrap()
+                .starts_with("[mcp_servers.qrow]")
+        );
+        app.press(cx, "escape");
+        app.wait_gone(cx, "settings-content");
+        Self::connect(app, cx)
+    }
+
+    pub fn connect(app: &TestApp, cx: &mut TestAppContext) -> Self {
+        // A prepared nextest archive can run on a different machine.
+        let executable = std::env::var_os("NEXTEST_BIN_EXE_qrow")
+            .or_else(|| option_env!("CARGO_BIN_EXE_qrow").map(Into::into))
+            .expect("MCP tests require the qrow executable");
+        let mut child = Command::new(executable)
+            .arg("mcp")
+            .arg(app.data_dir().join("mcp.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, replies) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if tx
+                    .send(serde_json::from_str(&line.unwrap()).unwrap())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut client = Self {
+            child,
+            replies,
+            next: 0,
+        };
+        let init = client.request(app,cx,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        client
+    }
+
+    pub fn send(&mut self, value: Value) {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{value}").unwrap();
+    }
+
+    pub fn request(
+        &mut self,
+        app: &TestApp,
+        cx: &mut TestAppContext,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        self.next += 1;
+        self.send(json!({"jsonrpc":"2.0","method":method,"id":self.next,"params":params}));
+        let mut reply = None;
+        app.wait_until(cx, "MCP reply", Duration::from_secs(60), |_, _| match self
+            .replies
+            .try_recv()
+        {
+            Ok(value) => {
+                reply = Some(value);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(_) => panic!("MCP bridge closed"),
+        });
+        let value = reply.unwrap();
+        assert_eq!(value["id"], self.next, "{value}");
+        value
+    }
+
+    pub fn tool(
+        &mut self,
+        app: &TestApp,
+        cx: &mut TestAppContext,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let response = self.request(app, cx, "tools/call", json!({"name":name,"arguments":args}));
+        let result = &response["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{response}"));
+        if result["isError"] == true {
+            Err(text.into())
+        } else {
+            Ok(serde_json::from_str(text).unwrap())
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

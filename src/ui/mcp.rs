@@ -1,0 +1,350 @@
+//! The window is the sole authority for external queries and cached data.
+mod protocol;
+mod query;
+mod transport;
+
+use super::*;
+use crate::activity::ActivityEntry;
+use query::Preview;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+pub use transport::bridge;
+use transport::{Client, Server};
+
+type Reply = Result<Value, &'static str>;
+const MAX_RUNNING: usize = 4;
+const MAX_RESULTS: usize = 8;
+
+#[derive(Default)]
+pub(super) struct Access {
+    pub endpoint: Option<PathBuf>,
+    server: Option<Server>,
+    pub allowed: HashSet<Uuid>,
+    pub error: bool,
+    running: Vec<Running>,
+    results: Vec<Preview>,
+}
+
+struct Running {
+    client: Client,
+    request: Value,
+    worker: Worker,
+    preview: Preview,
+    deadline: Instant,
+}
+
+impl Running {
+    fn poll(&mut self) -> Option<Result<(), &'static str>> {
+        if !self.client.connected() {
+            return Some(Err("Client disconnected."));
+        }
+        if self.deadline <= Instant::now() {
+            return Some(Err("Query timed out."));
+        }
+        for event in self.worker.events.try_iter() {
+            match self.preview.accept(event) {
+                Ok(false) => {}
+                Ok(true) => return Some(Ok(())),
+                Err(message) => return Some(Err(message)),
+            }
+        }
+        None
+    }
+}
+
+impl Access {
+    pub fn busy(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub fn config(&self, toml: bool) -> Option<String> {
+        let command = std::env::current_exe().ok()?;
+        let command = command.to_str()?;
+        let args = ["mcp", self.endpoint.as_ref()?.to_str()?];
+        if toml {
+            Some(format!(
+                "[mcp_servers.qrow]\ncommand = {}\nargs = {}\n",
+                json!(command),
+                json!(args)
+            ))
+        } else {
+            serde_json::to_string_pretty(
+                &json!({"mcpServers":{"qrow":{"command":command,"args":args}}}),
+            )
+            .ok()
+        }
+    }
+
+    pub fn new(local: Option<&std::path::Path>) -> Self {
+        Self {
+            endpoint: local.map(|dir| dir.join("mcp.json")),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Query {
+    connection_id: Uuid,
+    sql: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    connection_id: Uuid,
+    result_id: Uuid,
+    offset: usize,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct List {
+    #[serde(default)]
+    offset: usize,
+}
+
+impl Qrow {
+    pub(super) fn set_mcp(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled && self.mcp.server.is_none() {
+            let Some(path) = self.mcp.endpoint.clone() else {
+                return;
+            };
+            match Server::start(path, self.wake.clone()) {
+                Ok(server) => {
+                    self.mcp.server = Some(server);
+                    self.mcp.error = false;
+                }
+                Err(error) => {
+                    self.mcp.error = true;
+                    self.record_activity(
+                        crate::activity::APPLICATION,
+                        ActivityEntry::new(
+                            Severity::Error,
+                            format!("Could not start MCP: {error}"),
+                        )
+                        .with_source("MCP"),
+                        cx,
+                    );
+                }
+            }
+        } else if !enabled {
+            self.mcp.server = None;
+            for id in self.mcp.allowed.clone() {
+                self.revoke_mcp(id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn revoke_mcp(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if !self.mcp.allowed.remove(&id) {
+            return;
+        }
+        self.mcp.results.retain(|r| r.connection != id);
+        for query in self
+            .mcp
+            .running
+            .extract_if(.., |q| q.preview.connection == id)
+            .collect::<Vec<_>>()
+        {
+            query
+                .client
+                .send(protocol::reply(query.request, Err("Access revoked.")));
+            self.mcp_activity(id, Severity::Info, "Query cancelled. Access revoked.", cx);
+        }
+        cx.notify();
+    }
+
+    fn mcp_activity(&self, id: Uuid, severity: Severity, message: &str, cx: &mut Context<Self>) {
+        self.record_activity(
+            id,
+            ActivityEntry::new(severity, format!("MCP: {message}")).with_source("MCP"),
+            cx,
+        );
+    }
+
+    pub(super) fn tick_mcp(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        let server = self.mcp.server.as_ref()?;
+        let requests: Vec<_> = server.inbox.try_iter().take(32).collect();
+        if requests.len() == 32 {
+            let _ = self.wake.try_send(());
+        }
+        self.mcp.results.retain(|p| p.expires > Instant::now());
+        for (client, request) in requests {
+            if !client.connected() {
+                continue;
+            }
+            if request["method"] == "notifications/cancelled" {
+                if let Some(index) = self.mcp.running.iter().position(|q| {
+                    q.client.id == client.id && q.request == request["params"]["requestId"]
+                }) {
+                    let query = self.mcp.running.swap_remove(index);
+                    self.mcp_activity(
+                        query.preview.connection,
+                        Severity::Info,
+                        "Query cancelled.",
+                        cx,
+                    );
+                }
+                continue;
+            }
+            let id = request["id"].clone();
+            if self
+                .mcp
+                .running
+                .iter()
+                .any(|q| q.client.id == client.id && q.request == id)
+            {
+                client.send(protocol::error(id, -32600, "Duplicate request ID"));
+                continue;
+            }
+            let name = request["params"]["name"].as_str().unwrap_or_default();
+            let args = request["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match self.mcp_call(&client, &id, name, args, cx) {
+                Ok(None) => {}
+                Ok(Some(value)) => client.send(protocol::reply(id, Ok(value))),
+                Err(message) => client.send(protocol::reply(id, Err(message))),
+            }
+        }
+        for mut query in std::mem::take(&mut self.mcp.running) {
+            let Some(outcome) = query.poll() else {
+                self.mcp.running.push(query);
+                continue;
+            };
+            let connection = query.preview.connection;
+            let reply = outcome.and_then(|()| query.preview.page(0));
+            match &reply {
+                Ok(_) => {
+                    self.mcp_activity(connection, Severity::Info, "Query completed.", cx);
+                    if self.mcp.results.len() >= MAX_RESULTS {
+                        self.mcp.results.remove(0);
+                    }
+                    query.preview.expires = Instant::now() + query::RETENTION;
+                    self.mcp.results.push(query.preview);
+                }
+                Err(message) => self.mcp_activity(connection, Severity::Error, message, cx),
+            }
+            query.client.send(protocol::reply(query.request, reply));
+        }
+        self.mcp
+            .running
+            .iter()
+            .map(|q| q.deadline)
+            .chain(self.mcp.results.iter().map(|p| p.expires))
+            .min()
+            .map(|t| t.saturating_duration_since(Instant::now()))
+    }
+
+    fn mcp_call(
+        &mut self,
+        client: &Client,
+        request: &Value,
+        name: &str,
+        args: Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<Value>, &'static str> {
+        const INVALID: &str = "Invalid tool arguments.";
+        if name == "list_connections" {
+            let list: List = serde_json::from_value(args).map_err(|_| INVALID)?;
+            let mut connections = Vec::new();
+            let mut next = None;
+            let mut remaining = crate::assistant::broker::MAX_TOOL_OUTPUT_BYTES - 1024;
+            for p in self
+                .profiles
+                .iter()
+                .filter(|p| self.mcp.allowed.contains(&p.id))
+                .skip(list.offset)
+            {
+                let entry = json!({"connection_id":p.id,"name":p.name,"dialect":p.database_type.connector_name(),
+                    "notes":p.assistant_notes,"dbt":p.dbt.is_some(),"read_only":true});
+                let bytes = entry.to_string().len() + 1;
+                if bytes > remaining && !connections.is_empty() {
+                    next = Some(list.offset + connections.len());
+                    break;
+                }
+                remaining = remaining.saturating_sub(bytes);
+                connections.push(entry);
+            }
+            return Ok(Some(json!({"connections":connections,"next_offset":next})));
+        }
+        let id: Uuid =
+            serde_json::from_value(args["connection_id"].clone()).map_err(|_| INVALID)?;
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id && self.mcp.allowed.contains(&id))
+            .ok_or("Connection not available.")?;
+        match name {
+            "run_query" => {
+                let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
+                let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
+                    self.mcp_activity(
+                        id,
+                        Severity::Info,
+                        "Blocked a query by the read-only rule.",
+                        cx,
+                    );
+                })?;
+                if self.mcp.running.len() >= MAX_RUNNING {
+                    return Err("Too many active queries. Try again later.");
+                }
+                let wake = self.wake.clone();
+                let worker = Worker::with_connector(
+                    Arc::new(move || {
+                        let _ = wake.try_send(());
+                    }),
+                    self.connector.clone(),
+                    self.credential_provider(),
+                );
+                self.mcp_activity(id, Severity::Info, "Submitted a query.", cx);
+                worker.run(profile, query.sql);
+                self.mcp.running.push(Running {
+                    worker,
+                    preview: Preview::new(query.connection_id, client.id),
+                    client: client.clone(),
+                    request: request.clone(),
+                    deadline: Instant::now() + query::TIMEOUT,
+                });
+                Ok(None)
+            }
+            "read_results" => {
+                let page: Page = serde_json::from_value(args).map_err(|_| INVALID)?;
+                self.mcp
+                    .results
+                    .iter()
+                    .find(|p| {
+                        p.id == page.result_id
+                            && p.client == client.id
+                            && p.connection == page.connection_id
+                    })
+                    .ok_or("Result not available.")?
+                    .page(page.offset)
+                    .map(Some)
+            }
+            _ => {
+                let &(_, source, _) = protocol::METADATA
+                    .iter()
+                    .find(|t| t.0 == name)
+                    .ok_or(INVALID)?;
+                // Bound work on the window thread even if the client ignores
+                // the array limits in the advertised schemas.
+                if args.get("version").is_some()
+                    || args["patterns"].as_array().is_some_and(|v| v.len() > 20)
+                    || args["columns"].as_array().is_some_and(|v| v.len() > 50)
+                    || args.to_string().len() > 8192
+                {
+                    return Err(INVALID);
+                }
+                self.mcp_metadata(source, args).map(Some)
+            }
+        }
+    }
+}
