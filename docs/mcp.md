@@ -16,8 +16,9 @@ with the built-in [assistant](assistant.md) off.
 5. Restart the client or reconnect the server. Ask the client to list the
    available connections and run `SELECT 1` on one of them.
 
-The prompt has the path to the executable and the argument `mcp`. It has no
-database password or token. The same setup works in all workspaces. Copy the
+The prompt has the path to the executable and the argument `mcp`. If Qrow
+runs with `QROW_DATA_DIR`, the prompt also names the endpoint file in that
+directory. The prompt has no database password or token. The same setup works in all workspaces. Copy the
 prompt again if you move the app. The demo cannot serve MCP requests.
 
 Configurations from Qrow 0.8.0 also name a workspace file. If that file is

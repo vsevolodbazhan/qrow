@@ -210,7 +210,7 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     app.settings_page(cx, "MCP");
     app.click(cx, "enable-mcp");
     app.click(cx, "mcp-copy-prompt");
-    crate::support::mcp::assert_prompt(&cx.read_from_clipboard().unwrap().text().unwrap());
+    crate::support::mcp::assert_prompt(&app, &cx.read_from_clipboard().unwrap().text().unwrap());
     let endpoint = app.data_dir().join("mcp.json");
     assert!(endpoint.exists());
     app.press(cx, "escape");

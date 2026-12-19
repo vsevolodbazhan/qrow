@@ -12,14 +12,18 @@ use std::{
 use uuid::Uuid;
 
 /// Checks the copied setup prompt. The window runs inside the test binary,
-/// so only the shape of the command is known.
-pub fn assert_prompt(prompt: &str) {
-    let command = prompt
+/// so only the shape of the command is known. Test windows use a custom data
+/// directory, so the arguments name its endpoint file.
+pub fn assert_prompt(app: &TestApp, prompt: &str) {
+    let (command, args) = prompt
         .strip_prefix("Add this MCP server:\n\nname: qrow\ncommand: ")
-        .and_then(|rest| rest.strip_suffix("\nargs: [\"mcp\"]\n"))
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .and_then(|rest| rest.split_once("\nargs: "))
         .unwrap_or_else(|| panic!("{prompt}"));
     let command: String = serde_json::from_str(command).unwrap();
     assert!(std::path::Path::new(&command).is_absolute(), "{prompt}");
+    let args: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(args, json!(["mcp", app.data_dir().join("mcp.json")]));
 }
 
 pub struct Client {
@@ -36,7 +40,7 @@ impl Client {
         app.click(cx, "enable-mcp");
         app.click(cx, format!("mcp-{id}"));
         app.click(cx, "mcp-copy-prompt");
-        assert_prompt(&cx.read_from_clipboard().unwrap().text().unwrap());
+        assert_prompt(app, &cx.read_from_clipboard().unwrap().text().unwrap());
         app.press(cx, "escape");
         app.wait_gone(cx, "settings-content");
         Self::connect(app, cx)

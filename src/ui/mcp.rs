@@ -159,11 +159,19 @@ impl Access {
 
     /// The text that asks a local agent to add Qrow to its MCP servers.
     pub fn prompt(&self) -> Option<String> {
-        self.endpoint.as_ref()?;
+        let endpoint = self.endpoint.as_ref()?;
         let command = std::env::current_exe().ok()?;
+        let mut args = vec![json!("mcp")];
+        // A client does not inherit a custom data directory of this window.
+        if std::env::var_os("QROW_DATA_DIR").is_some()
+            || *endpoint != crate::storage::local_data_directory().join(ENDPOINT)
+        {
+            args.push(json!(endpoint.to_str()?));
+        }
         Some(format!(
-            "Add this MCP server:\n\nname: qrow\ncommand: {}\nargs: [\"mcp\"]\n",
-            json!(command.to_str()?)
+            "Add this MCP server:\n\nname: qrow\ncommand: {}\nargs: {}\n",
+            json!(command.to_str()?),
+            Value::Array(args)
         ))
     }
 
