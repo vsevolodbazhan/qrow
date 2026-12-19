@@ -2936,7 +2936,7 @@ impl Qrow {
                             toast::NotificationType::Info,
                             "mcp-access-removed",
                             format!("MCP access turned off for {}", profile.name),
-                            Some("Restore access in Settings → MCP.".into()),
+                            Some("Restore access in Settings.".into()),
                         ),
                         cx,
                     );
