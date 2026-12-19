@@ -36,6 +36,20 @@ it will not run after sign-in. A shared OpenID Connect sign-in can continue
 for other requests. You can cancel it in **Sign-ins**. If you change accounts,
 enable the affected connections again.
 
+## See connected clients
+
+**Settings → MCP → Clients** lists the clients that connected in the last 30
+days, with the name that each client reports:
+
+- A connected client shows a dot and **Connected**, or its number of sessions.
+  The dot is blue while the client runs a query.
+- Other clients show when they last connected, for example **3 days ago**.
+
+Qrow keeps this list on the computer, in `mcp-clients.json`, for all
+workspaces. It removes a client 30 days after its last connection. A client
+that you remove from your agent stays in the list until then. Clients choose
+their own names, so the list does not prove which program connected.
+
 ## Control access
 
 MCP starts off. Turning it on gives no access until you select a connection.
@@ -64,8 +78,9 @@ read sensitive data or use substantial server resources.
 ## Review queries in Activity
 
 Open [Activity](activity.md) (**⇧⌘U** or the **Activity** button in the status
-bar) and select the connection to see the queries that MCP clients ran. Entries
-appear under **MCP** with:
+bar) and select the connection to see the queries that MCP clients ran. Each
+entry shows the client in its source, for example **MCP (Codex)**, or **MCP**
+if the client sent no name. Entries have:
 
 - The submitted SQL, with **Copy query** and **Open query in new tab**.
 - Blocked read-only statements (up to 4 KiB), with **Copy query**.

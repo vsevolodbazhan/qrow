@@ -1,5 +1,6 @@
 use super::setting_row::{Rows, Tone, row_message};
 use super::shortcuts_page::ResetPage;
+use super::status_dot::DotStatus;
 use super::unit_input::unit_input;
 use super::*;
 use crate::model::{
@@ -1105,6 +1106,47 @@ impl Qrow {
                     })
             },
         ));
+        let clients = self
+            .mcp
+            .client_rows()
+            .into_iter()
+            .fold(clients, |group, row| {
+                let state = match row.sessions {
+                    0 => row.last_connected,
+                    1 => "Connected".into(),
+                    n => format!("{n} sessions"),
+                };
+                let dot = (row.sessions > 0).then_some(if row.working {
+                    DotStatus::Working
+                } else {
+                    DotStatus::Connected
+                });
+                let id = SharedString::from(format!("mcp-client-{}", row.name));
+                let label = SharedString::from(format!("{}, {state}", row.label));
+                let state = SharedString::from(state);
+                group.item(setting_row(
+                    row.label.into(),
+                    "".into(),
+                    &["mcp", "client"],
+                    false,
+                    move |_, cx| {
+                        h_flex()
+                            .id(id.clone())
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(label.clone())
+                            .gap_2()
+                            .items_center()
+                            .children(dot.map(|dot| dot.dot(cx)))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(state.clone()),
+                            )
+                    },
+                ))
+            });
         page.group(clients)
     }
 

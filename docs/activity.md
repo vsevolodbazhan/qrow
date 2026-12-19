@@ -42,6 +42,7 @@ Each entry is a row with lanes, like an entry in the
 2. An error icon, if the entry is an error. Errors also use the error color.
 3. The source of the entry: the tab name, or **dbt**, **Schemas**, **MCP**, or
    **Sign-in** for work without a tab, or **Updates** in the **Qrow** log.
+   An MCP entry also names the client, for example **MCP (Codex)**.
    A long tab name ends in an ellipsis. Point to it to see the full name in a
    tooltip. The tooltip shows only when the name is cut.
 4. The message. Messages and sources use the interface font. Times use the

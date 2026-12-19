@@ -395,6 +395,8 @@ The local data directory contains:
   not saved.
 - `mcp.json`: the location of the local socket while [MCP](mcp.md) is on.
   `qrow mcp` reads it.
+- `mcp-clients.json`: the [MCP clients](mcp.md#see-connected-clients) that
+  connected in the last 30 days.
 - `workspaces/<id>/catalog/`: the [schema copies](connections.md#browse-schemas)
   of the workspace.
 - `workspaces/<id>/dbt/`: the compact copies of attached

@@ -124,6 +124,81 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn settings_lists_connected_clients_and_activity_names_them(cx: &mut TestAppContext) {
+    let server = Server::new(false, vec![done()]);
+    let id = server.profile.id;
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(id, "").unwrap();
+    let app = TestApp::launch_with(
+        cx,
+        Workspace {
+            profiles: vec![server.profile.clone()],
+            ..Workspace::default()
+        },
+        credentials,
+    );
+    let mut first = Client::enable(&app, cx, id);
+    // The window reads the ready notice before this call.
+    first.tool(&app, cx, "list_connections", json!({})).unwrap();
+    drop(first);
+    let named = json!({"name":"qa-agent","title":"QA \u{7}Agent","version":"3.1"});
+    first = Client::connect_as(&app, cx, named.clone());
+    let second = Client::connect_as(&app, cx, named);
+    let anonymous = Client::connect_as(&app, cx, json!({"version":"1"}));
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    let label = |app: &TestApp, cx: &mut TestAppContext, text: &str| {
+        let text = text.to_owned();
+        app.wait_until(
+            cx,
+            &text.clone(),
+            std::time::Duration::from_secs(10),
+            move |w, _| crate::support::labelled(w, &text).is_some(),
+        );
+    };
+    label(&app, cx, "QA Agent, 2 sessions");
+    label(&app, cx, "test, Today");
+    drop(second);
+    label(&app, cx, "QA Agent, Connected");
+    drop(anonymous);
+    app.press(cx, "escape");
+    app.wait_gone(cx, "settings-content");
+    first
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id":id,"sql":"DELETE FROM t"}),
+        )
+        .unwrap_err();
+    assert!(
+        app.activity(cx, id)
+            .contains("MCP (QA Agent): Blocked a query by the read-only rule"),
+        "{}",
+        app.activity(cx, id)
+    );
+    drop(first);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(app.data_dir().join("mcp-clients.json")).unwrap())
+            .unwrap();
+    let mut clients: Vec<_> = saved["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["title"].as_str()))
+        .collect();
+    clients.sort();
+    assert_eq!(clients, [("qa-agent", Some("QA Agent")), ("test", None)]);
+    // The list stays after MCP is off and after a restart.
+    let app = app.relaunch(cx);
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    label(&app, cx, "QA Agent, Today");
+}
+
+#[gpui_kit::test]
 fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     let app = TestApp::launch_store(
         cx,
@@ -239,7 +314,10 @@ fn cancellation_stops_a_stalled_mcp_session(cx: &mut TestAppContext) {
         )),
         Some("Activity".into())
     );
-    assert!(app.activity(cx, id).contains("MCP: Query cancelled ("));
+    assert!(
+        app.activity(cx, id)
+            .contains("MCP (test): Query cancelled (")
+    );
 }
 
 #[gpui_kit::test]
@@ -468,12 +546,13 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
 
     let copied_all = app.copy_activity(cx);
     assert!(
-        copied_all.contains("MCP: Blocked a query by the read-only rule\n  DELETE FROM orders")
+        copied_all
+            .contains("MCP (test): Blocked a query by the read-only rule\n  DELETE FROM orders")
     );
     assert!(!copied_all.contains("secret"));
-    assert!(copied_all.contains("MCP: Submitted query\n  SELECT '"));
-    assert!(copied_all.contains("MCP: Query completed: 101 rows ("));
-    assert!(copied_all.contains("MCP: Query completed: 1 row ("));
+    assert!(copied_all.contains("MCP (test): Submitted query\n  SELECT '"));
+    assert!(copied_all.contains("MCP (test): Query completed: 101 rows ("));
+    assert!(copied_all.contains("MCP (test): Query completed: 1 row ("));
 
     // Find the blocked entry and both collapsible submitted queries.
     let (blocked_id, submitted_id, single_line_id) = app.update(cx, |window, _| {

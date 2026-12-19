@@ -146,8 +146,10 @@ impl Session {
         let method = method.unwrap();
         let Some(id) = request.get("id").cloned() else {
             match method {
+                // The window learns of the client when it is ready.
                 "notifications/initialized" if matches!(self, Self::Initializing) => {
-                    *self = Self::Ready
+                    *self = Self::Ready;
+                    return Some(request);
                 }
                 "notifications/cancelled" if matches!(self, Self::Ready) => return Some(request),
                 _ => {}
@@ -169,6 +171,9 @@ impl Session {
                         return None;
                     }
                 };
+                if let Some(info) = clients::ClientInfo::from_params(&request["params"]) {
+                    client.set_info(info);
+                }
                 *self = Self::Initializing;
                 success(
                     id,

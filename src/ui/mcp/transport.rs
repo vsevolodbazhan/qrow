@@ -2,6 +2,7 @@
 //! request queue and every database capability.
 use super::*;
 use crate::sync::LockExt;
+use clients::ClientInfo;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::{
@@ -11,7 +12,7 @@ use std::{
     net::Shutdown,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -56,6 +57,7 @@ pub(super) struct Client {
     pub id: Uuid,
     connected: Arc<AtomicBool>,
     out: mpsc::SyncSender<Value>,
+    info: Arc<OnceLock<ClientInfo>>,
 }
 
 impl Client {
@@ -64,7 +66,17 @@ impl Client {
             id,
             connected: Arc::new(AtomicBool::new(true)),
             out,
+            info: Arc::default(),
         }
+    }
+
+    /// What the client reported in `initialize`, if it sent a name.
+    pub fn info(&self) -> Option<&ClientInfo> {
+        self.info.get()
+    }
+
+    pub(super) fn set_info(&self, info: ClientInfo) {
+        let _ = self.info.set(info);
     }
 
     pub fn connected(&self) -> bool {

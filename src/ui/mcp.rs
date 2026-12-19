@@ -1,14 +1,16 @@
 //! The window is the sole authority for external queries and cached data.
+mod clients;
 mod protocol;
 mod query;
 mod transport;
 
 use super::*;
 use crate::activity::ActivityEntry;
+use clients::{ClientInfo, KnownClients};
 use query::Preview;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 pub use transport::bridge;
 use transport::{Client, Server};
 
@@ -29,6 +31,18 @@ pub(super) struct Access {
     waiting: Vec<WaitingSignIn>,
     stopping: Vec<Worker>,
     results: Vec<Preview>,
+    /// The clients that reported a name and are still connected.
+    live: Vec<Client>,
+    known: KnownClients,
+}
+
+/// A client in Settings: connected now, or in the last 30 days.
+pub(super) struct ClientRow {
+    pub name: String,
+    pub label: String,
+    pub sessions: usize,
+    pub working: bool,
+    pub last_connected: String,
 }
 
 struct Submission {
@@ -92,6 +106,12 @@ impl Access {
 
     pub(super) fn shutdown(&mut self) {
         self.server = None;
+        let now = SystemTime::now();
+        for client in std::mem::take(&mut self.live) {
+            if let Some(info) = client.info() {
+                self.known.record(info, now);
+            }
+        }
         self.allowed.clear();
         self.results.clear();
         self.waiting.clear();
@@ -151,8 +171,51 @@ impl Access {
     pub fn new(local: Option<&std::path::Path>) -> Self {
         Self {
             endpoint: local.map(|dir| dir.join(ENDPOINT)),
+            known: KnownClients::load(local, SystemTime::now()),
             ..Self::default()
         }
+    }
+
+    /// The connected clients first, then the others, newest first.
+    pub fn client_rows(&self) -> Vec<ClientRow> {
+        let now = SystemTime::now();
+        let named = |client: &Client, name: &str| client.info().is_some_and(|i| i.name == name);
+        let mut rows: Vec<_> = self
+            .known
+            .list
+            .iter()
+            .map(|known| ClientRow {
+                name: known.name.clone(),
+                label: known.label().to_owned(),
+                sessions: self.live.iter().filter(|c| named(c, &known.name)).count(),
+                working: self
+                    .running
+                    .iter()
+                    .any(|q| named(&q.job.client, &known.name))
+                    || self
+                        .waiting
+                        .iter()
+                        .any(|w| named(&w.job.client, &known.name)),
+                last_connected: clients::last_connected(known, now),
+            })
+            .collect();
+        rows.sort_by_key(|row| row.sessions == 0);
+        rows
+    }
+
+    /// Records the clients that disconnected. Returns whether any did.
+    fn forget_disconnected(&mut self) -> bool {
+        let (live, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.live)
+            .into_iter()
+            .partition(Client::connected);
+        self.live = live;
+        let now = SystemTime::now();
+        for client in &gone {
+            if let Some(info) = client.info() {
+                self.known.record(info, now);
+            }
+        }
+        !gone.is_empty()
     }
 }
 
@@ -239,6 +302,7 @@ impl Qrow {
             self.mcp.retire(query.worker);
             self.mcp_activity(
                 id,
+                &query.job.client,
                 Severity::Info,
                 &format!(
                     "Query cancelled: access revoked ({})",
@@ -258,6 +322,7 @@ impl Qrow {
                 .send(protocol::reply(wait.job.request, Err("Access revoked.")));
             self.mcp_activity(
                 id,
+                &wait.job.client,
                 Severity::Info,
                 &format!(
                     "Query cancelled: access revoked ({})",
@@ -316,6 +381,7 @@ impl Qrow {
                     };
                     self.mcp_activity(
                         job.connection,
+                        &job.client,
                         severity,
                         &with_duration(message, job.started.elapsed()),
                         cx,
@@ -344,24 +410,29 @@ impl Qrow {
         });
     }
 
-    fn mcp_activity(&self, id: Uuid, severity: Severity, message: &str, cx: &mut Context<Self>) {
-        self.record_activity(
-            id,
-            ActivityEntry::new(severity, format!("MCP: {message}")).with_source("MCP"),
-            cx,
-        );
+    fn mcp_activity(
+        &self,
+        id: Uuid,
+        client: &Client,
+        severity: Severity,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_activity(id, activity_entry(client, severity, message), cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mcp_activity_with_sql(
         &self,
         id: Uuid,
+        client: &Client,
         severity: Severity,
         message: &str,
         sql: &str,
         blocked: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut entry = ActivityEntry::new(severity, format!("MCP: {message}")).with_source("MCP");
+        let mut entry = activity_entry(client, severity, message);
         if sql.len() <= query::MAX_SQL && !sql.contains('\0') {
             if blocked {
                 let bounded = truncate_utf8(sql, MAX_BLOCKED_SQL);
@@ -375,6 +446,9 @@ impl Qrow {
 
     pub(super) fn tick_mcp(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
         self.mcp.stopping.retain(|worker| !worker.is_finished());
+        if self.mcp.forget_disconnected() {
+            cx.notify();
+        }
         let server = self.mcp.server.as_ref()?;
         let requests: Vec<_> = server.inbox.try_iter().take(32).collect();
         if requests.len() == 32 {
@@ -382,6 +456,17 @@ impl Qrow {
         }
         self.mcp.results.retain(|p| p.expires > Instant::now());
         for (client, request) in requests {
+            // Remember a client that left before the window read its notice.
+            if request["method"] == "notifications/initialized" {
+                if let Some(info) = client.info() {
+                    self.mcp.known.record(info, SystemTime::now());
+                    if client.connected() {
+                        self.mcp.live.push(client);
+                    }
+                    cx.notify();
+                }
+                continue;
+            }
             if !client.connected() {
                 continue;
             }
@@ -397,6 +482,7 @@ impl Qrow {
                     self.mcp.retire(query.worker);
                     self.mcp_activity(
                         query.job.connection,
+                        &query.job.client,
                         Severity::Info,
                         &format!(
                             "Query cancelled ({})",
@@ -414,6 +500,7 @@ impl Qrow {
                     let wait = self.mcp.waiting.swap_remove(index);
                     self.mcp_activity(
                         wait.job.connection,
+                        &wait.job.client,
                         Severity::Info,
                         &format!(
                             "Query cancelled ({})",
@@ -443,6 +530,7 @@ impl Qrow {
             if !wait.job.client.connected() {
                 self.mcp_activity(
                     wait.job.connection,
+                    &wait.job.client,
                     Severity::Info,
                     &format!(
                         "Client disconnected ({})",
@@ -457,6 +545,7 @@ impl Qrow {
                 let message = "Sign-in timed out.";
                 self.mcp_activity(
                     wait.job.connection,
+                    &wait.job.client,
                     Severity::Error,
                     &with_duration(message, wait.job.started.elapsed()),
                     cx,
@@ -499,6 +588,7 @@ impl Qrow {
                 Ok(_) => {
                     self.mcp_activity(
                         connection,
+                        &query.job.client,
                         Severity::Info,
                         &format_completed(
                             query.preview.row_count(),
@@ -515,6 +605,7 @@ impl Qrow {
                 }
                 Err(message) => self.mcp_activity(
                     connection,
+                    &query.job.client,
                     Severity::Error,
                     &with_duration(message, query.job.started.elapsed()),
                     cx,
@@ -582,6 +673,7 @@ impl Qrow {
                 let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
                     self.mcp_activity_with_sql(
                         id,
+                        client,
                         Severity::Info,
                         "Blocked a query by the read-only rule",
                         &query.sql,
@@ -594,6 +686,7 @@ impl Qrow {
                 }
                 self.mcp_activity_with_sql(
                     id,
+                    client,
                     Severity::Info,
                     "Submitted query",
                     &query.sql,
@@ -649,6 +742,19 @@ impl Qrow {
             }
         }
     }
+}
+
+/// The source of an MCP entry in Activity, with the client's name if it sent one.
+fn activity_source(info: Option<&ClientInfo>) -> String {
+    match info {
+        Some(info) => format!("MCP ({})", info.label()),
+        None => "MCP".to_owned(),
+    }
+}
+
+fn activity_entry(client: &Client, severity: Severity, message: &str) -> ActivityEntry {
+    let source = activity_source(client.info());
+    ActivityEntry::new(severity, format!("{source}: {message}")).with_source(source)
 }
 
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {

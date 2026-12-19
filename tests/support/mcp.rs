@@ -49,6 +49,15 @@ impl Client {
     }
 
     pub fn connect_with(app: &TestApp, cx: &mut TestAppContext, args: &[&str]) -> Self {
+        Self::spawn(app, cx, args, json!({"name":"test","version":"1"}))
+    }
+
+    /// Connects as a client that reports `client_info` in `initialize`.
+    pub fn connect_as(app: &TestApp, cx: &mut TestAppContext, client_info: Value) -> Self {
+        Self::spawn(app, cx, &[], client_info)
+    }
+
+    fn spawn(app: &TestApp, cx: &mut TestAppContext, args: &[&str], client_info: Value) -> Self {
         // A prepared nextest archive can run on a different machine.
         let executable = std::env::var_os("NEXTEST_BIN_EXE_qrow")
             .or_else(|| option_env!("CARGO_BIN_EXE_qrow").map(Into::into))
@@ -78,7 +87,12 @@ impl Client {
             replies,
             next: 0,
         };
-        let init = client.request(app,cx,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+        let init = client.request(
+            app,
+            cx,
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":client_info}),
+        );
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         assert!(
             init["result"]["instructions"]
