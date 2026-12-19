@@ -1086,36 +1086,25 @@ impl Qrow {
             ));
         }
         page = page.group(connections);
-        let mut clients = SettingGroup::new().title("Clients");
-        for (id, title, button, toml) in [
-            (
-                "mcp-claude",
-                "Claude Code and Claude Desktop",
-                "Copy JSON",
-                false,
-            ),
-            ("mcp-codex", "Codex", "Copy TOML", true),
-        ] {
-            let owner = cx.weak_entity();
-            clients = clients.item(setting_row(
-                title.into(),
-                "".into(),
-                &["mcp", "config"],
-                false,
-                move |_, _| {
-                    let owner = owner.clone();
-                    Button::new(id)
-                        .label(button)
-                        .disabled(!available)
-                        .on_click(move |_, _, cx| {
-                            let Some(owner) = owner.upgrade() else { return };
-                            if let Some(config) = owner.read(cx).mcp.config(toml) {
-                                cx.write_to_clipboard(ClipboardItem::new_string(config));
-                            }
-                        })
-                },
-            ));
-        }
+        let owner = cx.weak_entity();
+        let clients = SettingGroup::new().title("Clients").item(setting_row(
+            "Add a client".into(),
+            "".into(),
+            &["mcp", "client", "prompt", "config"],
+            false,
+            move |_, _| {
+                let owner = owner.clone();
+                Button::new("mcp-copy-prompt")
+                    .label("Copy prompt")
+                    .disabled(!available)
+                    .on_click(move |_, _, cx| {
+                        let Some(owner) = owner.upgrade() else { return };
+                        if let Some(prompt) = owner.read(cx).mcp.prompt() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                        }
+                    })
+            },
+        ));
         page.group(clients)
     }
 

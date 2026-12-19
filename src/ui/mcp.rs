@@ -137,23 +137,14 @@ impl Access {
         self.server.is_some()
     }
 
-    pub fn config(&self, toml: bool) -> Option<String> {
-        let command = std::env::current_exe().ok()?;
-        let command = command.to_str()?;
+    /// The text that asks a local agent to add Qrow to its MCP servers.
+    pub fn prompt(&self) -> Option<String> {
         self.endpoint.as_ref()?;
-        let args = ["mcp"];
-        if toml {
-            Some(format!(
-                "[mcp_servers.qrow]\ncommand = {}\nargs = {}\n",
-                json!(command),
-                json!(args)
-            ))
-        } else {
-            serde_json::to_string_pretty(
-                &json!({"mcpServers":{"qrow":{"command":command,"args":args}}}),
-            )
-            .ok()
-        }
+        let command = std::env::current_exe().ok()?;
+        Some(format!(
+            "Add this MCP server:\n\nname: qrow\ncommand: {}\nargs: [\"mcp\"]\n",
+            json!(command.to_str()?)
+        ))
     }
 
     /// MCP for the local data directory `local`, or unavailable without one.

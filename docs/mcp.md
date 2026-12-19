@@ -9,20 +9,19 @@ with the built-in [assistant](assistant.md) off.
 1. Open the workspace.
 2. Open **Settings → MCP** and turn on **Enable MCP**.
 3. Turn on only the connections that the client can use.
-4. Under **Clients**, copy the configuration for your client. If you already
-   have other servers, add only the Qrow entry.
-   - For [Claude Code](https://code.claude.com/docs/en/mcp), use **Copy JSON**
-     for a local `.mcp.json` file in your project. Keep the file private.
-   - For [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers),
-     use **Copy JSON** in the desktop configuration file.
-   - For [Codex](https://developers.openai.com/codex/mcp/), use **Copy TOML**
-     in your user `config.toml` file.
+4. Under **Clients**, click **Copy prompt**. Paste the prompt into your agent,
+   for example Claude Code or Codex. The agent adds Qrow to its MCP servers.
+   To set up an app that cannot change its own settings, such as Claude
+   Desktop, paste the prompt into another agent and name the app.
 5. Restart the client or reconnect the server. Ask the client to list the
    available connections and run `SELECT 1` on one of them.
 
-The configuration has the paths to the executable and the workspace's local
-socket information. It has no database password or token. Copy it again if
-you move the app or change workspaces. The demo cannot serve MCP requests.
+The prompt has the path to the executable and the argument `mcp`. It has no
+database password or token. The same setup works in all workspaces. Copy the
+prompt again if you move the app. The demo cannot serve MCP requests.
+
+Configurations from Qrow 0.8.0 also name a workspace file. If that file is
+missing, `qrow mcp` uses the current workspace.
 
 ## Browser sign-in
 
@@ -52,8 +51,7 @@ To restore access, turn the connection on again in **Settings → MCP**.
 
 Turning off MCP,
 changing workspaces, or quitting closes all clients and clears all grants.
-Enable access again when you return. The client configuration stays valid
-for the same workspace.
+Enable access again when you return. The client setup stays valid.
 
 Each query uses a separate session with the connection's credentials. It
 cannot use a tab's transaction or change the editor. Qrow applies the

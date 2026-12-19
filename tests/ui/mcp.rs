@@ -134,13 +134,8 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     app.wait_for(cx, "settings-content");
     app.settings_page(cx, "MCP");
     app.click(cx, "enable-mcp");
-    app.click(cx, "mcp-claude");
-    let config: serde_json::Value =
-        serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
-    assert_eq!(
-        config["mcpServers"]["qrow"]["args"],
-        serde_json::json!(["mcp"])
-    );
+    app.click(cx, "mcp-copy-prompt");
+    crate::support::mcp::assert_prompt(&cx.read_from_clipboard().unwrap().text().unwrap());
     let endpoint = app.data_dir().join("mcp.json");
     assert!(endpoint.exists());
     app.press(cx, "escape");
