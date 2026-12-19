@@ -87,6 +87,12 @@ impl Access {
         !self.running.is_empty()
     }
 
+    pub fn busy_for(&self, connection: Uuid) -> bool {
+        self.running
+            .iter()
+            .any(|q| q.preview.connection == connection)
+    }
+
     pub fn enabled(&self) -> bool {
         self.server.is_some()
     }
@@ -254,6 +260,7 @@ impl Qrow {
                         ),
                         cx,
                     );
+                    cx.notify();
                 }
                 continue;
             }
@@ -309,6 +316,7 @@ impl Qrow {
             }
             self.mcp.retire(query.worker);
             query.client.send(protocol::reply(query.request, reply));
+            cx.notify();
         }
         self.mcp
             .running
@@ -407,6 +415,7 @@ impl Qrow {
                     started,
                     deadline: started + query::TIMEOUT,
                 });
+                cx.notify();
                 Ok(None)
             }
             "read_results" => {

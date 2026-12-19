@@ -99,7 +99,7 @@ to open the tab. The Activity entry keeps its error color after the error
 becomes seen.
 
 A blue dot means that at least one connection shows **In use**. This includes
-query or session work, metadata refreshes, and assistant turns. An unread error
+query or session work, MCP queries, metadata refreshes, and assistant turns. An unread error
 takes priority over work. The tooltip shows
 **Activity** and its keyboard shortcut on the first line.
 The name and shortcut share a vertical center.

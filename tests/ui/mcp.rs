@@ -169,12 +169,34 @@ fn cancellation_stops_a_stalled_mcp_session(cx: &mut TestAppContext) {
         credentials,
     );
     let mut client = Client::enable(&app, cx, id);
+    assert_eq!(
+        app.update(cx, |window, _| crate::support::label(
+            window,
+            "toggle-activity"
+        )),
+        Some("Activity".into())
+    );
     client.send(json!({"jsonrpc":"2.0","method":"tools/call","id":"pending","params":{"name":"run_query","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
     let mut stream = None;
     app.wait_until(cx, "Trino connection", Duration::from_secs(5), |_, _| {
         stream = listener.accept().ok().map(|pair| pair.0);
         stream.is_some()
     });
+    app.settle(cx);
+    assert_eq!(
+        app.update(cx, |window, _| crate::support::label(
+            window,
+            "toggle-activity"
+        )),
+        Some("Activity, in use".into())
+    );
+    assert!(
+        app.update(cx, |window, _| crate::support::label(
+            window,
+            format!("connection-status-{id}")
+        ))
+        .is_some_and(|text| text.contains(", running"))
+    );
     app.dispatch(cx, qrow::ui::Quit);
     app.wait_for(cx, "keep-working");
     app.click(cx, "keep-working");
@@ -184,6 +206,14 @@ fn cancellation_stops_a_stalled_mcp_session(cx: &mut TestAppContext) {
     app.wait_until(cx, "cancelled transport", Duration::from_secs(5), |_, _| {
         matches!(stream.read(&mut [0; 2048]), Ok(0))
     });
+    app.settle(cx);
+    assert_eq!(
+        app.update(cx, |window, _| crate::support::label(
+            window,
+            "toggle-activity"
+        )),
+        Some("Activity".into())
+    );
     assert!(app.activity(cx, id).contains("MCP: Query cancelled ("));
 }
 
