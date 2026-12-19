@@ -137,7 +137,11 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     app.click(cx, "mcp-claude");
     let config: serde_json::Value =
         serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
-    let endpoint = std::path::Path::new(config["mcpServers"]["qrow"]["args"][1].as_str().unwrap());
+    assert_eq!(
+        config["mcpServers"]["qrow"]["args"],
+        serde_json::json!(["mcp"])
+    );
+    let endpoint = app.data_dir().join("mcp.json");
     assert!(endpoint.exists());
     app.press(cx, "escape");
     app.dispatch(cx, qrow::ui::NewWorkspace);
@@ -150,6 +154,23 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
         std::time::Duration::from_secs(5),
         |_, _| !endpoint.exists(),
     );
+    // The same client configuration works in the new workspace.
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.click(cx, "enable-mcp");
+    assert!(endpoint.exists());
+    app.press(cx, "escape");
+    let mut client = Client::connect(&app, cx);
+    assert_eq!(
+        client
+            .tool(&app, cx, "list_connections", json!({}))
+            .unwrap()["connections"],
+        json!([])
+    );
+    // A configuration from an older version names a workspace's endpoint file.
+    let mut legacy = Client::connect_with(&app, cx, &["/missing/workspaces/old/mcp.json"]);
+    assert!(legacy.tool(&app, cx, "list_connections", json!({})).is_ok());
 }
 
 #[gpui_kit::test]

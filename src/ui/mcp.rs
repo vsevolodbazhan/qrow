@@ -140,7 +140,8 @@ impl Access {
     pub fn config(&self, toml: bool) -> Option<String> {
         let command = std::env::current_exe().ok()?;
         let command = command.to_str()?;
-        let args = ["mcp", self.endpoint.as_ref()?.to_str()?];
+        self.endpoint.as_ref()?;
+        let args = ["mcp"];
         if toml {
             Some(format!(
                 "[mcp_servers.qrow]\ncommand = {}\nargs = {}\n",
@@ -155,12 +156,25 @@ impl Access {
         }
     }
 
+    /// MCP for the local data directory `local`, or unavailable without one.
     pub fn new(local: Option<&std::path::Path>) -> Self {
         Self {
-            endpoint: local.map(|dir| dir.join("mcp.json")),
+            endpoint: local.map(|dir| dir.join(ENDPOINT)),
             ..Self::default()
         }
     }
+}
+
+/// The file that names the socket of the running window.
+const ENDPOINT: &str = "mcp.json";
+
+/// The endpoint file for `qrow mcp [PATH]`. A missing PATH, for example from
+/// a configuration that named a workspace's endpoint file, uses the file in
+/// the local data directory.
+pub fn bridge_endpoint(path: Option<std::ffi::OsString>) -> PathBuf {
+    path.map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| crate::storage::local_data_directory().join(ENDPOINT))
 }
 
 #[derive(Deserialize)]

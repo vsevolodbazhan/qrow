@@ -18,7 +18,7 @@ pub use export_dialog::ExportJobs;
 mod format_sql;
 mod log_row;
 mod mcp;
-pub use mcp::bridge as mcp_bridge;
+pub use mcp::{bridge as mcp_bridge, bridge_endpoint as mcp_bridge_endpoint};
 mod motion;
 mod output;
 mod palette;
@@ -1434,7 +1434,14 @@ impl Qrow {
             .map(|local| storage::window_state_path(local));
         let last_saved_settings = Some(workspace.settings.clone());
         let mut this = Self {
-            mcp: mcp::Access::new(workspace_local.as_deref().filter(|_| saver.is_some())),
+            // One endpoint for the machine, so that a client configuration
+            // stays valid in every workspace.
+            mcp: mcp::Access::new(
+                environment
+                    .local_directory()
+                    .map(std::path::PathBuf::as_path)
+                    .filter(|_| saver.is_some()),
+            ),
             settings: workspace.settings,
             assistant: workspace.assistant,
             assistant_state,

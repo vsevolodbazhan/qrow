@@ -27,10 +27,7 @@ impl Client {
         app.click(cx, "mcp-claude");
         let config: Value =
             serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
-        assert_eq!(
-            config["mcpServers"]["qrow"]["args"],
-            json!(["mcp", app.data_dir().join("mcp.json")])
-        );
+        assert_eq!(config["mcpServers"]["qrow"]["args"], json!(["mcp"]));
         app.click(cx, "mcp-codex");
         assert!(
             cx.read_from_clipboard()
@@ -44,14 +41,21 @@ impl Client {
         Self::connect(app, cx)
     }
 
+    /// Starts `qrow mcp` without an endpoint argument, as the copied prompt
+    /// does, in the app's data directory.
     pub fn connect(app: &TestApp, cx: &mut TestAppContext) -> Self {
+        Self::connect_with(app, cx, &[])
+    }
+
+    pub fn connect_with(app: &TestApp, cx: &mut TestAppContext, args: &[&str]) -> Self {
         // A prepared nextest archive can run on a different machine.
         let executable = std::env::var_os("NEXTEST_BIN_EXE_qrow")
             .or_else(|| option_env!("CARGO_BIN_EXE_qrow").map(Into::into))
             .expect("MCP tests require the qrow executable");
         let mut child = Command::new(executable)
             .arg("mcp")
-            .arg(app.data_dir().join("mcp.json"))
+            .args(args)
+            .env("QROW_DATA_DIR", app.data_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
