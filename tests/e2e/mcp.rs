@@ -25,7 +25,7 @@ fn external_query_uses_saved_credentials_and_leaves_the_editor_alone(cx: &mut Te
     assert_eq!(app.saved().tabs[0].sql, "SELECT 'unchanged'");
     let log = app.activity(cx, id);
     assert!(
-        log.contains("MCP: Submitted query\nSELECT 42 AS answer")
+        log.contains("MCP: Submitted query\n  SELECT 42 AS answer")
             && log.contains("MCP: Query completed: 1 row ("),
         "{log}"
     );

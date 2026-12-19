@@ -327,6 +327,13 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
                 "data": (0..101).map(|n| [n]).collect::<Vec<_>>(),
                 "stats": {"state": "FINISHED"}
             })),
+            done(),
+            Reply::page(json!({
+                "id": "q2",
+                "columns": [{"name": "n", "type": "integer"}],
+                "data": [[1]],
+                "stats": {"state": "FINISHED"}
+            })),
         ],
     );
     let profile = server.profile.clone();
@@ -380,27 +387,74 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
         .unwrap();
     assert_eq!(reply["downloaded_rows"], 101);
 
+    let single_line_sql = format!("SELECT '{}' AS minified", "a".repeat(800));
+    assert_eq!(
+        client
+            .tool(
+                &app,
+                cx,
+                "run_query",
+                json!({"connection_id": id, "sql": single_line_sql}),
+            )
+            .unwrap()["downloaded_rows"],
+        1
+    );
+
     app.context_menu(cx, connection_row(id));
     app.choose(cx, "popup-menu", "Show activity");
     app.wait_for(cx, "activity");
 
     let copied_all = app.copy_activity(cx);
-    assert!(copied_all.contains("MCP: Blocked a query by the read-only rule\nDELETE FROM orders"));
+    assert!(
+        copied_all.contains("MCP: Blocked a query by the read-only rule\n  DELETE FROM orders")
+    );
     assert!(!copied_all.contains("secret"));
-    assert!(copied_all.contains("MCP: Submitted query\nSELECT '"));
+    assert!(copied_all.contains("MCP: Submitted query\n  SELECT '"));
     assert!(copied_all.contains("MCP: Query completed: 101 rows ("));
+    assert!(copied_all.contains("MCP: Query completed: 1 row ("));
 
-    // Find the entry ID of the submitted long query by its expand button.
-    let submitted_id = app.update(cx, |window, _| {
+    // Find the blocked entry and both collapsible submitted queries.
+    let (blocked_id, submitted_id, single_line_id) = app.update(cx, |window, _| {
         let all = elements(window);
-        (1_u64..32)
-            .find(|&n| {
+        let copy_ids: Vec<u64> = (1_u64..32)
+            .filter(|&n| {
+                let target: ElementId = ("activity-copy-query", n).into();
+                all.iter()
+                    .any(|element| element.path().last() == Some(&target))
+            })
+            .collect();
+        let expand_ids: Vec<u64> = (1_u64..32)
+            .filter(|&n| {
                 let target: ElementId = ("activity-expand", n).into();
                 all.iter()
                     .any(|element| element.path().last() == Some(&target))
             })
-            .expect("expand button on long MCP query")
+            .collect();
+        assert_eq!(copy_ids.len(), 3, "blocked + 2 submitted queries");
+        assert_eq!(
+            expand_ids.len(),
+            2,
+            "both multi-line and long single-line queries must collapse"
+        );
+        // Blocked entry must not offer Open query in new tab.
+        let blocked_open: ElementId = ("activity-open-tab", copy_ids[0]).into();
+        assert!(
+            !all.iter()
+                .any(|element| element.path().last() == Some(&blocked_open)),
+            "blocked query must not have Open query in new tab"
+        );
+        (copy_ids[0], expand_ids[0], expand_ids[1])
     });
+
+    app.click(cx, ("activity-copy-query", blocked_id));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(blocked_sql.to_owned())
+    );
+    app.click(cx, ("activity-expand", single_line_id));
+    app.settle(cx);
+    app.click(cx, ("activity-expand", single_line_id));
+    app.settle(cx);
 
     let check_bounds = |app: &TestApp, cx: &mut TestAppContext| {
         app.update(cx, |window, _| {

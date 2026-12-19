@@ -65,10 +65,12 @@ of an entry of a tab starts with the tab name, for example `Query 3: Submitted
 a query`.
 
 Entries for [MCP](mcp.md) queries have no tab, so Activity shows their SQL in a
-code block with **Copy query** and **Open in new tab**. A query longer than
-five lines starts collapsed with **Expand query** and **Collapse query**.
-**Open in new tab** closes Activity and opens the SQL in a new tab of that
-connection. **Copy all activity** includes the SQL of MCP entries.
+code block. Submitted queries have **Copy query** and **Open query in new
+tab**; blocked queries have **Copy query** only. A query longer than five lines
+or 600 characters starts collapsed with **Expand query** and **Collapse
+query**. **Open query in new tab** closes Activity and opens the SQL in a new
+tab of that connection. **Copy all activity** includes the indented SQL of MCP
+entries.
 
 A refresh of shared metadata goes to the Activity of the connection that ran it.
 

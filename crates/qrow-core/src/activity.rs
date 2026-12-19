@@ -35,6 +35,8 @@ pub struct ActivityEntry {
     pub text: String,
     /// Optional SQL payload for entries without a query tab (for example MCP).
     sql: Option<String>,
+    /// Whether the SQL payload can be opened directly in a new query tab.
+    open_sql_in_tab: bool,
     /// The query tab that the entry is about, if any.
     pub tab: Option<Uuid>,
     /// What the entry is about, for its source column: the title of the tab
@@ -55,6 +57,7 @@ impl ActivityEntry {
             severity,
             text: text.into(),
             sql: None,
+            open_sql_in_tab: false,
             tab: None,
             title: None,
             counts: severity == Severity::Error,
@@ -77,12 +80,28 @@ impl ActivityEntry {
         let sql = sql.into();
         if !sql.trim().is_empty() {
             self.sql = Some(sql);
+            self.open_sql_in_tab = true;
+        }
+        self
+    }
+
+    /// Attach a blocked SQL statement to inspect and copy without offering to
+    /// open it in a writable query tab.
+    pub fn with_blocked_sql(mut self, sql: impl Into<String>) -> Self {
+        let sql = sql.into();
+        if !sql.trim().is_empty() {
+            self.sql = Some(sql);
+            self.open_sql_in_tab = false;
         }
         self
     }
 
     pub fn sql(&self) -> Option<&str> {
         self.sql.as_deref()
+    }
+
+    pub fn can_open_sql_in_tab(&self) -> bool {
+        self.sql.is_some() && self.open_sql_in_tab
     }
 
     fn byte_len(&self) -> usize {
@@ -118,6 +137,7 @@ pub fn from_refresh(event: LogEvent) -> ActivityEntry {
         counts: event.severity == Severity::Error && event.kind == LogKind::SchemaRefreshFinished,
         text: event.text,
         sql: None,
+        open_sql_in_tab: false,
         tab: None,
         title: Some("Schemas".into()),
         id: 0,
@@ -154,6 +174,7 @@ pub fn from_tab(event: &LogEvent, tab: Uuid, title: &str) -> Option<ActivityEntr
         severity: event.severity,
         text: format!("{title}: {text}"),
         sql: None,
+        open_sql_in_tab: false,
         tab: Some(tab),
         title: Some(title.to_owned()),
         counts: false,

@@ -210,6 +210,14 @@ impl ActivityView {
     ) {
         let error = entry.counts();
         let removed = self.activity.record(connection, entry);
+        if removed > 0
+            && !self.expanded.is_empty()
+            && let Some(log) = self.activity.log(connection)
+            && let Some(oldest) = log.entries().front().map(ActivityEntry::id)
+        {
+            self.expanded
+                .retain(|(conn, id)| *conn != connection || *id >= oldest);
+        }
         if self.shown != Some(connection) {
             if error {
                 self.labels_stale = true;
@@ -224,13 +232,6 @@ impl ActivityView {
             }
         }
         if removed > 0 {
-            if !self.expanded.is_empty()
-                && let Some(log) = self.activity.log(connection)
-                && let Some(oldest) = log.entries().front().map(ActivityEntry::id)
-            {
-                self.expanded
-                    .retain(|(conn, id)| *conn != connection || *id >= oldest);
-            }
             // Remove the rows of the removed entries, so the other rows keep
             // their place and the reader keeps the position.
             let header = !self.errors_only;
@@ -647,8 +648,11 @@ impl ActivityView {
         let long = sql.is_some() && log_row::has_long_code_block(&message);
         let shown = self.shown;
         let expanded = shown.is_some_and(|conn| self.expanded.contains(&(conn, id)));
-        let open_connection =
-            shown.filter(|connection| *connection != crate::activity::APPLICATION);
+        let open_connection = entry
+            .can_open_sql_in_tab()
+            .then_some(shown)
+            .flatten()
+            .filter(|connection| *connection != crate::activity::APPLICATION);
         div()
             .id(("activity-entry", id))
             .test_support()
@@ -681,8 +685,8 @@ impl ActivityView {
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(gpui_kit::assets::IconName::ExternalLink))
-                                    .tooltip("Open in new tab")
-                                    .accessibility_label("Open in new tab")
+                                    .tooltip("Open query in new tab")
+                                    .accessibility_label("Open query in new tab")
                                     .on_click(move |_, _, cx| {
                                         let _ = view.update(cx, |_, cx| {
                                             cx.emit(ActivityViewEvent::OpenSql {
@@ -763,7 +767,14 @@ impl ActivityView {
 fn format_copy_entry(entry: &ActivityEntry) -> String {
     let time = timestamp_label(entry.timestamp);
     match entry.sql() {
-        Some(sql) => format!("[{time}] {}\n{sql}", entry.text),
+        Some(sql) => {
+            let indented = sql
+                .split('\n')
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("[{time}] {}\n{indented}", entry.text)
+        }
         None => format!("[{time}] {}", entry.text),
     }
 }

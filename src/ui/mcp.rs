@@ -15,6 +15,9 @@ use transport::{Client, Server};
 type Reply = Result<Value, &'static str>;
 const MAX_RUNNING: usize = 4;
 const MAX_RESULTS: usize = 8;
+/// Cap blocked-query SQL recorded in Activity so repeated rejected calls cannot
+/// quickly evict a connection's Activity history.
+const MAX_BLOCKED_SQL: usize = 4 * 1024;
 
 #[derive(Default)]
 pub(super) struct Access {
@@ -209,11 +212,17 @@ impl Qrow {
         severity: Severity,
         message: &str,
         sql: &str,
+        blocked: bool,
         cx: &mut Context<Self>,
     ) {
         let mut entry = ActivityEntry::new(severity, format!("MCP: {message}")).with_source("MCP");
         if sql.len() <= query::MAX_SQL && !sql.contains('\0') {
-            entry = entry.with_sql(sql);
+            if blocked {
+                let bounded = truncate_utf8(sql, MAX_BLOCKED_SQL);
+                entry = entry.with_blocked_sql(bounded);
+            } else {
+                entry = entry.with_sql(sql);
+            }
         }
         self.record_activity(id, entry, cx);
     }
@@ -358,6 +367,7 @@ impl Qrow {
                         Severity::Info,
                         "Blocked a query by the read-only rule",
                         &query.sql,
+                        true,
                         cx,
                     );
                 })?;
@@ -379,7 +389,14 @@ impl Qrow {
                         })
                     }),
                 );
-                self.mcp_activity_with_sql(id, Severity::Info, "Submitted query", &query.sql, cx);
+                self.mcp_activity_with_sql(
+                    id,
+                    Severity::Info,
+                    "Submitted query",
+                    &query.sql,
+                    false,
+                    cx,
+                );
                 worker.run(profile, query.sql);
                 let started = Instant::now();
                 self.mcp.running.push(Running {
@@ -426,6 +443,17 @@ impl Qrow {
     }
 }
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn format_duration(duration: Duration) -> String {
     format!("{:.2} s", duration.as_secs_f64())
 }
@@ -452,7 +480,7 @@ fn with_duration(message: &str, duration: Duration) -> String {
 mod tests {
     use super::{
         Access, Arc, Client, DatabaseConnector, Duration, Instant, Preview, Profile, Running, Uuid,
-        Worker, format_completed, json, mpsc, query, with_duration,
+        Worker, format_completed, json, mpsc, query, truncate_utf8, with_duration,
     };
 
     fn running(worker: Worker) -> Running {
@@ -493,6 +521,8 @@ mod tests {
             ),
             "Query failed. Check the connection and SQL in Qrow. (0.45 s)"
         );
+        assert_eq!(truncate_utf8("SELECT 1", 100), "SELECT 1");
+        assert_eq!(truncate_utf8("SELECT '長い'", 11), "SELECT '長");
     }
 
     #[test]
