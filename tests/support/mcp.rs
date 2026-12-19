@@ -28,7 +28,7 @@ impl Client {
         let config: Value =
             serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
         assert_eq!(
-            config["mcpServers"]["qrow"]["args"],
+            config["mcpServers"]["Qrow"]["args"],
             json!(["mcp", app.data_dir().join("mcp.json")])
         );
         app.click(cx, "mcp-codex");
@@ -37,7 +37,7 @@ impl Client {
                 .unwrap()
                 .text()
                 .unwrap()
-                .starts_with("[mcp_servers.qrow]")
+                .starts_with("[mcp_servers.Qrow]")
         );
         app.press(cx, "escape");
         app.wait_gone(cx, "settings-content");
@@ -75,6 +75,17 @@ impl Client {
         };
         let init = client.request(app,cx,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        let server_info = &init["result"]["serverInfo"];
+        assert_eq!(server_info["name"], "Qrow");
+        assert_eq!(server_info["title"], "Qrow");
+        assert_eq!(server_info["websiteUrl"], "https://qrow.dev");
+        assert_eq!(server_info["icons"][0]["mimeType"], "image/png");
+        assert_eq!(server_info["icons"][0]["sizes"], json!(["256x256"]));
+        assert!(
+            server_info["icons"][0]["src"]
+                .as_str()
+                .is_some_and(|src| src.starts_with("data:image/png;base64,"))
+        );
         client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         client
     }

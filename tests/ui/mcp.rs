@@ -128,7 +128,7 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     app.click(cx, "mcp-claude");
     let config: serde_json::Value =
         serde_json::from_str(&cx.read_from_clipboard().unwrap().text().unwrap()).unwrap();
-    let endpoint = std::path::Path::new(config["mcpServers"]["qrow"]["args"][1].as_str().unwrap());
+    let endpoint = std::path::Path::new(config["mcpServers"]["Qrow"]["args"][1].as_str().unwrap());
     assert!(endpoint.exists());
     app.press(cx, "escape");
     app.dispatch(cx, qrow::ui::NewWorkspace);

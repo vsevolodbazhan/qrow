@@ -5,6 +5,7 @@ use gpui_kit::{AssetSource, SharedString};
 pub(crate) const SPARK_ICON: &str = "connection-type-icons/apache-spark.svg";
 pub(crate) const POSTGRES_ICON: &str = "connection-type-icons/postgres.svg";
 pub(crate) const APP_ICON: &str = "app-icons/qrow-256.png";
+pub(crate) const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/app-icons/qrow-256.png");
 const TRINO_ICON: &str = "connection-type-icons/trino.svg";
 pub(crate) fn connection_icon(database_type: crate::model::DatabaseType) -> &'static str {
     match database_type {
@@ -125,9 +126,7 @@ impl AssetSource for Assets {
             ))));
         }
         if path == APP_ICON {
-            return Ok(Some(Cow::Borrowed(include_bytes!(
-                "../assets/app-icons/qrow-256.png"
-            ))));
+            return Ok(Some(Cow::Borrowed(APP_ICON_BYTES)));
         }
         if let Some(icon) = QrowIconAssets.load(path)? {
             return Ok(Some(icon));
