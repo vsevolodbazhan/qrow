@@ -752,6 +752,8 @@ fn a_read_only_connection_reads_blocks_writes_and_keeps_its_session(cx: &mut Tes
     let app = TestApp::launch_with(cx, workspace, credentials);
     app.click(cx, "run");
     app.wait_cell(cx, 0, 1, "on");
+    app.run_complete(cx, "SELECT date'2026-11-01'::text AS value");
+    app.wait_cell(cx, 0, 1, "2026-11-01");
     app.run_complete(cx, "SELECT pg_backend_pid()::text AS value");
     let pid = app.update(cx, |window, _| cell(window, 0, 1)).unwrap();
 

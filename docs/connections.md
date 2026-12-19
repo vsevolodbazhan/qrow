@@ -160,6 +160,9 @@ settings and exported workspaces keep the setting.
 - The check reads keywords. It does not parse SQL. It can block a statement
   that only reads, for example a query of a column with the name `update`
   without quotes. Put such names in quotes.
+- You can write a date with or without a space, for example `DATE '2026-11-01'`
+  or `DATE'2026-11-01'`. If Qrow cannot identify the end of a string after
+  another SQL type, add a space before the opening quote.
 - The check cannot see what a function does. On Kyuubi and Trino, a function
   with side effects can change data. On Postgres, the session setting rejects
   most writes. Some functions, for example `pg_terminate_backend` or

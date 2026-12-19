@@ -159,8 +159,9 @@ fn check_with(sql: &str, database_type: DatabaseType, strict_auto_run: bool) -> 
 /// Returns whether the server can split a token at another place than the
 /// lexer of Qrow. A prefix can change the escape rules of a string, for
 /// example Spark `r'\'` and `X'..'`, and a name can contain `$` in Postgres,
-/// so a string right after a name is ambiguous. Postgres `E'..'` is the one
-/// prefix that the lexer knows. Trino does not nest comments.
+/// so a string right after a name is ambiguous. DATE uses ordinary
+/// string rules. The lexer handles Postgres `E'..'` explicitly. Trino does
+/// not nest comments.
 fn ambiguous(
     sql: &str,
     previous: Option<&(std::ops::Range<usize>, Kind)>,
@@ -189,9 +190,10 @@ fn ambiguous(
             // Postgres names can contain any character that is not ASCII,
             // for example U+0301.
             .is_some_and(|c| c.is_alphanumeric() || c == '_' || !c.is_ascii())
-        && !(database_type == DatabaseType::Postgres
-            && prefix.eq_ignore_ascii_case("e")
-            && text.starts_with('\''))
+        && !(text.starts_with('\'')
+            // The Postgres lexer treats the final E in DATE as an escape prefix.
+            && (prefix.eq_ignore_ascii_case("date") && !text.contains('\\')
+                || database_type == DatabaseType::Postgres && prefix.eq_ignore_ascii_case("e")))
 }
 
 fn is_word(text: &str, kind: Kind) -> bool {
@@ -447,6 +449,25 @@ mod tests {
             ] {
                 assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
             }
+        }
+    }
+
+    #[test]
+    fn compact_date_literals_keep_statement_boundaries() {
+        for dialect in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            let sql = "SELECT as_of FROM costs WHERE as_of >= date'2026-11-01' ORDER BY as_of;";
+            assert!(allowed(sql, dialect));
+            assert!(check_auto_run("SELECT DaTe'2026-11-01'", dialect).is_ok());
+            assert!(!allowed(&format!("{sql} DELETE FROM costs"), dialect));
+            assert!(!allowed(
+                r"SELECT date'2026-11-01\'; DELETE FROM costs; -- '",
+                dialect
+            ));
+            assert!(!allowed("SELECT otherdate'2026-11-01'", dialect));
         }
     }
 
