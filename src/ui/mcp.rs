@@ -103,13 +103,13 @@ impl Access {
         let args = ["mcp", self.endpoint.as_ref()?.to_str()?];
         if toml {
             Some(format!(
-                "[mcp_servers.qrow]\ncommand = {}\nargs = {}\n",
+                "[mcp_servers.Qrow]\ncommand = {}\nargs = {}\n",
                 json!(command),
                 json!(args)
             ))
         } else {
             serde_json::to_string_pretty(
-                &json!({"mcpServers":{"qrow":{"command":command,"args":args}}}),
+                &json!({"mcpServers":{"Qrow":{"command":command,"args":args}}}),
             )
             .ok()
         }

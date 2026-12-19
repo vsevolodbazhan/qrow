@@ -10,7 +10,7 @@ default-members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 homepage = "https://qrow.dev"
@@ -112,6 +112,7 @@ embed-resource = "=3.0.11"
 qrow-core = { path = "crates/qrow-core" }
 anyhow.workspace = true
 async-channel = { version = "2", optional = true }
+base64.workspace = true
 gpui-kit = { version = "=0.6.6", features = ["tree-sitter"], optional = true }
 # The location types of the editor's Go to Definition hook. GPUI Kit uses the
 # same version and does not export them.
@@ -133,7 +134,6 @@ security-framework.workspace = true
 
 [dev-dependencies]
 qrow-test-support = { path = "crates/qrow-test-support" }
-base64.workspace = true
 csv.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true

@@ -1,6 +1,18 @@
 //! The public MCP surface is a closed subset of the assistant capabilities.
 use super::*;
 use crate::assistant::broker::MAX_TOOL_OUTPUT_BYTES;
+use std::sync::OnceLock;
+
+fn server_icon_uri() -> &'static str {
+    static ICON: OnceLock<String> = OnceLock::new();
+    ICON.get_or_init(|| {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(crate::assets::APP_ICON_BYTES)
+        )
+    })
+}
 
 pub(super) const METADATA: &[(&str, &str, &str)] = &[
     (
@@ -134,8 +146,21 @@ impl Session {
                 *self = Self::Initializing;
                 success(
                     id,
-                    json!({"protocolVersion":version, "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"qrow","version":env!("CARGO_PKG_VERSION")}}),
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {
+                            "name": "Qrow",
+                            "title": "Qrow",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "websiteUrl": "https://qrow.dev",
+                            "icons": [{
+                                "src": server_icon_uri(),
+                                "mimeType": "image/png",
+                                "sizes": ["256x256"]
+                            }]
+                        }
+                    }),
                 )
             }
             _ if !matches!(self, Self::Ready) => error(id, -32600, "Initialize first"),
