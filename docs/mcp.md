@@ -46,7 +46,11 @@ it reads to a model provider. Check the connection notes and the contents of
 shared catalogs and dbt projects before you allow access.
 
 Turn off a connection to stop its queries and remove its cached results.
-Saving or deleting the connection also removes access. Turning off MCP,
+Saving or deleting the connection also removes access. If you save a
+connection that has MCP access, a notification tells you that access is off.
+To restore access, turn the connection on again in **Settings → MCP**.
+
+Turning off MCP,
 changing workspaces, or quitting closes all clients and clears all grants.
 Enable access again when you return. The client configuration stays valid
 for the same workspace.

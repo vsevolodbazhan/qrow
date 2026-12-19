@@ -1218,6 +1218,9 @@ fn the_read_only_switch_saves_and_clears_the_setting(cx: &mut TestAppContext) {
     app.click(cx, "connection-read-only");
     app.click(cx, "save-profile");
     app.wait_gone(cx, "save-profile");
+    app.update(cx, |window, _| {
+        assert!(window.try_find("mcp-access-removed").is_none());
+    });
     app.wait_until(
         cx,
         "the writable profile",

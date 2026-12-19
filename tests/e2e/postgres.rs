@@ -749,9 +749,12 @@ fn a_read_only_connection_reads_blocks_writes_and_keeps_its_session(cx: &mut Tes
     let (mut workspace, credentials) =
         workspace("SELECT current_setting('default_transaction_read_only') AS value");
     workspace.profiles[0].read_only = true;
+    let id = workspace.profiles[0].id;
     let app = TestApp::launch_with(cx, workspace, credentials);
     app.click(cx, "run");
     app.wait_cell(cx, 0, 1, "on");
+    app.run_complete(cx, "SELECT date'2026-11-01'::text AS value");
+    app.wait_cell(cx, 0, 1, "2026-11-01");
     app.run_complete(cx, "SELECT pg_backend_pid()::text AS value");
     let pid = app.update(cx, |window, _| cell(window, 0, 1)).unwrap();
 
@@ -763,6 +766,20 @@ fn a_read_only_connection_reads_blocks_writes_and_keeps_its_session(cx: &mut Tes
     // The blocked statement keeps the session of the tab.
     app.run_complete(cx, "SELECT pg_backend_pid()::text AS value");
     app.wait_cell(cx, 0, 1, &pid);
+
+    let mut client = crate::support::mcp::Client::enable(&app, cx, id);
+    app.context_menu(cx, connection_row(id));
+    app.choose(cx, "popup-menu", "Edit");
+    app.wait_for(cx, "connection-read-only");
+    app.scroll_to(cx, "connection-read-only");
+    app.click(cx, "connection-read-only");
+    app.click(cx, "save-profile");
+    app.wait_gone(cx, "save-profile");
+    app.wait_for(cx, "mcp-access-removed");
+    let listed = client
+        .tool(&app, cx, "list_connections", serde_json::json!({}))
+        .unwrap();
+    assert_eq!(listed["connections"], serde_json::json!([]));
 }
 
 #[gpui_kit::test]
