@@ -2,6 +2,7 @@
 //! request queue and every database capability.
 use super::*;
 use crate::sync::LockExt;
+use clients::ClientInfo;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::{
@@ -11,7 +12,7 @@ use std::{
     net::Shutdown,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -56,6 +57,7 @@ pub(super) struct Client {
     pub id: Uuid,
     connected: Arc<AtomicBool>,
     out: mpsc::SyncSender<Value>,
+    info: Arc<OnceLock<ClientInfo>>,
 }
 
 impl Client {
@@ -64,7 +66,17 @@ impl Client {
             id,
             connected: Arc::new(AtomicBool::new(true)),
             out,
+            info: Arc::default(),
         }
+    }
+
+    /// What the client reported in `initialize`, if it sent a name.
+    pub fn info(&self) -> Option<&ClientInfo> {
+        self.info.get()
+    }
+
+    pub(super) fn set_info(&self, info: ClientInfo) {
+        let _ = self.info.set(info);
     }
 
     pub fn connected(&self) -> bool {
@@ -154,7 +166,14 @@ impl Drop for Server {
         for socket in self.sockets.lock_unpoisoned().values() {
             let _ = socket.shutdown(Shutdown::Both);
         }
-        let _ = fs::remove_file(&self.endpoint);
+        // Another Qrow process can own the endpoint now. Leave its file.
+        let own = fs::read(&self.endpoint)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PathBuf>(&bytes).ok())
+            .is_some_and(|socket| socket == self.dir.path().join("mcp"));
+        if own {
+            let _ = fs::remove_file(&self.endpoint);
+        }
     }
 }
 
@@ -206,4 +225,22 @@ fn serve(
     }
     client.connected.store(false, Ordering::Release);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Server;
+
+    #[test]
+    fn stopping_keeps_an_endpoint_that_another_server_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("mcp.json");
+        let (wake, _) = async_channel::bounded(1);
+        let first = Server::start(endpoint.clone(), wake.clone()).unwrap();
+        let second = Server::start(endpoint.clone(), wake).unwrap();
+        drop(first);
+        assert!(endpoint.is_file());
+        drop(second);
+        assert!(!endpoint.exists());
+    }
 }

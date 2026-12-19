@@ -9,20 +9,21 @@ with the built-in [assistant](assistant.md) off.
 1. Open the workspace.
 2. Open **Settings → MCP** and turn on **Enable MCP**.
 3. Turn on only the connections that the client can use.
-4. Under **Clients**, copy the configuration for your client. If you already
-   have other servers, add only the Qrow entry.
-   - For [Claude Code](https://code.claude.com/docs/en/mcp), use **Copy JSON**
-     for a local `.mcp.json` file in your project. Keep the file private.
-   - For [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers),
-     use **Copy JSON** in the desktop configuration file.
-   - For [Codex](https://developers.openai.com/codex/mcp/), use **Copy TOML**
-     in your user `config.toml` file.
+4. Under **Clients**, click **Copy prompt**. Paste the prompt into your agent,
+   for example Claude Code or Codex. The agent adds Qrow to its MCP servers.
+   To set up an app that cannot change its own settings, such as Claude
+   Desktop, paste the prompt into another agent and name the app.
 5. Restart the client or reconnect the server. Ask the client to list the
    available connections and run `SELECT 1` on one of them.
 
-The configuration has the paths to the executable and the workspace's local
-socket information. It has no database password or token. Copy it again if
-you move the app or change workspaces. The demo cannot serve MCP requests.
+The prompt has the path to the executable and the argument `mcp`. If Qrow
+runs with `QROW_DATA_DIR`, the prompt also names the endpoint file in that
+directory. The prompt has no database password or token. The same setup
+works in all workspaces. Copy the prompt again if you move the app. The demo
+cannot serve MCP requests.
+
+Configurations from Qrow 0.8.0 also name a workspace file. If that file is
+missing, `qrow mcp` uses the current workspace.
 
 ## Browser sign-in
 
@@ -36,6 +37,20 @@ account can request one for an enabled connection. If you cancel the query,
 it will not run after sign-in. A shared OpenID Connect sign-in can continue
 for other requests. You can cancel it in **Sign-ins**. If you change accounts,
 enable the affected connections again.
+
+## See connected clients
+
+**Settings → MCP → Clients** lists the clients that connected in the last 30
+days, with the name that each client reports:
+
+- A connected client shows a dot and **Connected**, or its number of sessions.
+  The dot is blue while the client runs a query.
+- Other clients show when they last connected, for example **3 days ago**.
+
+Qrow keeps this list on the computer, in `mcp-clients.json`, for all
+workspaces. It removes a client 30 days after its last connection. A client
+that you remove from your agent stays in the list until then. Clients choose
+their own names, so the list does not prove which program connected.
 
 ## Control access
 
@@ -52,8 +67,7 @@ To restore access, turn the connection on again in **Settings → MCP**.
 
 Turning off MCP,
 changing workspaces, or quitting closes all clients and clears all grants.
-Enable access again when you return. The client configuration stays valid
-for the same workspace.
+Enable access again when you return. The client setup stays valid.
 
 Each query uses a separate session with the connection's credentials. It
 cannot use a tab's transaction or change the editor. Qrow applies the
@@ -66,8 +80,9 @@ read sensitive data or use substantial server resources.
 ## Review queries in Activity
 
 Open [Activity](activity.md) (**⇧⌘U** or the **Activity** button in the status
-bar) and select the connection to see the queries that MCP clients ran. Entries
-appear under **MCP** with:
+bar) and select the connection to see the queries that MCP clients ran. Each
+entry shows the client in its source, for example **MCP (Codex)**, or **MCP**
+if the client sent no name. Entries have:
 
 - The submitted SQL, with **Copy query** and **Open query in new tab**.
 - Blocked read-only statements (up to 4 KiB), with **Copy query**.
@@ -80,9 +95,10 @@ change workspaces.
 
 ## Tools and limits
 
-The client starts `qrow mcp` with the path from the configuration. This
-process forwards [stdio messages](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-through a local socket to the running app. It does not open the workspace
+The client starts `qrow mcp`. This process reads `mcp.json` in the local
+data directory to find the socket of the running app. It forwards
+[stdio messages](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+through that socket. It does not open the workspace
 or read the credential store.
 
 | Tool | Use |

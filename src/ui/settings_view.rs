@@ -1,5 +1,6 @@
 use super::setting_row::{Rows, Tone, row_message};
 use super::shortcuts_page::ResetPage;
+use super::status_dot::DotStatus;
 use super::unit_input::unit_input;
 use super::*;
 use crate::model::{
@@ -1086,36 +1087,66 @@ impl Qrow {
             ));
         }
         page = page.group(connections);
-        let mut clients = SettingGroup::new().title("Clients");
-        for (id, title, button, toml) in [
-            (
-                "mcp-claude",
-                "Claude Code and Claude Desktop",
-                "Copy JSON",
-                false,
-            ),
-            ("mcp-codex", "Codex", "Copy TOML", true),
-        ] {
-            let owner = cx.weak_entity();
-            clients = clients.item(setting_row(
-                title.into(),
-                "".into(),
-                &["mcp", "config"],
-                false,
-                move |_, _| {
-                    let owner = owner.clone();
-                    Button::new(id)
-                        .label(button)
-                        .disabled(!available)
-                        .on_click(move |_, _, cx| {
-                            let Some(owner) = owner.upgrade() else { return };
-                            if let Some(config) = owner.read(cx).mcp.config(toml) {
-                                cx.write_to_clipboard(ClipboardItem::new_string(config));
-                            }
-                        })
-                },
-            ));
-        }
+        let owner = cx.weak_entity();
+        let clients = SettingGroup::new().title("Clients").item(setting_row(
+            "Add a client".into(),
+            "".into(),
+            &["mcp", "client", "prompt", "config"],
+            false,
+            move |_, _| {
+                let owner = owner.clone();
+                Button::new("mcp-copy-prompt")
+                    .label("Copy prompt")
+                    .disabled(!available)
+                    .on_click(move |_, _, cx| {
+                        let Some(owner) = owner.upgrade() else { return };
+                        if let Some(prompt) = owner.read(cx).mcp.prompt() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                        }
+                    })
+            },
+        ));
+        let clients = self
+            .mcp
+            .client_rows()
+            .into_iter()
+            .fold(clients, |group, row| {
+                let state = match row.sessions {
+                    0 => row.last_connected,
+                    1 => "Connected".into(),
+                    n => format!("{n} sessions"),
+                };
+                let dot = (row.sessions > 0).then_some(if row.working {
+                    DotStatus::Working
+                } else {
+                    DotStatus::Connected
+                });
+                let id = SharedString::from(format!("mcp-client-{}", row.name));
+                let label = SharedString::from(format!("{}, {state}", row.label));
+                let state = SharedString::from(state);
+                group.item(setting_row(
+                    row.label.into(),
+                    "".into(),
+                    &["mcp", "client"],
+                    false,
+                    move |_, cx| {
+                        h_flex()
+                            .id(id.clone())
+                            .test_support()
+                            .role(Role::Label)
+                            .aria_label(label.clone())
+                            .gap_2()
+                            .items_center()
+                            .children(dot.map(|dot| dot.dot(cx)))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(state.clone()),
+                            )
+                    },
+                ))
+            });
         page.group(clients)
     }
 

@@ -392,11 +392,14 @@ Also make the WOFF2 subsets of the [website](../website/README.md) again.
 ## Generated icon assets
 
 The executable embeds [the small application icon](../assets/app-icons/qrow-256.png)
-for the About dialog. The Linux archive installs it as the launcher icon. The
+for the About dialog. The Linux archive installs it as the launcher icon.
+The executable also embeds [the MCP icon](../assets/app-icons/qrow-64.png),
+which [MCP](mcp.md) clients receive first because some clients reject large
+inline icons. The
 Windows executable also embeds [the Windows icon](../assets/app-icons/windows/qrow.ico)
 as a resource, with sizes from 16 to 256 pixels. Explorer, the title bar, the
 taskbar, and Alt+Tab show it. After a change of the
-[source icon](../assets/app-icons/macos/qrow.png), make both assets again:
+[source icon](../assets/app-icons/macos/qrow.png), make all three assets again:
 
 ```sh
 uv run --locked python scripts/generate/app_icon.py
