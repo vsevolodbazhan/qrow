@@ -102,6 +102,17 @@ fn initial_window_placement(
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) {
+        let Some(endpoint) = std::env::args_os().nth(2) else {
+            eprintln!("Copy the client configuration from Settings > MCP.");
+            std::process::exit(2);
+        };
+        if let Err(error) = ui::mcp_bridge(std::path::Path::new(&endpoint)) {
+            eprintln!("Open the workspace and enable MCP in Qrow: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let environment = if std::env::args().any(|arg| arg == "--demo") {
         Environment::demo()
     } else {

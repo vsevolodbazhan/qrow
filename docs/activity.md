@@ -40,7 +40,7 @@ Each entry is a row with lanes, like an entry in the
 
 1. The time of the entry. The copied text also has the date.
 2. An error icon, if the entry is an error. Errors also use the error color.
-3. The source of the entry: the tab name, or **dbt**, **Schemas**, or
+3. The source of the entry: the tab name, or **dbt**, **Schemas**, **MCP**, or
    **Sign-in** for work without a tab, or **Updates** in the **Qrow** log.
    A long tab name ends in an ellipsis. Point to it to see the full name in a
    tooltip. The tooltip shows only when the name is cut.
@@ -54,13 +54,23 @@ Each entry is a row with lanes, like an entry in the
 | Keep-alive | The tab, the outcome, and the duration. A failed keep-alive tells that it closed the session. |
 | Session | Opened, closed, and idle disconnect, for each tab of the connection. |
 | Query | The tab submitted a query, then the query finished, failed, or was cancelled. |
+| [MCP](mcp.md) | A local client submitted a query with its SQL, then it finished with its row count and duration, failed, or was cancelled. Blocked statements also appear with their SQL. |
 | Updates | In the **Qrow** log: the result of each check, the download, and the installation. A failed automatic check is not an error, so a computer that is offline does not show an unread error every hour. A failed manual check, download, or installation is an error. |
 
-Activity does not show SQL text or query errors. Point to the entry of a tab,
-or move the keyboard focus to it, to show the **Show tab** arrow. Click it to
-see the tab of the query and its Logs, which have the details. An entry of a
-closed tab stays, without **Show tab**. The copied text of an entry of a tab
-starts with the tab name, for example `Query 3: Submitted a query`.
+Activity does not show SQL text or query errors for query tabs. Point to the
+entry of a tab, or move the keyboard focus to it, to show the **Show tab**
+arrow. Click it to see the tab of the query and its Logs, which have the
+details. An entry of a closed tab stays, without **Show tab**. The copied text
+of an entry of a tab starts with the tab name, for example `Query 3: Submitted
+a query`.
+
+Entries for [MCP](mcp.md) queries have no tab, so Activity shows their SQL in a
+code block. Submitted queries have **Copy query** and **Open query in new
+tab**; blocked queries have **Copy query** only. A query longer than five lines
+or 600 characters starts collapsed with **Expand query** and **Collapse
+query**. **Open query in new tab** closes Activity and opens the SQL in a new
+tab of that connection. **Copy all activity** includes the indented SQL of MCP
+entries.
 
 A refresh of shared metadata goes to the Activity of the connection that ran it.
 
@@ -89,7 +99,7 @@ to open the tab. The Activity entry keeps its error color after the error
 becomes seen.
 
 A blue dot means that at least one connection shows **In use**. This includes
-query or session work, metadata refreshes, and assistant turns. An unread error
+query or session work, MCP queries, metadata refreshes, and assistant turns. An unread error
 takes priority over work. The tooltip shows
 **Activity** and its keyboard shortcut on the first line.
 The name and shortcut share a vertical center.

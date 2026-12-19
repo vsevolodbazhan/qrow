@@ -10,6 +10,7 @@ mod connections;
 mod dbt;
 mod export;
 mod logs;
+mod mcp;
 mod perf;
 mod queries;
 mod sessions;

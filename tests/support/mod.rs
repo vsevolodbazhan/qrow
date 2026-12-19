@@ -6,6 +6,7 @@
 pub mod assistant;
 pub mod evidence;
 pub mod fixture;
+pub mod mcp;
 pub mod oidc;
 #[allow(unused_imports)]
 pub use qrow_test_support::perf;
@@ -1056,10 +1057,17 @@ impl TestApp {
     /// sidebar item.
     /// Selects a page of the Settings window in its sidebar.
     pub fn settings_page(&self, cx: &mut TestAppContext, title: &str) {
-        let index = ["Appearance", "Export", "Assistant", "Shortcuts", "Updates"]
-            .iter()
-            .position(|page| *page == title)
-            .unwrap_or_else(|| panic!("No Settings page {title}"));
+        let index = [
+            "Appearance",
+            "Export",
+            "Assistant",
+            "MCP",
+            "Shortcuts",
+            "Updates",
+        ]
+        .iter()
+        .position(|page| *page == title)
+        .unwrap_or_else(|| panic!("No Settings page {title}"));
         let item = ElementId::Name(format!("0-{index}").into());
         self.update(cx, |window, cx| {
             let element = elements(window)

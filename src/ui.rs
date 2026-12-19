@@ -17,6 +17,8 @@ mod export_dialog;
 pub use export_dialog::ExportJobs;
 mod format_sql;
 mod log_row;
+mod mcp;
+pub use mcp::bridge as mcp_bridge;
 mod motion;
 mod output;
 mod palette;
@@ -974,6 +976,7 @@ struct PendingQuit {
 }
 
 pub struct Qrow {
+    mcp: mcp::Access,
     settings: Settings,
     assistant: AssistantWorkspace,
     assistant_state: assistant_view::AssistantState,
@@ -1431,6 +1434,7 @@ impl Qrow {
             .map(|local| storage::window_state_path(local));
         let last_saved_settings = Some(workspace.settings.clone());
         let mut this = Self {
+            mcp: mcp::Access::new(workspace_local.as_deref().filter(|_| saver.is_some())),
             settings: workspace.settings,
             assistant: workspace.assistant,
             assistant_state,
@@ -1902,6 +1906,7 @@ impl Qrow {
             return;
         }
         self.finished = true;
+        self.mcp.shutdown();
         self.flush_window_bounds(true, cx);
         cx.global::<ExportJobs>().cancel();
         self.sign_in_ui.cancel_all();
@@ -1956,6 +1961,7 @@ impl Qrow {
             }
         }
         self.catalog.wait_for_shutdown(deadline);
+        self.mcp.wait_for_shutdown(deadline);
         if !cx
             .global::<ExportJobs>()
             .cancel_and_wait(Duration::from_secs(2))
@@ -1965,7 +1971,7 @@ impl Qrow {
     }
     fn active_work_description(&self, cx: &App) -> Option<&'static str> {
         let assistant = self.assistant_working();
-        let query = self.tabs.iter().any(|tab| tab.busy);
+        let query = self.mcp.busy() || self.tabs.iter().any(|tab| tab.busy);
         if cx.global::<ExportJobs>().active_count() > 0 {
             return Some(if assistant || query {
                 "Exports and other work are still running. Quit now to stop them?"
@@ -2235,6 +2241,7 @@ impl Qrow {
     /// the next timed step (autosave, window bounds, quit, connection form
     /// save, or catalog tool call), or `None` when idle.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
+        let mcp_delay = self.tick_mcp(cx);
         let mut changed = self.drain_workers(cx);
         let catalog_changed = self.drain_catalogs(cx);
         if catalog_changed {
@@ -2277,6 +2284,9 @@ impl Qrow {
         };
         if let Some(since) = self.dirty {
             schedule(Duration::from_millis(400).saturating_sub(since.elapsed()));
+        }
+        if let Some(delay) = mcp_delay {
+            schedule(delay);
         }
         if let Some(delay) = window_bounds_delay {
             schedule(delay);
@@ -2817,6 +2827,7 @@ impl Qrow {
                 let had_profiles = !self.profiles.is_empty();
                 let previous = self.profiles.iter().find(|p| p.id == id).cloned();
                 let action = profile_save_action(previous.as_ref(), &profile, password_changed);
+                self.revoke_mcp(id, cx);
                 if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == id) {
                     *existing = profile.clone();
                 } else {
@@ -3116,6 +3127,17 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.add_tab_with_sql(profile, String::new(), window, cx)
+    }
+
+    /// Adds a new tab on `profile` populated with `sql`.
+    fn add_tab_with_sql(
+        &mut self,
+        profile: Option<Uuid>,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let number = self
             .tabs
             .iter()
@@ -3129,7 +3151,9 @@ impl Qrow {
             .max()
             .unwrap_or(0)
             + 1;
-        let tab = self.make_tab(SavedTab::new(number, profile), window, cx);
+        let mut saved = SavedTab::new(number, profile);
+        saved.sql = sql;
+        let tab = self.make_tab(saved, window, cx);
         self.tabs.push(tab);
         self.tabs.len() - 1
     }
@@ -5014,6 +5038,7 @@ impl Qrow {
             self.activity
                 .update(cx, |activity, cx| activity.tab_closed(tab, cx));
         }
+        self.revoke_mcp(id, cx);
         self.activity
             .update(cx, |activity, cx| activity.remove(id, cx));
         self.profiles.retain(|p| p.id != id);

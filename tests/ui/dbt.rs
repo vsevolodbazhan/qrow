@@ -1318,3 +1318,57 @@ fn the_dbt_details_close_after_the_focused_filter_leaves(cx: &mut TestAppContext
         });
     }
 }
+
+#[gpui_kit::test]
+fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAppContext) {
+    use crate::support::mcp::Client;
+    use serde_json::json;
+    let (app, manifest, id) = launch_project_with_columns(
+        cx,
+        &dbt_manifest::generate(&shape()),
+        DbtRefresh::Manual,
+        vec![qrow::catalog::CatalogColumn {
+            name: "booking_id".into(),
+            data_type: "BIGINT".into(),
+            comment: None,
+        }],
+    );
+    let mut client = Client::enable(&app, cx, id);
+    let schema = dbt_manifest::model_schema(1).replace("analytics_", "");
+    let relation = dbt_manifest::model_alias(1);
+    let model = dbt_manifest::model_id(1);
+    let base = json!({"connection_id":id});
+    let _ = client.tool(&app, cx, "catalog_list_schemas", base.clone());
+    app.wait_until(cx, "the MCP catalog", TIMEOUT, |_, cx| {
+        app.qrow.upgrade().unwrap().read(cx).catalog_loaded(id)
+    });
+    for (name, args, expected) in [
+        ("catalog_list_schemas", base.clone(), schema.as_str()),
+        (
+            "catalog_search",
+            json!({"connection_id":id,"column_pattern":"booking*"}),
+            "booking_id",
+        ),
+        (
+            "catalog_describe_table",
+            json!({"connection_id":id,"schema":schema,"relation":relation}),
+            model.as_str(),
+        ),
+        ("dbt_search", base, model.as_str()),
+        (
+            "dbt_describe",
+            json!({"connection_id":id,"model":model}),
+            model.as_str(),
+        ),
+        (
+            "dbt_lineage",
+            json!({"connection_id":id,"model":model}),
+            "resource_count",
+        ),
+    ] {
+        let value = client.tool(&app, cx, name, args).unwrap().to_string();
+        assert!(value.contains(expected), "{name}: {value}");
+        assert!(!value.contains(manifest.to_str().unwrap()));
+    }
+    assert_eq!(app.credentials.reads(), 0);
+}

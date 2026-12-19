@@ -85,9 +85,10 @@ backup file because it requires the portable `.qrow-workspace.json` format.
 
 Press **⌘,** or select **Qrow → Settings…** to open the Settings window. If
 the window is open, ⌘, brings it to the front. Press **⌘W** or **Escape**, or
-click the close button, to close it. Each change applies immediately and is
-saved for all workspaces, so the window has no **Done** button. A number that
-you type applies when it is complete. The window has a fixed size. You can
+click the close button, to close it. Changes apply immediately. Qrow saves
+them for all workspaces except [MCP access](mcp.md), which ends when you
+leave the workspace. A number that you type applies when it is complete.
+The window has a fixed size. You can
 minimize it, but you cannot zoom it or use it in full screen.
 
 The Appearance page shows the **Interface**, **Conversations**, **Editor**,

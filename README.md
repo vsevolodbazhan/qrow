@@ -27,6 +27,8 @@ and [Zed](https://zed.dev/).
   tests, lineage, and SQL from your dbt project.
 - **[Assistant](docs/assistant.md):** an optional AI assistant that runs on
   your own Codex or Claude Code.
+- [MCP](docs/mcp.md) lets local clients run read-only queries through the
+  connections you select.
 
 ## Limitations
 

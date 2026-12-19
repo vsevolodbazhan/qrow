@@ -730,3 +730,18 @@ fn selected_statements_run_sequentially_on_the_same_trino_session(cx: &mut TestA
     assert!(logs.contains("Submitted statement 1 of 3:\nUSE tpch.sf1;"));
     assert!(logs.contains("Submitted statement 3 of 3:\nUSE tpch.tiny;"));
 }
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run trino"]
+fn mcp_uses_the_trino_catalog_and_schema(cx: &mut TestAppContext) {
+    use crate::support::mcp::Client;
+    use serde_json::json;
+    let app = launch(cx, "SELECT 1");
+    let id = app.saved().profiles[0].id;
+    let mut client = Client::enable(&app, cx, id);
+    let sql = "SELECT current_catalog, current_schema";
+    let result = client
+        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .unwrap();
+    assert_eq!(result["rows"], json!([["tpch", "tiny"]]));
+}

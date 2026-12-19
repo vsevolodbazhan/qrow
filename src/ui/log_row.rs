@@ -19,6 +19,9 @@ const PARTS: u64 = 4;
 pub(super) const ROW_GROUP: &str = "log-row";
 /// The lines that a collapsed code block of an entry shows.
 pub(super) const PREVIEW_LINES: usize = 5;
+/// The characters that a collapsed code block shows before fading out, so a
+/// long single-line query also collapses.
+pub(super) const PREVIEW_CHARS: usize = 600;
 
 /// The code block of `message`: the lines after its first line, if any.
 pub(super) fn code_block(message: &str) -> Option<&str> {
@@ -27,7 +30,9 @@ pub(super) fn code_block(message: &str) -> Option<&str> {
 
 /// Whether the code block of `message` is longer than a collapsed block.
 pub(super) fn has_long_code_block(message: &str) -> bool {
-    code_block(message).is_some_and(|body| body.lines().nth(PREVIEW_LINES).is_some())
+    code_block(message).is_some_and(|body| {
+        body.lines().nth(PREVIEW_LINES).is_some() || body.chars().nth(PREVIEW_CHARS).is_some()
+    })
 }
 
 /// Cache measured connection-name widths across log rows so scrolling or
@@ -203,10 +208,16 @@ impl RenderOnce for LogRow {
         let faded = self.collapsed && has_long_code_block(&self.message);
         let body = body.map(|body| {
             if faded {
-                body.lines()
+                let preview = body
+                    .lines()
                     .take(PREVIEW_LINES)
                     .collect::<Vec<_>>()
-                    .join("\n")
+                    .join("\n");
+                if preview.chars().nth(PREVIEW_CHARS).is_some() {
+                    preview.chars().take(PREVIEW_CHARS).collect()
+                } else {
+                    preview
+                }
             } else {
                 body
             }

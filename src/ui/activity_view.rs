@@ -121,6 +121,11 @@ pub(super) struct Typography {
 pub(super) enum ActivityViewEvent {
     /// Show the query tab with this ID.
     ShowTab(Uuid),
+    /// Open SQL from an Activity entry in a new tab on `connection`.
+    OpenSql {
+        connection: Uuid,
+        sql: String,
+    },
     Closed,
     /// The connection whose currently visible errors were read.
     Seen(Uuid),
@@ -141,6 +146,8 @@ pub(super) struct ActivityView {
     connections: Vec<(Uuid, String)>,
     /// The closed tabs. A row of a closed tab has no Show Tab button.
     closed_tabs: HashSet<Uuid>,
+    /// Entries whose long SQL code blocks are currently expanded.
+    expanded: HashSet<(Uuid, u64)>,
     /// Whether the unseen error counts of the connection list changed.
     labels_stale: bool,
     typography: Option<Typography>,
@@ -177,6 +184,7 @@ impl ActivityView {
             connection,
             connections: Vec::new(),
             closed_tabs: HashSet::new(),
+            expanded: HashSet::new(),
             labels_stale: false,
             typography: None,
             focus: cx.focus_handle(),
@@ -202,6 +210,14 @@ impl ActivityView {
     ) {
         let error = entry.counts();
         let removed = self.activity.record(connection, entry);
+        if removed > 0
+            && !self.expanded.is_empty()
+            && let Some(log) = self.activity.log(connection)
+            && let Some(oldest) = log.entries().front().map(ActivityEntry::id)
+        {
+            self.expanded
+                .retain(|(conn, id)| *conn != connection || *id >= oldest);
+        }
         if self.shown != Some(connection) {
             if error {
                 self.labels_stale = true;
@@ -233,6 +249,7 @@ impl ActivityView {
 
     /// Forget a deleted connection.
     pub(super) fn remove(&mut self, connection: Uuid, cx: &mut Context<Self>) {
+        self.drop_expanded_for(connection);
         self.activity.remove(connection);
         self.connections.retain(|(id, _)| *id != connection);
         if self.shown == Some(connection) {
@@ -250,6 +267,7 @@ impl ActivityView {
         self.activity.clear_connections();
         self.connections.clear();
         self.closed_tabs.clear();
+        self.expanded.clear();
         self.labels_stale = false;
         if self
             .shown
@@ -410,8 +428,31 @@ impl ActivityView {
         });
     }
 
+    fn drop_expanded_for(&mut self, connection: Uuid) {
+        self.expanded.retain(|(conn, _)| *conn != connection);
+    }
+
+    fn toggle_expanded(&mut self, connection: Uuid, id: u64, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&(connection, id)) {
+            self.expanded.insert((connection, id));
+        }
+        if self.shown == Some(connection)
+            && let Some(log) = self.activity.log(connection)
+            && let Some(row_index) = self.rows.iter().position(|row| match row {
+                Row::Entry(pos) => log.entries().get(*pos).is_some_and(|e| e.id() == id),
+                Row::Trimmed => false,
+            })
+        {
+            self.scroller.update(cx, |list, cx| {
+                list.remeasure_items(row_index..row_index + 1, cx)
+            });
+        }
+        cx.notify();
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.shown {
+            self.drop_expanded_for(id);
             self.activity.clear(id);
             cx.emit(ActivityViewEvent::Seen(id));
             self.rebuild_rows(cx);
@@ -424,16 +465,14 @@ impl ActivityView {
         let Some(log) = self.shown.and_then(|id| self.activity.log(id)) else {
             return;
         };
-        let lines: Vec<_> =
-            self.rows
-                .iter()
-                .filter_map(|row| match row {
-                    Row::Trimmed => Some(TRIMMED_TEXT.to_owned()),
-                    Row::Entry(position) => log.entries().get(*position).map(|entry| {
-                        format!("[{}] {}", timestamp_label(entry.timestamp), entry.text)
-                    }),
-                })
-                .collect();
+        let lines: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Trimmed => Some(TRIMMED_TEXT.to_owned()),
+                Row::Entry(position) => log.entries().get(*position).map(format_copy_entry),
+            })
+            .collect();
         cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
     }
 
@@ -599,59 +638,144 @@ impl ActivityView {
             return div().into_any_element();
         };
         let tab = entry.tab.filter(|tab| !self.closed_tabs.contains(tab));
-        let error = entry
-            .is_error()
-            .then(|| format!("[{}] {}", timestamp_label(entry.timestamp), entry.text));
+        let error = entry.is_error().then(|| format_copy_entry(entry));
+        let sql = entry.sql().map(str::to_owned);
+        let message = match &sql {
+            Some(sql) => format!("{}\n{sql}", entry.message()),
+            None => entry.message().to_owned(),
+        };
+        let id = entry.id();
+        let long = sql.is_some() && log_row::has_long_code_block(&message);
+        let shown = self.shown;
+        let expanded = shown.is_some_and(|conn| self.expanded.contains(&(conn, id)));
+        let open_connection = entry
+            .can_open_sql_in_tab()
+            .then_some(shown)
+            .flatten()
+            .filter(|connection| *connection != crate::activity::APPLICATION);
         div()
-            .id(("activity-entry", entry.id()))
+            .id(("activity-entry", id))
             .test_support()
             .w_full()
             .child(
-                LogRow::new(
-                    ("activity-row", entry.id()),
-                    entry.id(),
-                    entry.message().to_owned(),
-                )
-                .time(entry.timestamp)
-                .error(entry.is_error())
-                .source(Some(entry.title.clone().unwrap_or_default()))
-                .typography(typography.family, typography.size, typography.line_height)
-                .when_some(error, |row, error| {
-                    row.action(
-                        Button::new(("activity-copy", entry.id()))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Copy)
-                            .tooltip("Copy error")
-                            .accessibility_label("Copy error")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
-                            }),
-                    )
-                })
-                .when_some(tab, |row, tab| {
-                    let view = view.downgrade();
-                    row.action(
-                        // On every row the arrow would repeat, so it shows
-                        // on hover and on keyboard focus only.
-                        Button::new(("activity-show-tab", entry.id()))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ArrowRight)
-                            .tooltip("Show tab")
-                            .accessibility_label("Show tab")
-                            .opacity(0.)
-                            .group_hover(log_row::ROW_GROUP, |style| style.opacity(1.))
-                            .focus_visible(|style| style.opacity(1.))
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |_, cx| {
-                                    cx.emit(ActivityViewEvent::ShowTab(tab));
-                                });
-                            }),
-                    )
-                }),
+                LogRow::new(("activity-row", id), id, message)
+                    .time(entry.timestamp)
+                    .error(entry.is_error())
+                    .source(Some(entry.title.clone().unwrap_or_default()))
+                    .typography(typography.family, typography.size, typography.line_height)
+                    .when_some(sql, |row, sql| {
+                        let copy_sql = sql.clone();
+                        let row = row.code_action(
+                            Button::new(("activity-copy-query", id))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit::assets::IconName::FileCode))
+                                .tooltip("Copy query")
+                                .accessibility_label("Copy query")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_sql.clone(),
+                                    ));
+                                }),
+                        );
+                        row.when_some(open_connection, |row, connection| {
+                            let view = view.downgrade();
+                            row.code_action(
+                                Button::new(("activity-open-tab", id))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(gpui_kit::assets::IconName::ExternalLink))
+                                    .tooltip("Open query in new tab")
+                                    .accessibility_label("Open query in new tab")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |_, cx| {
+                                            cx.emit(ActivityViewEvent::OpenSql {
+                                                connection,
+                                                sql: sql.clone(),
+                                            });
+                                        });
+                                    }),
+                            )
+                        })
+                    })
+                    .when(long, |row| {
+                        let label = if expanded {
+                            "Collapse query"
+                        } else {
+                            "Expand query"
+                        };
+                        let view = view.downgrade();
+                        row.collapsed(!expanded).code_action(
+                            Button::new(("activity-expand", id))
+                                .ghost()
+                                .xsmall()
+                                .icon(if expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .tooltip(label)
+                                .accessibility_label(label)
+                                .on_click(move |_, _, cx| {
+                                    if let Some(connection) = shown {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.toggle_expanded(connection, id, cx);
+                                        });
+                                    }
+                                }),
+                        )
+                    })
+                    .when_some(error, |row, error| {
+                        row.action(
+                            Button::new(("activity-copy", id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip("Copy error")
+                                .accessibility_label("Copy error")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
+                                }),
+                        )
+                    })
+                    .when_some(tab, |row, tab| {
+                        let view = view.downgrade();
+                        row.action(
+                            // On every row the arrow would repeat, so it shows
+                            // on hover and on keyboard focus only.
+                            Button::new(("activity-show-tab", id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ArrowRight)
+                                .tooltip("Show tab")
+                                .accessibility_label("Show tab")
+                                .opacity(0.)
+                                .group_hover(log_row::ROW_GROUP, |style| style.opacity(1.))
+                                .focus_visible(|style| style.opacity(1.))
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |_, cx| {
+                                        cx.emit(ActivityViewEvent::ShowTab(tab));
+                                    });
+                                }),
+                        )
+                    }),
             )
             .into_any_element()
+    }
+}
+
+fn format_copy_entry(entry: &ActivityEntry) -> String {
+    let time = timestamp_label(entry.timestamp);
+    match entry.sql() {
+        Some(sql) => {
+            let indented = sql
+                .split('\n')
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("[{time}] {}\n{indented}", entry.text)
+        }
+        None => format!("[{time}] {}", entry.text),
     }
 }
 
@@ -785,6 +909,19 @@ impl Qrow {
                 };
                 self.activity.update(cx, |view, cx| view.close(window, cx));
                 self.assistant_state.maximized = false;
+                self.activate(index, window, cx);
+            }
+            ActivityViewEvent::OpenSql { connection, sql } => {
+                if !self
+                    .profiles
+                    .iter()
+                    .any(|profile| profile.id == *connection)
+                {
+                    return;
+                }
+                self.activity.update(cx, |view, cx| view.close(window, cx));
+                self.assistant_state.maximized = false;
+                let index = self.add_tab_with_sql(Some(*connection), sql.clone(), window, cx);
                 self.activate(index, window, cx);
             }
             ActivityViewEvent::Closed => {

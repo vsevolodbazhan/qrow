@@ -17,3 +17,4 @@ For build and launch instructions, see the [project README](../README.md).
 | [Development](development.md) | Set up the tools, use hooks and CI, package the app, and maintain dependencies. |
 | [Testing](testing.md) | Run and write checks and tests, including tests with real servers and the desktop. |
 | [Assistant](assistant.md) | Architecture and features of AI-based assistant. |
+| [MCP](mcp.md) | Run read-only queries from a local client through the open workspace. |

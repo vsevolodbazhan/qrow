@@ -300,7 +300,13 @@ impl Qrow {
 
     /// Releases the sessions of a sign-in after a sign-out or a change of
     /// identity. SQL and downloaded results stay.
-    fn release_sign_in_sessions(&mut self, id: Uuid) {
+    fn release_sign_in_sessions(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        for index in 0..self.profiles.len() {
+            let profile = &self.profiles[index];
+            if profile.authentication.sign_in() == Some(id) {
+                self.revoke_mcp(profile.id, cx);
+            }
+        }
         let affected: Vec<usize> = (0..self.tabs.len())
             .filter(|&index| self.uses_sign_in(self.tabs[index].worker_profile, id))
             .collect();
@@ -541,7 +547,7 @@ impl Qrow {
                                 .and_then(|sign_in| sign_in.identity.clone());
                             if previous.is_some_and(|previous| previous.subject != identity.subject)
                             {
-                                self.release_sign_in_sessions(id);
+                                self.release_sign_in_sessions(id, cx);
                             }
                             if let Some(sign_in) =
                                 self.sign_ins.iter_mut().find(|sign_in| sign_in.id == id)
@@ -571,7 +577,7 @@ impl Qrow {
                     self.sign_in_ui.signing_out.remove(&id);
                     match result {
                         Ok(()) => {
-                            self.release_sign_in_sessions(id);
+                            self.release_sign_in_sessions(id, cx);
                             if let Some(sign_in) =
                                 self.sign_ins.iter_mut().find(|sign_in| sign_in.id == id)
                             {

@@ -1002,6 +1002,7 @@ impl Qrow {
                         self.settings.assistant.web_search,
                         shortcuts::action_display(&ToggleAssistant, cx),
                     ))
+                    .page(self.mcp_page(cx))
                     .page(self.shortcuts_page(cx));
                 match updates {
                     Some(page) => panel.page(page),
@@ -1009,6 +1010,113 @@ impl Qrow {
                 }
             })
             .into_any_element()
+    }
+
+    fn mcp_page(&self, cx: &Context<Self>) -> SettingPage {
+        let enabled = self.mcp.enabled();
+        let available = self.mcp.endpoint.is_some();
+        let owner = cx.weak_entity();
+        let failed = self.mcp.error;
+        let general = SettingGroup::new()
+            .title("Local server")
+            .item(setting_row_with_message(
+                "Enable MCP".into(),
+                if available {
+                    "Access ends when you leave the workspace."
+                } else {
+                    "Open a saved workspace to enable MCP."
+                }
+                .into(),
+                &["mcp", "access", "enable"],
+                false,
+                move |_, _| {
+                    let owner = owner.clone();
+                    Switch::new("enable-mcp")
+                        .checked(enabled)
+                        .disabled(!available)
+                        .accessibility_label("Enable MCP")
+                        .on_click(move |on, _, cx| {
+                            let _ = owner.update(cx, |this, cx| this.set_mcp(*on, cx));
+                        })
+                },
+                move |_| {
+                    failed.then(|| {
+                        (
+                            "mcp-start-error".into(),
+                            Tone::Error,
+                            "Could not start MCP. Check Activity.".into(),
+                        )
+                    })
+                },
+            ));
+        let mut page = SettingPage::new("MCP").resettable(false).group(general);
+        let mut connections = SettingGroup::new().title("Connections")
+            .description(if self.profiles.is_empty() { "Add a connection to share it." } else {
+                "Local clients can run read-only SQL and read results, notes, cached schemas and dbt metadata."
+            });
+        for profile in &self.profiles {
+            let id = profile.id;
+            let checked = self.mcp.allowed.contains(&id);
+            let owner = cx.weak_entity();
+            let label = format!("Allow MCP access to {}", profile.name);
+            connections = connections.item(setting_row(
+                profile.name.clone().into(),
+                "".into(),
+                &["mcp", "access"],
+                false,
+                move |_, _| {
+                    let owner = owner.clone();
+                    Switch::new(SharedString::from(format!("mcp-{id}")))
+                        .checked(checked)
+                        .disabled(!enabled)
+                        .accessibility_label(label.clone())
+                        .on_click(move |on, _, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                if !*on {
+                                    this.revoke_mcp(id, cx);
+                                } else if this.mcp.enabled()
+                                    && this.profiles.iter().any(|p| p.id == id)
+                                {
+                                    this.mcp.allowed.insert(id);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                },
+            ));
+        }
+        page = page.group(connections);
+        let mut clients = SettingGroup::new().title("Clients");
+        for (id, title, button, toml) in [
+            (
+                "mcp-claude",
+                "Claude Code and Claude Desktop",
+                "Copy JSON",
+                false,
+            ),
+            ("mcp-codex", "Codex", "Copy TOML", true),
+        ] {
+            let owner = cx.weak_entity();
+            clients = clients.item(setting_row(
+                title.into(),
+                "".into(),
+                &["mcp", "config"],
+                false,
+                move |_, _| {
+                    let owner = owner.clone();
+                    Button::new(id)
+                        .label(button)
+                        .disabled(!available)
+                        .on_click(move |_, _, cx| {
+                            let Some(owner) = owner.upgrade() else { return };
+                            if let Some(config) = owner.read(cx).mcp.config(toml) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(config));
+                            }
+                        })
+                },
+            ));
+        }
+        page.group(clients)
     }
 
     /// Keep the edits that apply only when they are complete: numbers that

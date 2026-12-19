@@ -300,9 +300,8 @@ enum CatalogRequest {
 }
 
 impl CatalogRequest {
-    fn parse(call: &ToolCall) -> Result<Self, ToolResult> {
-        let arguments = call.arguments.clone();
-        let (request, requested) = match call.name.as_str() {
+    fn parse(name: &str, arguments: Value) -> Result<Self, ToolResult> {
+        let (request, requested) = match name {
             "catalog-list-schemas" => {
                 let input: SchemasInput = parse(arguments)?;
                 (input.version, Self::Schemas(input))
@@ -384,6 +383,20 @@ enum CatalogRead {
     Wait,
     Failed(String),
     Missing(catalog::Missing),
+}
+
+// Catalog errors may include authentication details from the last refresh.
+fn redact_mcp_catalog_errors(value: &mut Value) {
+    if let Some(object) = value.as_object_mut() {
+        object.remove("error");
+    }
+    if let Some(schemas) = value.get_mut("schemas").and_then(Value::as_array_mut) {
+        for schema in schemas {
+            if let Some(object) = schema.as_object_mut() {
+                object.remove("error");
+            }
+        }
+    }
 }
 
 /// Read the requested data before waiting for unrelated parts of a refresh.
@@ -759,9 +772,9 @@ impl Qrow {
             | "catalog-describe-relation" => {
                 return self.tool_catalog(call, cx).map(|r| (r, None));
             }
-            "dbt-search-models" | "dbt-describe-model" | "dbt-read-lineage" => {
-                self.tool_dbt(call).map(|r| (r, None))
-            }
+            "dbt-search-models" | "dbt-describe-model" | "dbt-read-lineage" => self
+                .tool_dbt(&call.name, call.arguments.clone())
+                .map(|r| (r, None)),
             "dbt-read-sql" => return self.tool_dbt_sql(call, cx).map(|r| (r, None)),
             _ => Err(failure(
                 "capability_missing",
@@ -1830,6 +1843,60 @@ impl Qrow {
         }
     }
 
+    /// External clients can only use the local cache. In particular, a miss
+    /// must not start a live refresh through another shared catalog member.
+    pub(super) fn mcp_metadata(
+        &mut self,
+        name: &str,
+        mut args: Value,
+    ) -> Result<Value, &'static str> {
+        args["version"] = json!(TOOL_SCHEMA_VERSION);
+        if name.starts_with("dbt-") {
+            let mut result = self
+                .tool_dbt(name, args)
+                .map_err(|_| "Check the model and attached dbt project in Qrow.")?;
+            if !result.success {
+                return Err("The dbt response is too large.");
+            }
+            // The worker's error can include local paths and file contents.
+            if let Some(manifest) = result
+                .content
+                .get_mut("manifest")
+                .and_then(Value::as_object_mut)
+            {
+                manifest.remove("error");
+            }
+            return Ok(result.content);
+        }
+        let request = CatalogRequest::parse(name, args).map_err(|_| "Invalid catalog request.")?;
+        let id = request.connection_id();
+        let profile = self
+            .profiles
+            .iter()
+            .find(|p| p.id == id && p.catalog.browses())
+            .ok_or("Schema browsing is off.")?;
+        let settings = crate::model::effective_catalog(profile, &self.shared_catalogs);
+        self.ensure_catalog(id);
+        let reader = catalog::Reader {
+            catalog: self
+                .catalog
+                .catalog(id)
+                .ok_or("Loading the catalog. Retry shortly.")?,
+            member: id,
+            settings: &settings,
+            now: crate::catalog::now(),
+        };
+        let CatalogRead::Ready(mut value) = read_catalog(&request, &reader, None, 0, |_| false)
+        else {
+            return Err("Not cached. Refresh the catalog in Qrow.");
+        };
+        if matches!(request, CatalogRequest::Relation(_)) {
+            self.add_dbt(id, &mut value);
+        }
+        redact_mcp_catalog_errors(&mut value);
+        Ok(value)
+    }
+
     /// Answer a catalog tool call from the cache. A call for data that the
     /// cache does not have waits while a refresh reads it. A call that has
     /// not started a refresh can start one when a tab is connected.
@@ -1839,7 +1906,7 @@ impl Qrow {
         refreshed: Option<&StartedCatalogRefresh>,
         cx: &mut Context<Self>,
     ) -> CatalogStep {
-        let request = match CatalogRequest::parse(call) {
+        let request = match CatalogRequest::parse(&call.name, call.arguments.clone()) {
             Ok(request) => request,
             Err(error) => return CatalogStep::Done(error),
         };
@@ -1928,7 +1995,7 @@ impl Qrow {
     /// which has an index.
     fn dbt_target(
         &self,
-        call: &ToolCall,
+        arguments: &Value,
     ) -> Result<
         (
             &crate::model::Profile,
@@ -1936,8 +2003,7 @@ impl Qrow {
         ),
         ToolResult,
     > {
-        let connection = call
-            .arguments
+        let connection = arguments
             .get("connection_id")
             .and_then(Value::as_str)
             .and_then(|id| Uuid::parse_str(id).ok());
@@ -1975,7 +2041,7 @@ impl Qrow {
         let prepared = (|| {
             let input: DbtSqlInput = parse(call.arguments.clone())?;
             version(input.version)?;
-            let (profile, state) = self.dbt_target(call)?;
+            let (profile, state) = self.dbt_target(&call.arguments)?;
             // The positions of the SQL in the file are wrong after a change,
             // and the model can be new. A refresh makes them right.
             if !state.is_current() {
@@ -2048,16 +2114,15 @@ impl Qrow {
 
     /// Answer a dbt tool call from the index of the manifest of the
     /// connection.
-    fn tool_dbt(&self, call: &ToolCall) -> Result<ToolResult, ToolResult> {
+    fn tool_dbt(&self, name: &str, arguments: Value) -> Result<ToolResult, ToolResult> {
         use crate::assistant::dbt;
-        let arguments = call.arguments.clone();
-        let (profile, state) = self.dbt_target(call)?;
+        let (profile, state) = self.dbt_target(&arguments)?;
         let state = Some(state);
         let project = self
             .dbt_project(profile, state)
             .expect("a target has an index");
         let fail = |error: dbt::Failure| failure(error.code, error.message);
-        let mut value = match call.name.as_str() {
+        let mut value = match name {
             "dbt-search-models" => {
                 let input: DbtSearchInput = parse(arguments)?;
                 version(input.version)?;
@@ -2401,6 +2466,16 @@ mod tests {
     use crate::assistant::broker::TextEdit;
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn mcp_redacts_catalog_errors_without_removing_metadata() {
+        let mut value = json!({"error":"private", "schemas":[{"name":"sales","error":"private"}]});
+        super::redact_mcp_catalog_errors(&mut value);
+        assert_eq!(value, json!({"schemas":[{"name":"sales"}]}));
+        let mut table = json!({"error":"private","columns":[{"name":"error"}]});
+        super::redact_mcp_catalog_errors(&mut table);
+        assert_eq!(table, json!({"columns":[{"name":"error"}]}));
+    }
 
     #[test]
     fn an_edit_keeps_the_selection_on_the_same_text() {

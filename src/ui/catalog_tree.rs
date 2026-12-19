@@ -2210,7 +2210,10 @@ impl Qrow {
         query_status.max(
             if self.activity.read(cx).activity().unseen_errors_of(id) > 0 {
                 Some(DotStatus::Error)
-            } else if self.catalog.is_refreshing(id) || self.external_authentication_pending(id) {
+            } else if self.catalog.is_refreshing(id)
+                || self.external_authentication_pending(id)
+                || self.mcp.busy_for(id)
+            {
                 Some(DotStatus::Working)
             } else {
                 None
@@ -2344,6 +2347,7 @@ impl Qrow {
                             Some(DotStatus::Error)
                         } else if self.catalog.is_refreshing(id)
                             || self.external_authentication_pending(id)
+                            || self.mcp.busy_for(id)
                         {
                             Some(DotStatus::Working)
                         } else {
@@ -2378,7 +2382,7 @@ impl Qrow {
                             status,
                             assistant_states: summary.assistant_states,
                             refresh_error: refresh_error.is_some(),
-                            running: summary.running,
+                            running: summary.running || self.mcp.busy_for(id),
                             connecting: self.external_authentication_pending(id)
                                 || summary.connecting,
                             refreshing: self.catalog.is_refreshing(id),
