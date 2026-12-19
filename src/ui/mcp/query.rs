@@ -9,6 +9,7 @@ pub(super) const MAX_SQL: usize = 64 * 1024;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const RETENTION: Duration = Duration::from_secs(300);
+pub(super) const SIGN_IN_REQUIRED: &str = "Sign in to this connection in Qrow first.";
 
 pub(super) fn prepare(mut profile: Profile, sql: &str) -> Result<Profile, &'static str> {
     if sql.len() > MAX_SQL
@@ -94,7 +95,7 @@ impl Preview {
             Event::Error {
                 sign_in_required: true,
                 ..
-            } => return Err("Sign in to this connection in Qrow first."),
+            } => return Err(SIGN_IN_REQUIRED),
             // Server and authentication errors can contain secrets.
             Event::Error { .. } | Event::Disconnected => {
                 return Err("Query failed. Check the connection and SQL in Qrow.");

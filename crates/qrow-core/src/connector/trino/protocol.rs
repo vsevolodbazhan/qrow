@@ -313,7 +313,6 @@ impl Http {
                 anyhow::bail!("Trino rejected the replacement authentication token");
             }
             source.reject(token.as_deref().map(String::as_str));
-            source.require_interactive()?;
             let challenge = external::challenge(response.headers(), &self.statement)?;
             // A separate pool keeps poll dispatchers on the authentication runtime.
             let authentication = Transport::new();

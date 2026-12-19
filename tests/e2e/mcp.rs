@@ -30,3 +30,56 @@ fn external_query_uses_saved_credentials_and_leaves_the_editor_alone(cx: &mut Te
         "{log}"
     );
 }
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run e2e/mcp"]
+fn mcp_opens_oidc_once_and_runs_pending_sql_over_tls(cx: &mut TestAppContext) {
+    use crate::support::{MemoryCredentials, SignIns, oidc::FixtureProvider};
+    use qrow::model::{Authentication, Workspace};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let fixture = FixtureProvider::get();
+    let sign_in = fixture.sign_in("Fixture");
+    let mut profile = Kyuubi::get().profile("Analytics");
+    profile.port = fixture.tls_port;
+    profile.tls = true;
+    profile.authentication = Authentication::Oidc {
+        sign_in: sign_in.id,
+    };
+    let id = profile.id;
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let browser = fixture.browser("alice", &[]);
+    let app = TestApp::launch_with_sign_ins(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            sign_ins: vec![sign_in],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+        SignIns::new(
+            fixture.trust.clone(),
+            Some(Arc::new(move |url| {
+                count.fetch_add(1, Ordering::SeqCst);
+                browser(url)
+            })),
+        ),
+    );
+    let mut client = Client::enable(&app, cx, id);
+    for _ in 0..2 {
+        let result = client
+            .tool(
+                &app,
+                cx,
+                "run_query",
+                json!({"connection_id":id,"sql":"SELECT current_user() AS account"}),
+            )
+            .unwrap();
+        assert_eq!(result["rows"], json!([["qrow"]]));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(app.credentials.reads(), 0);
+}
