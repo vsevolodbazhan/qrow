@@ -524,6 +524,16 @@ class WebsiteWorkflowTests(unittest.TestCase):
         self.assertEqual(len(primary), 6)
         self.assertEqual(suffixes, set(primary))
 
+    def test_website_includes_x_conversion_pixel(self):
+        page = read("website/index.html")
+        head_match = re.search(r"<head>(.*?)</head>", page, re.DOTALL)
+        self.assertIsNotNone(head_match)
+        head = head_match.group(1)
+        self.assertEqual(head.count("https://static.ads-twitter.com/uwt.js"), 1)
+        self.assertEqual(head.count("twq('config','ro0gv');"), 1)
+        self.assertEqual(page.count("https://static.ads-twitter.com/uwt.js"), 1)
+        self.assertEqual(page.count("twq('config','ro0gv');"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

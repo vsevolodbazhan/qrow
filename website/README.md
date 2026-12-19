@@ -25,8 +25,7 @@ processor. Elements with a `data-arch` attribute show only for that
 processor, for example the Homebrew command, which installs only the Apple
 Silicon build. The package manager commands are in closed sections under the
 download, because they are another way to install. [install.js](install.js) asks the GitHub API for the latest
-stable release and links the download buttons to its files. This is the only
-request to another site. Without the script, or if the request fails, the
+stable release and links the download buttons to its files. Without the script, or if the request fails, the
 page shows all systems, and the download buttons open the latest release
 page.
 
@@ -60,6 +59,12 @@ asks on the terminal before it continues with the checksum only. It has the
 public release key. Change it when you change the release key.
 [test_website_install.py](../scripts/tests/test_website_install.py) runs the
 script against a synthetic release.
+
+## Analytics
+
+[index.html](index.html) loads the X conversion tracking pixel (`uwt.js`) for
+pixel ID `ro0gv` before `</head>`. The site has no server-side code, so it does
+not send Conversion API requests.
 
 ## Preview the page
 

@@ -48,8 +48,14 @@ def main():
                 viewport={"width": width, "height": 900},
                 device_scale_factor=scale,
             )
+            page_errors = []
+            page.on("pageerror", page_errors.append)
             page.route("https://**", lambda route: route.abort())
             page.goto((SITE / "index.html").as_uri())
+            assert not page_errors, page_errors
+            assert page.locator('script[src="https://static.ads-twitter.com/uwt.js"]').count() == 1
+            twq_queue = page.evaluate("() => Array.from(window.twq.queue, args => Array.from(args))")
+            assert twq_queue == [["config", "ro0gv"]], twq_queue
             tabs = page.get_by_role("tablist", name="Qrow features")
             expect(tabs.get_by_role("tab")).to_have_count(4)
             page.evaluate("document.fonts.ready")
