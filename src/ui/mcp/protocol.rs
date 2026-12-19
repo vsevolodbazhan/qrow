@@ -150,7 +150,7 @@ impl Session {
                         "protocolVersion": version,
                         "capabilities": {"tools": {}},
                         "serverInfo": {
-                            "name": "Qrow",
+                            "name": "qrow",
                             "title": "Qrow",
                             "version": env!("CARGO_PKG_VERSION"),
                             "websiteUrl": "https://qrow.dev",
