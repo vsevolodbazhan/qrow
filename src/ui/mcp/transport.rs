@@ -22,16 +22,32 @@ use uds_windows::{UnixListener, UnixStream};
 const MAX_MESSAGE: u64 = 256 * 1024;
 const MAX_CLIENTS: usize = 8;
 
+// Keep each direction live while the other end waits for a reply. Linux
+// io::copy can buffer socket-to-pipe data until more input or EOF.
+fn forward(mut reader: impl Read, mut writer: impl Write) -> io::Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                writer.write_all(&buffer[..n])?;
+                writer.flush()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn bridge(endpoint: &Path) -> anyhow::Result<()> {
     let socket: PathBuf = serde_json::from_slice(&fs::read(endpoint)?)?;
     let mut output = UnixStream::connect(socket)?;
     let mut input = output.try_clone()?;
     thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin().lock(), &mut input);
+        let _ = forward(io::stdin().lock(), &mut input);
         let _ = input.shutdown(Shutdown::Write);
     });
-    // stdout is line buffered. Never write diagnostics to this stream.
-    io::copy(&mut output, &mut io::stdout().lock())?;
+    forward(&mut output, io::stdout().lock())?;
     Ok(())
 }
 
@@ -43,6 +59,14 @@ pub(super) struct Client {
 }
 
 impl Client {
+    pub(super) fn new(id: Uuid, out: mpsc::SyncSender<Value>) -> Self {
+        Self {
+            id,
+            connected: Arc::new(AtomicBool::new(true)),
+            out,
+        }
+    }
+
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
     }
@@ -142,12 +166,8 @@ fn serve(
 ) -> io::Result<()> {
     let mut writer = socket.try_clone()?;
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let (out, replies) = mpsc::sync_channel::<Value>(16);
-    let client = Client {
-        id,
-        connected: Arc::new(AtomicBool::new(true)),
-        out,
-    };
+    let (out, replies) = mpsc::sync_channel::<Value>(64);
+    let client = Client::new(id, out);
     let alive = client.connected.clone();
     thread::spawn(move || {
         while let Ok(message) = replies.recv() {
@@ -176,7 +196,9 @@ fn serve(
             }
         };
         if let Some(request) = protocol.receive(&client, request) {
-            if tx.try_send((client.clone(), request)).is_err() {
+            // Only this socket's reader waits on a full inbox. Dropping the
+            // server releases blocked readers, including cancellation requests.
+            if tx.send((client.clone(), request)).is_err() {
                 break;
             }
             let _ = wake.try_send(());

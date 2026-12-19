@@ -186,3 +186,120 @@ fn cancellation_stops_a_stalled_mcp_session(cx: &mut TestAppContext) {
     });
     assert!(app.activity(cx, id).contains("MCP: Query cancelled."));
 }
+
+#[gpui_kit::test]
+fn mcp_keeps_both_clients_connected_during_a_burst(cx: &mut TestAppContext) {
+    let profile = Profile::default();
+    let id = profile.id;
+    let app = TestApp::launch_with(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+    );
+    let mut first = Client::enable(&app, cx, id);
+    let mut second = Client::connect(&app, cx);
+    // Do not pump the window while sending more calls than fit in the inbox.
+    for n in 0..48 {
+        first.send(json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":"list_connections"}}));
+    }
+    let listed = second
+        .tool(&app, cx, "list_connections", json!(null))
+        .unwrap();
+    assert_eq!(listed["connections"][0]["connection_id"], json!(id));
+    for n in 0..48 {
+        let reply = first.receive(&app, cx);
+        assert_eq!(reply["id"], n);
+        assert_eq!(reply["result"]["isError"], false);
+    }
+    let invalid = first.request(
+        &app,
+        cx,
+        "tools/call",
+        json!({"name":"list_connections","arguments":[]}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+    assert_eq!(
+        first.request(&app, cx, "ping", json!({}))["result"],
+        json!({})
+    );
+}
+
+#[gpui_kit::test]
+fn mcp_trino_external_requires_an_existing_sign_in(cx: &mut TestAppContext) {
+    use crate::support::{SignIns, trino_protocol::trust};
+    use qrow::model::{Authentication, SavedTab};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let challenge = || {
+        Reply {
+        status:401, body:String::new(),
+        headers: "WWW-Authenticate: Bearer x_redirect_server=\"{origin}/browser\", x_token_server=\"{origin}/token\"\r\n".into()
+    }
+    };
+    let mut server = Server::new(
+        true,
+        vec![
+            challenge(),
+            Reply::page(json!({"token":"synthetic"})),
+            Reply {
+                status: 204,
+                body: String::new(),
+                headers: String::new(),
+            },
+            done(),
+            done(), // interactive tab
+            done(),
+            done(),      // MCP reuses token
+            challenge(), // MCP must not retry with browser
+        ],
+    );
+    server.profile.authentication = Authentication::TrinoExternal;
+    let id = server.profile.id;
+    let mut tab = SavedTab::new(1, Some(id));
+    tab.sql = "SELECT 1".into();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let browser = opens.clone();
+    let app = TestApp::launch_with_sign_ins(
+        cx,
+        Workspace {
+            profiles: vec![server.profile.clone()],
+            tabs: vec![tab],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+        SignIns::new(
+            trust(),
+            Some(Arc::new(move |_| {
+                browser.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+        ),
+    );
+    let mut client = Client::enable(&app, cx, id);
+    let args = json!({"connection_id":id,"sql":"SELECT 1"});
+    let required = "Sign in to this connection in Qrow first.";
+    assert_eq!(
+        client
+            .tool(&app, cx, "run_query", args.clone())
+            .unwrap_err(),
+        required
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 0);
+    assert!(server.requests().is_empty());
+    app.click(cx, "run");
+    app.wait_status(cx, "Complete");
+    assert_eq!(
+        client.tool(&app, cx, "run_query", args.clone()).unwrap()["rows"],
+        json!([["1"]])
+    );
+    assert_eq!(
+        client.tool(&app, cx, "run_query", args).unwrap_err(),
+        required
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+}

@@ -92,6 +92,12 @@ impl Client {
     ) -> Value {
         self.next += 1;
         self.send(json!({"jsonrpc":"2.0","method":method,"id":self.next,"params":params}));
+        let value = self.receive(app, cx);
+        assert_eq!(value["id"], self.next, "{value}");
+        value
+    }
+
+    pub fn receive(&self, app: &TestApp, cx: &mut TestAppContext) -> Value {
         let mut reply = None;
         app.wait_until(cx, "MCP reply", Duration::from_secs(60), |_, _| match self
             .replies
@@ -104,9 +110,7 @@ impl Client {
             Err(mpsc::TryRecvError::Empty) => false,
             Err(_) => panic!("MCP bridge closed"),
         });
-        let value = reply.unwrap();
-        assert_eq!(value["id"], self.next, "{value}");
-        value
+        reply.unwrap()
     }
 
     pub fn tool(

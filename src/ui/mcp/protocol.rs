@@ -99,7 +99,7 @@ pub(super) enum Session {
 }
 
 impl Session {
-    pub fn receive(&mut self, client: &Client, request: Value) -> Option<Value> {
+    pub fn receive(&mut self, client: &Client, mut request: Value) -> Option<Value> {
         let method = request.get("method").and_then(Value::as_str);
         if request["jsonrpc"] != "2.0" || method.is_none() {
             client.send(error(Value::Null, -32600, "Invalid request"));
@@ -149,13 +149,15 @@ impl Session {
                     && !METADATA.iter().any(|t| t.0 == name)
                 {
                     error(id, -32602, "Unknown tool")
-                } else if request["params"]
-                    .get("arguments")
-                    .is_some_and(|v| !v.is_object())
-                {
-                    error(id, -32602, "Expected tool arguments")
                 } else {
-                    return Some(request);
+                    let args = &mut request["params"]["arguments"];
+                    if args.is_null() {
+                        *args = json!({});
+                    }
+                    if args.is_object() {
+                        return Some(request);
+                    }
+                    error(id, -32602, "Expected tool arguments")
                 }
             }
             _ => error(id, -32601, "Method not found"),

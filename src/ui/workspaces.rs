@@ -1100,7 +1100,7 @@ impl Qrow {
         if let Some(store) = self.assistant_state.store.take() {
             let _ = store.flush(Duration::from_secs(2));
         }
-        self.mcp = mcp::Access::default();
+        self.mcp.shutdown();
         self.assistant_state.shutdown();
         for tab in &self.tabs {
             if let Some(worker) = &tab.worker {
@@ -1116,6 +1116,7 @@ impl Qrow {
             }
         }
         self.catalog.wait_for_shutdown(deadline);
+        self.mcp.wait_for_shutdown(deadline);
         self.oidc
             .configure(&workspace.sign_ins, &workspace.profiles);
         self.oidc.sync_token_writes();

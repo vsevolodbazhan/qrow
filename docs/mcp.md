@@ -7,6 +7,8 @@ with the built-in [assistant](assistant.md) off.
 ## Connect a client
 
 1. Open the workspace. If the connection uses a browser sign-in, sign in first.
+   For Trino external authentication, run a query in a tab to sign in.
+   If the token expires, sign in again in the tab. MCP cannot open a browser.
 2. Open **Settings → MCP** and turn on **Enable MCP**.
 3. Turn on only the connections that the client can use.
 4. Under **Clients**, copy the configuration for your client. If you already
@@ -65,6 +67,11 @@ Qrow accepts up to eight clients and four concurrent queries. After two
 minutes, or if the client cancels or disconnects, Qrow requests cancellation.
 The database can take longer to stop. [Activity](activity.md) shows query
 events under **MCP**. It does not include the SQL or result rows.
+
+If the request queue is full, the client waits for space. If a query worker
+stops unexpectedly, the client receives an error. When you quit or change
+workspaces, MCP shares the one-second shutdown limit with tab and catalog
+workers. Catalog responses omit error messages from earlier refreshes.
 
 A preview keeps up to 1,000 rows and 4 MiB of row data. Each page has up to
 100 rows. Tool output is limited to 64 KiB. Follow `next_offset` until it is

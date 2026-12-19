@@ -147,6 +147,21 @@ pub type CredentialProvider = Arc<dyn Fn(&Profile) -> Result<Secret> + Send + Sy
 /// Reports the stable ID of active work that defers idle disconnection.
 pub type IdleGuard = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+// The worker handle also owns an event sender for cancellation. The event
+// channel therefore stays open even if the runner unwinds without a reply.
+struct WorkerExit {
+    done: mpsc::Sender<()>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        if self.done.send(()).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
 pub struct Worker {
     session_identity: Arc<Mutex<Option<SessionIdentity>>>,
     tx: mpsc::Sender<Command>,
@@ -181,7 +196,7 @@ impl Worker {
         let idle_guard = Arc::new(Mutex::new(None));
         let download = Arc::new(Mutex::new(None));
         let session_identity = Arc::new(Mutex::new(None));
-        let mut runner = Runner {
+        let runner = Runner {
             session_identity: session_identity.clone(),
             session: None,
             profile: None,
@@ -205,6 +220,12 @@ impl Worker {
             buffer_draft: None,
         };
         thread::spawn(move || {
+            let _exit = WorkerExit {
+                done: done_tx,
+                wake: runner.wake.clone(),
+            };
+            // Drop the session before signalling completion, including on unwind.
+            let mut runner = runner;
             let mut idle_started = Instant::now();
             let mut idle_refresh = None;
             loop {
@@ -356,7 +377,6 @@ impl Worker {
                 idle_refresh = None;
             }
             runner.disconnect();
-            let _ = done_tx.send(());
         });
         Self {
             session_identity,
@@ -491,6 +511,10 @@ impl Worker {
             self.cancel();
             let _ = self.tx.send(Command::Shutdown);
         }
+    }
+    /// The sender is dropped after the single completion notification.
+    pub fn is_finished(&self) -> bool {
+        !matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
     pub fn wait_for_shutdown(&self, timeout: Duration) {
         let _ = self.done.recv_timeout(timeout);

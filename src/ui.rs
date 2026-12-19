@@ -1906,7 +1906,7 @@ impl Qrow {
             return;
         }
         self.finished = true;
-        self.mcp = mcp::Access::default();
+        self.mcp.shutdown();
         self.flush_window_bounds(true, cx);
         cx.global::<ExportJobs>().cancel();
         self.sign_in_ui.cancel_all();
@@ -1961,6 +1961,7 @@ impl Qrow {
             }
         }
         self.catalog.wait_for_shutdown(deadline);
+        self.mcp.wait_for_shutdown(deadline);
         if !cx
             .global::<ExportJobs>()
             .cancel_and_wait(Duration::from_secs(2))

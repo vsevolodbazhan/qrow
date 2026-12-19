@@ -23,6 +23,7 @@ pub(super) struct Access {
     pub allowed: HashSet<Uuid>,
     pub error: bool,
     running: Vec<Running>,
+    stopping: Vec<Worker>,
     results: Vec<Preview>,
 }
 
@@ -49,11 +50,35 @@ impl Running {
                 Err(message) => return Some(Err(message)),
             }
         }
-        None
+        self.worker
+            .is_finished()
+            .then_some(Err("Query worker stopped."))
     }
 }
 
 impl Access {
+    // Keep cancellation asynchronous during normal use. A workspace change
+    // must also wait for workers already closing after a cancel or revocation.
+    fn retire(&mut self, worker: Worker) {
+        worker.shutdown();
+        self.stopping.push(worker);
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        self.server = None;
+        self.allowed.clear();
+        self.results.clear();
+        for query in std::mem::take(&mut self.running) {
+            self.retire(query.worker);
+        }
+    }
+
+    pub(super) fn wait_for_shutdown(&mut self, deadline: Instant) {
+        for worker in self.stopping.drain(..) {
+            worker.wait_for_shutdown(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
     pub fn busy(&self) -> bool {
         !self.running.is_empty()
     }
@@ -155,6 +180,7 @@ impl Qrow {
             query
                 .client
                 .send(protocol::reply(query.request, Err("Access revoked.")));
+            self.mcp.retire(query.worker);
             self.mcp_activity(id, Severity::Info, "Query cancelled. Access revoked.", cx);
         }
         cx.notify();
@@ -169,6 +195,7 @@ impl Qrow {
     }
 
     pub(super) fn tick_mcp(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
+        self.mcp.stopping.retain(|worker| !worker.is_finished());
         let server = self.mcp.server.as_ref()?;
         let requests: Vec<_> = server.inbox.try_iter().take(32).collect();
         if requests.len() == 32 {
@@ -184,6 +211,7 @@ impl Qrow {
                     q.client.id == client.id && q.request == request["params"]["requestId"]
                 }) {
                     let query = self.mcp.running.swap_remove(index);
+                    self.mcp.retire(query.worker);
                     self.mcp_activity(
                         query.preview.connection,
                         Severity::Info,
@@ -204,10 +232,7 @@ impl Qrow {
                 continue;
             }
             let name = request["params"]["name"].as_str().unwrap_or_default();
-            let args = request["params"]
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = request["params"]["arguments"].clone();
             match self.mcp_call(&client, &id, name, args, cx) {
                 Ok(None) => {}
                 Ok(Some(value)) => client.send(protocol::reply(id, Ok(value))),
@@ -232,6 +257,7 @@ impl Qrow {
                 }
                 Err(message) => self.mcp_activity(connection, Severity::Error, message, cx),
             }
+            self.mcp.retire(query.worker);
             query.client.send(protocol::reply(query.request, reply));
         }
         self.mcp
@@ -297,12 +323,19 @@ impl Qrow {
                     return Err("Too many active queries. Try again later.");
                 }
                 let wake = self.wake.clone();
+                let credentials = self.credential_provider();
                 let worker = Worker::with_connector(
                     Arc::new(move || {
                         let _ = wake.try_send(());
                     }),
                     self.connector.clone(),
-                    self.credential_provider(),
+                    Arc::new(move |profile| {
+                        use crate::connector::Secret;
+                        Ok(match credentials(profile)? {
+                            Secret::External(source) => Secret::External(source.cached_only()),
+                            other => other,
+                        })
+                    }),
                 );
                 self.mcp_activity(id, Severity::Info, "Submitted a query.", cx);
                 worker.run(profile, query.sql);
@@ -345,6 +378,76 @@ impl Qrow {
                 }
                 self.mcp_metadata(source, args).map(Some)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Access, Arc, Client, DatabaseConnector, Duration, Instant, Preview, Profile, Running, Uuid,
+        Worker, json, mpsc, query,
+    };
+
+    fn running(worker: Worker) -> Running {
+        let id = Uuid::new_v4();
+        Running {
+            client: Client::new(id, mpsc::sync_channel(1).0),
+            request: json!(1),
+            worker,
+            preview: Preview::new(Uuid::new_v4(), id),
+            deadline: Instant::now() + query::TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn unexpected_exit_wakes_the_window_and_fails_the_request() {
+        let (wake, notified) = mpsc::channel();
+        let worker = Worker::with_connector(
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            Arc::new(DatabaseConnector::new(Default::default())),
+            Arc::new(|_| panic!("synthetic credential worker failure")),
+        );
+        let mut query = running(worker);
+        query.worker.run(Profile::default(), "SELECT 1".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            notified
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let Some(result) = query.poll() {
+                assert_eq!(result, Err("Query worker stopped."));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_running_and_previously_cancelled_workers() {
+        let mut access = Access::default();
+        let (exited, done) = mpsc::channel();
+        for _ in 0..2 {
+            let exited = exited.clone();
+            let worker = Worker::with_connector(
+                Arc::new(move || {
+                    let _ = exited.send(());
+                }),
+                Arc::new(DatabaseConnector::new(Default::default())),
+                Arc::new(|_| unreachable!()),
+            );
+            access.running.push(running(worker));
+        }
+        let cancelled = access.running.pop().unwrap();
+        access.retire(cancelled.worker);
+        access.shutdown();
+        assert!(!access.busy());
+        assert_eq!(access.stopping.len(), 2);
+        access.wait_for_shutdown(Instant::now() + Duration::from_secs(5));
+        assert!(access.stopping.is_empty());
+        for _ in 0..2 {
+            done.recv_timeout(Duration::from_secs(1)).unwrap();
         }
     }
 }
