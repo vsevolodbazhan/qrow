@@ -77,9 +77,18 @@ fn run_executes_the_cursor_statement_unless_text_is_selected(cx: &mut TestAppCon
 fn query_metadata_separates_status_detail_duration_and_counts(cx: &mut TestAppContext) {
     let kyuubi = Kyuubi::get();
     let (mut workspace, credentials) = kyuubi.workspace("SELECT missing_column", PASSWORD);
+    workspace.settings.theme = "One Dark".into();
     workspace.settings.ui_scale = 1.1;
     let query = workspace.tabs[0].id;
     let app = TestApp::launch_with(cx, workspace, credentials);
+    app.press(cx, "secondary-,");
+    app.wait_for(cx, "settings-content");
+    app.press(cx, "secondary-w");
+    app.settle(cx);
+    assert_eq!(
+        app.update_main(cx, |window, _| window.rem_size()),
+        px(14. * 1.1)
+    );
     cx.simulate_window_scale_factor_change(app.window, 2.);
     app.settle(cx);
     app.update(cx, |window, cx| {

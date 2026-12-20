@@ -45,6 +45,11 @@ pub(super) fn init(cx: &mut App) {
     // Observe changes to the theme registry to apply changes to the active theme
     cx.observe_global::<ThemeRegistry>(|cx| {
         let mode = Theme::global(cx).mode;
+        let active = if mode.is_dark() {
+            Theme::global(cx).dark_theme.clone()
+        } else {
+            Theme::global(cx).light_theme.clone()
+        };
         let light_theme = Theme::global(cx).light_theme.name.clone();
         let dark_theme = Theme::global(cx).dark_theme.name.clone();
 
@@ -59,13 +64,17 @@ pub(super) fn init(cx: &mut App) {
             Theme::global_mut(cx).dark_theme = theme;
         }
 
-        let theme_name = if mode.is_dark() {
-            dark_theme
+        // Loading other themes must not replace application font and scale overrides.
+        let theme = Theme::global(cx);
+        let current = if mode.is_dark() {
+            &theme.dark_theme
         } else {
-            light_theme
+            &theme.light_theme
         };
-
-        tracing::info!("Reload active theme: {:?}...", theme_name);
+        if Rc::ptr_eq(&active, current) {
+            return;
+        }
+        tracing::info!("Reload active theme: {:?}...", current.name);
         Theme::change(mode, None, cx);
         cx.refresh_windows();
     })
