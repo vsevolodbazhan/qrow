@@ -34,13 +34,41 @@ struct Link {
     /// The socket to the window and the number of the connection.
     upstream: Option<(u64, UnixStream)>,
     connections: u64,
-    /// The forwarded requests without a reply, with the reply to send if
-    /// the window stops first.
-    pending: HashMap<String, Value>,
-    /// The client's `initialize` request, replayed under `replay_id`.
+    /// The forwarded requests without a reply, by ID: the reply to send if
+    /// the window stops first, and the number of requests with the ID.
+    pending: HashMap<String, (Value, usize)>,
+    /// The client's `initialize` request, replayed under a new ID.
     initialize: Option<Value>,
     initialized: bool,
     replay_id: Value,
+}
+
+impl Link {
+    /// Records a reply from the window. Returns whether the client waits for it.
+    fn settle(&mut self, id: &Value) -> bool {
+        let key = id.to_string();
+        let Some((_, count)) = self.pending.get_mut(&key) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.pending.remove(&key);
+        }
+        true
+    }
+
+    /// Forgets connection `number` if it is the current one. Returns the
+    /// replies for the requests that it did not answer.
+    fn stop(&mut self, number: u64) -> Vec<Value> {
+        if !self.upstream.as_ref().is_some_and(|(n, _)| *n == number) {
+            return Vec::new();
+        }
+        self.upstream = None;
+        self.pending
+            .drain()
+            .flat_map(|(_, (reply, count))| std::iter::repeat_n(reply, count))
+            .collect()
+    }
 }
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
@@ -89,7 +117,7 @@ fn run_bridge(
     let mut session = protocol::Session::default();
     let mut reader = None;
     let mut line = Vec::new();
-    loop {
+    'messages: loop {
         line.clear();
         if input
             .by_ref()
@@ -109,6 +137,9 @@ fn run_bridge(
             );
             continue;
         }
+        if !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
         let Ok(message) = serde_json::from_slice::<Value>(&line) else {
             write_value(
                 &output,
@@ -120,47 +151,64 @@ fn run_bridge(
         let was_new = matches!(session, protocol::Session::New);
         let forwarded = session.receive(&local, message.clone());
         let replies: Vec<Value> = local_replies.try_iter().collect();
-        {
+        // Record the handshake after this message, so that a new connection
+        // does not replay the message that it is about to forward.
+        let initialize =
+            (was_new && matches!(session, protocol::Session::Initializing)).then_some(message);
+        let initialized = forwarded
+            .as_ref()
+            .is_some_and(|m| m["method"] == "notifications/initialized");
+        let remember = || {
             let mut link = link.lock_unpoisoned();
-            if was_new && matches!(session, protocol::Session::Initializing) {
-                link.initialize = Some(message.clone());
+            if initialize.is_some() {
+                link.initialize.clone_from(&initialize);
             }
-            if forwarded
-                .as_ref()
-                .is_some_and(|m| m["method"] == "notifications/initialized")
-            {
-                link.initialized = true;
-            }
-        }
-        let is_call = forwarded.as_ref().is_some_and(|m| m.get("id").is_some());
+            link.initialized |= initialized;
+        };
+        let call = forwarded
+            .and_then(|m| m.get("id").cloned())
+            .filter(|_| id.is_some());
         // The reply that the window would send, or the error if it stops.
-        let fallback = id.filter(|id| !id.is_null()).and_then(|id| {
-            if is_call {
-                Some(protocol::reply(id, Err(STOPPED)))
-            } else {
-                replies.iter().find(|r| r["id"] == id).cloned()
+        let fallback = match &call {
+            Some(id) => Some(protocol::reply(id.clone(), Err(STOPPED))),
+            None => id
+                .filter(|id| !id.is_null())
+                .and_then(|id| replies.iter().find(|r| r["id"] == id).cloned()),
+        };
+        let key = fallback.as_ref().map(|reply| reply["id"].to_string());
+        // A second attempt reaches a window that restarted MCP.
+        for _ in 0..2 {
+            let Some((number, socket)) = connect(&link, &endpoint, &output, &mut reader) else {
+                break;
+            };
+            if let (Some(key), Some(fallback)) = (&key, &fallback) {
+                let mut link = link.lock_unpoisoned();
+                link.pending
+                    .entry(key.clone())
+                    .or_insert_with(|| (fallback.clone(), 0))
+                    .1 += 1;
             }
-        });
-        if let Some(socket) = connect(&link, &endpoint, &output, &mut reader) {
-            if let Some(fallback) = &fallback {
-                let key = fallback["id"].to_string();
-                link.lock_unpoisoned().pending.insert(key, fallback.clone());
+            if (&socket).write_all(&line).is_ok() {
+                remember();
+                continue 'messages;
             }
-            if (&socket).write_all(&line).is_err()
-                || (!line.ends_with(b"\n") && (&socket).write_all(b"\n").is_err())
-            {
-                // The reader answers the pending requests when the socket closes.
-                let _ = socket.shutdown(Shutdown::Both);
+            let lost = {
+                let mut link = link.lock_unpoisoned();
+                if let Some(id) = &fallback {
+                    link.settle(&id["id"]);
+                }
+                link.stop(number)
+            };
+            let _ = socket.shutdown(Shutdown::Both);
+            for reply in lost {
+                write_value(&output, &reply);
             }
-            continue;
         }
+        remember();
         for reply in replies {
             write_value(&output, &reply);
         }
-        if let Some(id) = is_call
-            .then(|| forwarded.map(|m| m["id"].clone()))
-            .flatten()
-        {
+        if let Some(id) = call {
             write_value(&output, &protocol::reply(id, Err(NOT_READY)));
         }
     }
@@ -178,17 +226,17 @@ fn run_bridge(
     Ok(())
 }
 
-/// The socket to the window, connecting if the window serves MCP now. A new
-/// connection first replays the client's handshake.
+/// The socket to the window and its number, connecting if the window serves
+/// MCP now. A new connection first replays the client's handshake.
 fn connect(
     link: &Arc<Mutex<Link>>,
     endpoint: &impl Fn() -> PathBuf,
     output: &Output,
     reader: &mut Option<thread::JoinHandle<()>>,
-) -> Option<UnixStream> {
+) -> Option<(u64, UnixStream)> {
     let mut state = link.lock_unpoisoned();
-    if let Some((_, socket)) = &state.upstream {
-        return socket.try_clone().ok();
+    if let Some((number, socket)) = &state.upstream {
+        return Some((*number, socket.try_clone().ok()?));
     }
     let socket = fs::read(endpoint())
         .ok()
@@ -198,18 +246,14 @@ fn connect(
     if let Some(initialize) = &state.initialize {
         let mut initialize = initialize.clone();
         initialize["id"] = state.replay_id.clone();
-        replay.extend(initialize.to_string().bytes());
-        replay.push(b'\n');
+        replay.push(initialize);
         if state.initialized {
-            replay.extend(
-                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
-                    .to_string()
-                    .bytes(),
-            );
-            replay.push(b'\n');
+            replay.push(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         }
     }
-    (&socket).write_all(&replay).ok()?;
+    for message in replay {
+        writeln!(&socket, "{message}").ok()?;
+    }
     let upstream = socket.try_clone().ok()?;
     state.connections += 1;
     let number = state.connections;
@@ -219,10 +263,12 @@ fn connect(
     *reader = Some(thread::spawn(move || {
         read_window(number, upstream, &link, &output)
     }));
-    Some(socket)
+    Some((number, socket))
 }
 
 /// Copies the window's messages to the client until the window stops MCP.
+/// Drops the reply to the replayed `initialize` and replies that the bridge
+/// already answered.
 fn read_window(number: u64, socket: UnixStream, link: &Mutex<Link>, output: &Output) {
     let mut reader = BufReader::new(socket);
     let mut line = Vec::new();
@@ -230,25 +276,14 @@ fn read_window(number: u64, socket: UnixStream, link: &Mutex<Link>, output: &Out
         let reply_id = serde_json::from_slice::<Value>(&line)
             .ok()
             .filter(|message| message.get("method").is_none())
-            .and_then(|message| message.get("id").cloned());
-        let replayed = reply_id.is_some_and(|id| {
-            let mut link = link.lock_unpoisoned();
-            link.pending.remove(&id.to_string());
-            id == link.replay_id
-        });
-        if !replayed {
+            .and_then(|message| message.get("id").cloned())
+            .filter(|id| !id.is_null());
+        if reply_id.is_none_or(|id| link.lock_unpoisoned().settle(&id)) {
             write_line(output, &line);
         }
         line.clear();
     }
-    let lost: Vec<Value> = {
-        let mut link = link.lock_unpoisoned();
-        if !link.upstream.as_ref().is_some_and(|(n, _)| *n == number) {
-            return;
-        }
-        link.upstream = None;
-        link.pending.drain().map(|(_, reply)| reply).collect()
-    };
+    let lost = link.lock_unpoisoned().stop(number);
     for reply in lost {
         write_value(output, &reply);
     }
@@ -553,7 +588,9 @@ mod tests {
         let mut bridge = Harness::new();
         let server = bridge.start();
         bridge.send(json!({"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
-        assert_eq!(bridge.receive()["id"], "init");
+        let init = bridge.receive();
+        assert_eq!(init["id"], "init");
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
         bridge.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         next(&server);
         bridge.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_query","arguments":{}}}));
@@ -563,6 +600,25 @@ mod tests {
         let reply = bridge.receive();
         assert_eq!(reply["id"], 7, "{reply}");
         assert_eq!(tool_error(&reply), Some(STOPPED));
+    }
+
+    #[test]
+    fn bridge_forwards_every_reply_to_a_repeated_request_id() {
+        let mut bridge = Harness::new();
+        let server = bridge.start();
+        bridge.send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+        assert_eq!(bridge.receive()["result"]["protocolVersion"], "2025-06-18");
+        bridge.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        next(&server);
+        let call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_connections","arguments":{}}});
+        bridge.send(call.clone());
+        bridge.send(call);
+        let (client, _) = next(&server);
+        next(&server);
+        client.send(protocol::error(json!(9), -32600, "Duplicate request ID"));
+        client.send(protocol::reply(json!(9), Ok(json!({"connections":[]}))));
+        assert_eq!(bridge.receive()["error"]["message"], "Duplicate request ID");
+        assert_eq!(tool_error(&bridge.receive()), None);
     }
 
     #[test]

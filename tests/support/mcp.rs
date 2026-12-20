@@ -26,6 +26,19 @@ pub fn assert_prompt(app: &TestApp, prompt: &str) {
     assert_eq!(args, json!(["mcp", app.data_dir().join("mcp.json")]));
 }
 
+/// Turns on MCP and the connection `id` in Settings, and checks the prompt.
+pub fn enable_access(app: &TestApp, cx: &mut TestAppContext, id: Uuid) {
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.click(cx, "enable-mcp");
+    app.click(cx, format!("mcp-{id}"));
+    app.click(cx, "mcp-copy-prompt");
+    assert_prompt(app, &cx.read_from_clipboard().unwrap().text().unwrap());
+    app.press(cx, "escape");
+    app.wait_gone(cx, "settings-content");
+}
+
 pub struct Client {
     child: Child,
     replies: mpsc::Receiver<Value>,
@@ -34,15 +47,7 @@ pub struct Client {
 
 impl Client {
     pub fn enable(app: &TestApp, cx: &mut TestAppContext, id: Uuid) -> Self {
-        app.dispatch(cx, OpenSettings);
-        app.wait_for(cx, "settings-content");
-        app.settings_page(cx, "MCP");
-        app.click(cx, "enable-mcp");
-        app.click(cx, format!("mcp-{id}"));
-        app.click(cx, "mcp-copy-prompt");
-        assert_prompt(app, &cx.read_from_clipboard().unwrap().text().unwrap());
-        app.press(cx, "escape");
-        app.wait_gone(cx, "settings-content");
+        enable_access(app, cx, id);
         Self::connect(app, cx)
     }
 

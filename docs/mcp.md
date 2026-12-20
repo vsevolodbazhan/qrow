@@ -25,6 +25,11 @@ cannot serve MCP requests.
 Configurations from Qrow 0.8.0 also name a workspace file. If that file is
 missing, `qrow mcp` uses the current workspace.
 
+If Qrow is closed or MCP is off when the client starts, the client connects
+but each tool call returns an error that tells you to turn on MCP. After you
+turn on MCP, the next request connects to Qrow. You do not have to restart
+the client.
+
 ## Browser sign-in
 
 For OpenID Connect and Trino external authentication, a query can open
@@ -46,6 +51,8 @@ days, with the name that each client reports:
 - A connected client shows a dot and **Connected**, or its number of sessions.
   The dot is blue while the client runs a query.
 - Other clients show when they last connected, for example **3 days ago**.
+  A client that started while MCP was off shows as connected after its next
+  request.
 
 Qrow keeps this list on the computer, in `mcp-clients.json`, for all
 workspaces. It removes a client 30 days after its last connection. A client
@@ -66,8 +73,11 @@ connection that has MCP access, a notification tells you that access is off.
 To restore access, turn the connection on again in **Settings → MCP**.
 
 Turning off MCP,
-changing workspaces, or quitting closes all clients and clears all grants.
-Enable access again when you return. The client setup stays valid.
+changing workspaces, or quitting ends all client sessions and clears all
+grants. A query in progress returns an error. The clients stay open and
+connect again at their next request after you turn on MCP. Earlier result
+IDs do not work after this. Enable access again when you return. The client
+setup stays valid.
 
 Each query uses a separate session with the connection's credentials. It
 cannot use a tab's transaction or change the editor. Qrow applies the
@@ -99,7 +109,10 @@ The client starts `qrow mcp`. This process reads `mcp.json` in the local
 data directory to find the socket of the running app. It forwards
 [stdio messages](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 through that socket. It does not open the workspace
-or read the credential store.
+or read the credential store. If the app does not serve MCP, the process
+answers the handshake and the tool list, and tool calls return an error. It
+tries to connect again at each request and sends the client's handshake to
+the app first.
 
 | Tool | Use |
 | --- | --- |
