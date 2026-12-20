@@ -329,6 +329,28 @@ fn shortcuts_and_connection_fields_use_tooltip_parts(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn opening_settings_preserves_ui_scale_in_both_windows(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::default();
+    workspace.settings.theme = "One Dark".into();
+    let app = TestApp::launch(cx, workspace);
+    app.dispatch(cx, IncreaseUiScale);
+    app.dispatch(cx, IncreaseUiScale);
+    app.settle(cx);
+    let scaled = app.update_main(cx, |window, _| window.rem_size());
+    assert!(scaled > px(14.));
+    for _ in 0..2 {
+        app.press(cx, "secondary-,");
+        app.settle(cx);
+        assert!(app.settings_window(cx).is_some());
+        assert_eq!(app.update_main(cx, |window, _| window.rem_size()), scaled);
+        assert_eq!(app.update(cx, |window, _| window.rem_size()), scaled);
+        app.press(cx, "secondary-w");
+        app.settle(cx);
+        assert!(app.settings_window(cx).is_none());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[gpui_kit::test]
 fn application_menu_icon_lines_up_with_the_sidebar_title(cx: &mut TestAppContext) {

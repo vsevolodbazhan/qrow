@@ -93,7 +93,8 @@ minimize it, but you cannot zoom it or use it in full screen.
 
 The Appearance page shows the **Interface**, **Conversations**, **Editor**,
 **Logs**, and **Charts** sections. Interface has **Theme**, **Scale**, and
-**Font Family**. Conversations, Editor, and Logs have **Font Family**, **Font
+**Font Family**. **Scale** applies to both the workspace and Settings.
+Conversations, Editor, and Logs have **Font Family**, **Font
 Size**, and **Line Height**. Charts has **Font Family** and **Font Size**. The
 interface font applies to controls and results. Editor also has
 **Tab Size**, the number of spaces for each indent level. The default is 2. The
