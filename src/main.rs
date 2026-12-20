@@ -103,9 +103,8 @@ fn initial_window_placement(
 
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) {
-        let endpoint = ui::mcp_bridge_endpoint(std::env::args_os().nth(2));
-        if let Err(error) = ui::mcp_bridge(&endpoint) {
-            eprintln!("Open the workspace and enable MCP in Qrow: {error}");
+        if let Err(error) = ui::mcp_bridge(std::env::args_os().nth(2)) {
+            eprintln!("Qrow MCP stopped: {error}");
             std::process::exit(1);
         }
         return;

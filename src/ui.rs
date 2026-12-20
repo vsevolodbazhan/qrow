@@ -18,7 +18,7 @@ pub use export_dialog::ExportJobs;
 mod format_sql;
 mod log_row;
 mod mcp;
-pub use mcp::{bridge as mcp_bridge, bridge_endpoint as mcp_bridge_endpoint};
+pub use mcp::bridge as mcp_bridge;
 mod motion;
 mod output;
 mod palette;
