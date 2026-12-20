@@ -232,8 +232,8 @@ const ENDPOINT: &str = "mcp.json";
 
 /// The endpoint file for `qrow mcp [PATH]`. A missing PATH, for example from
 /// a configuration that named a workspace's endpoint file, uses the file in
-/// the local data directory.
-pub fn bridge_endpoint(path: Option<std::ffi::OsString>) -> PathBuf {
+/// the local data directory. The bridge checks it at each connection.
+fn bridge_endpoint(path: Option<std::ffi::OsString>) -> PathBuf {
     path.map(PathBuf::from)
         .filter(|path| path.is_file())
         .unwrap_or_else(|| crate::storage::local_data_directory().join(ENDPOINT))

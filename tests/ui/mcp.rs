@@ -1,6 +1,6 @@
 use crate::support::{
     MemoryCredentials, TestApp,
-    mcp::Client,
+    mcp::{Client, enable_access},
     trino_protocol::{Reply, Server, done},
 };
 use gpui_kit::TestAppContext;
@@ -683,4 +683,58 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
                     .is_some_and(|tab| tab.profile == Some(id) && tab.sql == long_sql)
         },
     );
+}
+
+#[gpui_kit::test]
+fn a_client_started_before_mcp_connects_when_mcp_turns_on(cx: &mut TestAppContext) {
+    let profile = Profile::default();
+    let id = profile.id;
+    let app = TestApp::launch_with(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+    );
+    let not_ready = |result: Result<serde_json::Value, String>| {
+        result.is_err_and(|error| error.contains("turn on Enable MCP"))
+    };
+    let mut client = Client::connect_as(&app, cx, json!({"name":"early-agent","version":"1"}));
+    assert!(not_ready(client.tool(
+        &app,
+        cx,
+        "list_connections",
+        json!({})
+    )));
+    enable_access(&app, cx, id);
+    let listed = client
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    assert_eq!(listed["connections"][0]["connection_id"], json!(id));
+    // The window names the client from the replayed handshake.
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.wait_until(
+        cx,
+        "early-agent row",
+        std::time::Duration::from_secs(10),
+        |w, _| crate::support::labelled(w, "early-agent, Connected").is_some(),
+    );
+    // Turning MCP off and on keeps the same client process.
+    app.click(cx, "enable-mcp");
+    app.press(cx, "escape");
+    app.wait_gone(cx, "settings-content");
+    assert!(not_ready(client.tool(
+        &app,
+        cx,
+        "list_connections",
+        json!({})
+    )));
+    enable_access(&app, cx, id);
+    let listed = client
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    assert_eq!(listed["connections"][0]["connection_id"], json!(id));
 }
