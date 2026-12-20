@@ -1221,6 +1221,7 @@ impl Qrow {
             .get(self.active)
             .map(|tab| assistant_view::ComposerTarget::Tab(tab.saved.id));
         self.assistant_state = assistant_state;
+        self.restore_mcp(local_dir.as_deref(), cx);
 
         self.rebuild_catalog_tree(cx);
         self.sync_workspace_menus(cx);

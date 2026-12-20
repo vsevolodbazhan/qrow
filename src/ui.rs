@@ -1616,6 +1616,7 @@ impl Qrow {
         });
         // Native termination may bypass our Quit action and the window close guard.
         cx.on_release(|this, cx| this.finish(cx)).detach();
+        this.restore_mcp(workspace_local.as_deref(), cx);
         this.start_update_checks(window, cx);
         eprintln!(
             "Qrow GPUI initialized in {:.0} ms{}",

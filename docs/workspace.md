@@ -86,8 +86,8 @@ backup file because it requires the portable `.qrow-workspace.json` format.
 Press **⌘,** or select **Qrow → Settings…** to open the Settings window. If
 the window is open, ⌘, brings it to the front. Press **⌘W** or **Escape**, or
 click the close button, to close it. Changes apply immediately. Qrow saves
-them for all workspaces except [MCP access](mcp.md), which ends when you
-leave the workspace. A number that you type applies when it is complete.
+them for all workspaces except [MCP access](mcp.md), which it saves for each
+workspace on this computer. A number that you type applies when it is complete.
 The window has a fixed size. You can
 minimize it, but you cannot zoom it or use it in full screen.
 
@@ -398,6 +398,8 @@ The local data directory contains:
   `qrow mcp` reads it.
 - `mcp-clients.json`: the [MCP clients](mcp.md#see-connected-clients) that
   connected in the last 30 days.
+- `workspaces/<id>/mcp-access.json`: the MCP switch and the IDs and settings
+  fingerprints of the selected connections.
 - `workspaces/<id>/catalog/`: the [schema copies](connections.md#browse-schemas)
   of the workspace.
 - `workspaces/<id>/dbt/`: the compact copies of attached

@@ -199,6 +199,105 @@ fn settings_lists_connected_clients_and_activity_names_them(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn mcp_restores_only_selected_connections_and_remembers_revocation(cx: &mut TestAppContext) {
+    let profile = Profile::default();
+    let id = profile.id;
+    let app = TestApp::launch(
+        cx,
+        Workspace {
+            profiles: vec![profile, Profile::default()],
+            ..Workspace::default()
+        },
+    );
+    enable_access(&app, cx, id);
+    let app = app.relaunch(cx);
+    let listed = Client::connect(&app, cx)
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    assert_eq!(listed["connections"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["connections"][0]["connection_id"], json!(id));
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.click(cx, format!("mcp-{id}"));
+    app.press(cx, "escape");
+    let app = app.relaunch(cx);
+    let listed = Client::connect(&app, cx)
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    assert_eq!(listed["connections"], json!([]));
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.click(cx, format!("mcp-{id}"));
+    app.click(cx, "enable-mcp");
+    app.press(cx, "escape");
+    let app = app.relaunch(cx);
+    assert!(!app.data_dir().join("mcp.json").exists());
+}
+
+#[gpui_kit::test]
+fn mcp_restores_only_unchanged_grants_on_workspace_return(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace {
+        version: qrow::model::WORKSPACE_VERSION,
+        profiles: vec![
+            Profile::default(),
+            Profile {
+                name: "Second".into(),
+                ..Profile::default()
+            },
+        ],
+        ..Workspace::default()
+    };
+    let first = workspace.profiles[0].id;
+    let second = workspace.profiles[1].id;
+    std::fs::write(
+        dir.path().join("workspace.json"),
+        serde_json::to_vec(&workspace).unwrap(),
+    )
+    .unwrap();
+    let app = TestApp::launch_store(cx, dir, MemoryCredentials::default());
+    let registry: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(qrow::storage::registry_path(app.data_dir())).unwrap(),
+    )
+    .unwrap();
+    let original = serde_json::from_value(registry["active_workspace"].clone()).unwrap();
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.click(cx, "enable-mcp");
+    app.click(cx, format!("mcp-{first}"));
+    app.click(cx, format!("mcp-{second}"));
+    app.press(cx, "escape");
+    app.dispatch(cx, qrow::ui::NewWorkspace);
+    app.wait_for(cx, "workspace-name-input");
+    app.fill(cx, "workspace-name-input", "Other");
+    app.click(cx, "submit-workspace-name");
+    let endpoint = app.data_dir().join("mcp.json");
+    app.wait_until(cx, "MCP off", std::time::Duration::from_secs(5), |_, _| {
+        !endpoint.exists()
+    });
+
+    // Simulate an edit from another computer while the workspace is closed.
+    let mut saved = app.saved();
+    saved.profiles[1].host = "changed.invalid".into();
+    std::fs::write(app.workspace_path(), serde_json::to_vec(&saved).unwrap()).unwrap();
+    app.dispatch(cx, qrow::ui::SwitchToWorkspace(original));
+    app.wait_until(
+        cx,
+        "MCP restored",
+        std::time::Duration::from_secs(5),
+        |_, _| endpoint.exists(),
+    );
+    let listed = Client::connect(&app, cx)
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    assert_eq!(listed["connections"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["connections"][0]["connection_id"], json!(first));
+}
+
+#[gpui_kit::test]
 fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     let app = TestApp::launch_store(
         cx,

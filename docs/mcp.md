@@ -61,7 +61,7 @@ their own names, so the list does not prove which program connected.
 
 ## Control access
 
-MCP starts off. Turning it on gives no access until you select a connection.
+MCP starts off in each new workspace. Turning it on gives no access until you select a connection.
 **All local processes that run as your OS user can use the selected
 connections.** Qrow does not approve each query. A client can send the data
 it reads to a model provider. Check the connection notes and the contents of
@@ -72,12 +72,15 @@ Saving or deleting the connection also removes access. If you save a
 connection that has MCP access, a notification tells you that access is off.
 To restore access, turn the connection on again in **Settings → MCP**.
 
-Turning off MCP,
-changing workspaces, or quitting ends all client sessions and clears all
-grants. A query in progress returns an error. The clients stay open and
-connect again at their next request after you turn on MCP. Earlier result
-IDs do not work after this. Enable access again when you return. The client
-setup stays valid.
+Qrow saves the MCP switch and selected connections for each workspace on
+this computer. When you open the workspace again, even after an app update,
+Qrow restores access to unchanged connections. If the saved connection
+settings change on another computer, select the connection again.
+
+Turn off MCP to clear all grants for this workspace. Turning off MCP,
+changing workspaces, or quitting ends the current sessions. A query in
+progress returns an error. Earlier result IDs no longer work. Clients can
+connect again on their next request when MCP is on.
 
 Each query uses a separate session with the connection's credentials. It
 cannot use a tab's transaction or change the editor. Qrow applies the

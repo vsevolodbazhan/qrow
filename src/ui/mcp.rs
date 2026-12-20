@@ -24,6 +24,7 @@ const MAX_BLOCKED_SQL: usize = 4 * 1024;
 #[derive(Default)]
 pub(super) struct Access {
     pub endpoint: Option<PathBuf>,
+    access_path: Option<PathBuf>,
     server: Option<Server>,
     pub allowed: HashSet<Uuid>,
     pub error: bool,
@@ -259,9 +260,102 @@ struct List {
     offset: usize,
 }
 
+#[derive(serde::Serialize, Deserialize)]
+struct SavedAccess {
+    enabled: bool,
+    grants: std::collections::BTreeMap<Uuid, Vec<u8>>,
+}
+
+// A workspace can change on another computer while the local grants stay here.
+fn profile_digest(profile: &Profile) -> anyhow::Result<Vec<u8>> {
+    use ring::digest::{SHA256, digest};
+    Ok(digest(&SHA256, &serde_json::to_vec(profile)?)
+        .as_ref()
+        .to_vec())
+}
+
 impl Qrow {
+    pub(super) fn restore_mcp(&mut self, local: Option<&std::path::Path>, cx: &mut Context<Self>) {
+        let Some(local) = local.filter(|_| self.mcp.endpoint.is_some()) else {
+            return;
+        };
+        let path = local.join("mcp-access.json");
+        self.mcp.access_path = Some(path.clone());
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_slice::<SavedAccess>(&bytes) else {
+            return;
+        };
+        if !saved.enabled {
+            return;
+        }
+        self.start_mcp(cx);
+        if !self.mcp.enabled() {
+            return;
+        }
+        for profile in &self.profiles {
+            if let Some(expected) = saved.grants.get(&profile.id)
+                && profile_digest(profile).is_ok_and(|actual| actual == *expected)
+            {
+                self.mcp.allowed.insert(profile.id);
+            }
+        }
+        if self.mcp.allowed.len() != saved.grants.len() {
+            self.save_mcp(cx);
+        }
+    }
+
+    pub(super) fn save_mcp(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = &self.mcp.access_path else {
+            return;
+        };
+        let write = || -> anyhow::Result<()> {
+            let mut saved = SavedAccess {
+                enabled: self.mcp.enabled(),
+                grants: Default::default(),
+            };
+            for profile in &self.profiles {
+                if self.mcp.allowed.contains(&profile.id) {
+                    saved.grants.insert(profile.id, profile_digest(profile)?);
+                }
+            }
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            storage::write_atomically(path, &serde_json::to_vec(&saved)?)
+        };
+        if let Err(error) = write() {
+            // Do not leave old grants in place if a replacement fails.
+            let _ = std::fs::remove_file(path);
+            self.record_activity(
+                crate::activity::APPLICATION,
+                ActivityEntry::new(
+                    Severity::Error,
+                    format!("Could not save MCP access. Check access on restart: {error}"),
+                )
+                .with_source("MCP"),
+                cx,
+            );
+        }
+    }
+
     pub(super) fn set_mcp(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if enabled && self.mcp.server.is_none() {
+        if enabled {
+            self.start_mcp(cx);
+            if !self.mcp.enabled() {
+                return;
+            }
+        } else {
+            self.mcp.server = None;
+            for id in self.mcp.allowed.clone() {
+                self.remove_mcp_access(id, cx);
+            }
+        }
+        self.save_mcp(cx);
+        cx.notify();
+    }
+
+    fn start_mcp(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.server.is_none() {
             let Some(path) = self.mcp.endpoint.clone() else {
                 return;
             };
@@ -283,16 +377,18 @@ impl Qrow {
                     );
                 }
             }
-        } else if !enabled {
-            self.mcp.server = None;
-            for id in self.mcp.allowed.clone() {
-                self.revoke_mcp(id, cx);
-            }
         }
         cx.notify();
     }
 
     pub(super) fn revoke_mcp(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.mcp.allowed.contains(&id) {
+            self.remove_mcp_access(id, cx);
+            self.save_mcp(cx);
+        }
+    }
+
+    fn remove_mcp_access(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if !self.mcp.allowed.remove(&id) {
             return;
         }
