@@ -12,7 +12,9 @@ fn external_query_uses_saved_credentials_and_leaves_the_editor_alone(cx: &mut Te
     let (workspace, credentials) = Kyuubi::get().workspace("SELECT 'unchanged'", PASSWORD);
     let id = workspace.profiles[0].id;
     let app = TestApp::launch_with(cx, workspace, credentials);
-    let mut client = Client::enable(&app, cx, id);
+    crate::support::mcp::enable_access(&app, cx, id);
+    let app = app.relaunch(cx);
+    let mut client = Client::connect(&app, cx);
     let result = client
         .tool(
             &app,

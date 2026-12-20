@@ -479,6 +479,8 @@ fn result_chart_rebuilds_after_same_shape_rerun_while_hidden_and_keeps_keyboard_
     app.settle(cx);
     app.click(cx, "run");
     app.wait_for(cx, "result-tab-2");
+    // Completion reselects Result 2 even if we have already switched to Result 1.
+    app.wait_status(cx, "Complete");
     app.update(cx, |window, cx| {
         let cell_el = find_in(window, ("row", 0usize), ("cell", 1usize)).unwrap();
         pointer_click(window, &cell_el, gpui_kit::MouseButton::Left, cx);

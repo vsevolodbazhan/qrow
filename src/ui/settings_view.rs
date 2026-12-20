@@ -1023,7 +1023,7 @@ impl Qrow {
             .item(setting_row_with_message(
                 "Enable MCP".into(),
                 if available {
-                    "Access ends when you leave the workspace."
+                    "Access is saved for this workspace on this computer."
                 } else {
                     "Open a saved workspace to enable MCP."
                 }
@@ -1079,6 +1079,7 @@ impl Qrow {
                                     && this.profiles.iter().any(|p| p.id == id)
                                 {
                                     this.mcp.allowed.insert(id);
+                                    this.save_mcp(cx);
                                     cx.notify();
                                 }
                             });
