@@ -192,16 +192,22 @@ fn run_bridge(
                 remember();
                 continue 'messages;
             }
-            let lost = {
+            let (answered, lost) = {
                 let mut link = link.lock_unpoisoned();
-                if let Some(id) = &fallback {
-                    link.settle(&id["id"]);
-                }
-                link.stop(number)
+                // The reader answers the pending requests if the window
+                // closed the connection first.
+                let answered = fallback
+                    .as_ref()
+                    .is_some_and(|reply| !link.settle(&reply["id"]));
+                (answered, link.stop(number))
             };
             let _ = socket.shutdown(Shutdown::Both);
             for reply in lost {
                 write_value(&output, &reply);
+            }
+            if answered {
+                remember();
+                continue 'messages;
             }
         }
         remember();
