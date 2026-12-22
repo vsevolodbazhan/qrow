@@ -115,7 +115,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "schema_pattern": {"type": "string"},
                 "relation_pattern": {"type": "string"},
                 "column_pattern": {"type": "string"},
-                "kind": {"enum": ["table", "view"]},
+                "kind": {"type": "string", "enum": ["table", "view"]},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": catalog::MAX_PAGE}},
             "required": ["version", "connection_id"], "additionalProperties": false
@@ -140,7 +140,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "version": {"const": 1}, "connection_id": {"type": "string", "format": "uuid"},
                 "patterns": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
                 "text": {"type": "string"}, "tag": {"type": "string"},
-                "resource_type": {"enum": ["model", "seed", "snapshot", "source"]},
+                "resource_type": {"type": "string", "enum": ["model", "seed", "snapshot", "source"]},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": crate::assistant::dbt::MAX_PAGE}},
             "required": ["version", "connection_id"], "additionalProperties": false
@@ -157,7 +157,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "type": "object", "properties": {
                 "version": {"const": 1}, "connection_id": {"type": "string", "format": "uuid"},
                 "model": {"type": "string"},
-                "code": {"enum": ["compiled", "raw"]},
+                "code": {"type": "string", "enum": ["compiled", "raw"]},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 32768}},
             "required": ["version", "connection_id", "model"], "additionalProperties": false
@@ -166,7 +166,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "type": "object", "properties": {
                 "version": {"const": 1}, "connection_id": {"type": "string", "format": "uuid"},
                 "model": {"type": "string"},
-                "direction": {"enum": ["upstream", "downstream", "both"]},
+                "direction": {"type": "string", "enum": ["upstream", "downstream", "both"]},
                 "depth": {"type": "integer", "minimum": 1, "maximum": crate::assistant::dbt::MAX_DEPTH},
                 "descriptions": {"type": "boolean"},
                 "offset": {"type": "integer", "minimum": 0},
@@ -233,6 +233,18 @@ mod tests {
         );
         assert!(names.contains("catalog-search"));
         assert!(names.contains("query-pin-results"));
+    }
+
+    /// Vertex AI rejects a function declaration when an enum has no type.
+    #[test]
+    fn enum_parameters_declare_their_type() {
+        for tool in definitions() {
+            for (name, schema) in tool.input_schema["properties"].as_object().unwrap() {
+                if schema.get("enum").is_some() {
+                    assert_eq!(schema["type"], "string", "{}.{name}", tool.name);
+                }
+            }
+        }
     }
 
     #[test]
