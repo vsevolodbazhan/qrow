@@ -36,6 +36,10 @@ Qrow changes these files:
   have the fix. The row with the highlight keeps the element ID: GPUI stores
   the hover state of an element under its ID, so a row without one draws no
   hover highlight.
+- `src/dialog/alert_dialog.rs`: an alert that `open_alert_dialog` opens calls
+  its `on_close` handler. Before, the default button properties replaced the
+  handler. After Escape closed the **Work is still running** alert, Qrow
+  ignored each later quit. A UI test checks a quit after Escape.
 - `src/root.rs`: Root hides the managed tooltip when a dialog or a sheet opens
   or closes. Before, a shortcut that closed a dialog under the pointer, for
   example ⌘Enter on a hovered Save button, left the tooltip of the button on

@@ -169,8 +169,9 @@ impl Qrow {
                 .on_close(move |_, _, cx| {
                     let _ = close.update(cx, |this, cx| {
                         // A submitted save must finish even if its popup is dismissed.
-                        if !this.form.as_ref().is_some_and(|f| f.saving.is_some()) {
-                            this.form = None;
+                        match &mut this.form {
+                            Some(form) if form.saving.is_some() => form.dialog = None,
+                            form => *form = None,
                         }
                         cx.notify();
                     });

@@ -957,6 +957,10 @@ impl Qrow {
                         &self.settings,
                         self.changed_on_page(ResetPage::Appearance, cx),
                     ))
+                    .page(general_page(
+                        cx.weak_entity(),
+                        self.settings.keeps_running(),
+                    ))
                     .page(
                         SettingPage::new("Export")
                             .resettable(false)
@@ -1193,6 +1197,40 @@ impl Qrow {
             cx,
         );
     }
+}
+
+/// Behavior of the app as a whole.
+fn general_page(owner: WeakEntity<Qrow>, keeps_running: bool) -> SettingPage {
+    // macOS hides a closed window. Other platforms cannot, so they minimize it.
+    let description = if cfg!(target_os = "macos") {
+        "Continue queries and MCP access after the window closes."
+    } else {
+        "Minimize on close. Queries and MCP access continue."
+    };
+    SettingPage::new("General")
+        .resettable(false)
+        .group(SettingGroup::new().item(setting_item(
+            "Keep Running",
+            description,
+            &[
+                "background",
+                "close",
+                "window",
+                "quit",
+                "hide",
+                "minimize",
+                "mcp",
+            ],
+            move |_: &mut Window, _: &mut App| {
+                let owner = owner.clone();
+                Switch::new("keep-running-on-close")
+                    .checked(keeps_running)
+                    .accessibility_label("Keep Running")
+                    .on_click(move |next, _, cx| {
+                        let _ = owner.update(cx, |this, cx| this.choose_keep_running(*next, cx));
+                    })
+            },
+        )))
 }
 
 /// Update checks. Only release builds show this page.

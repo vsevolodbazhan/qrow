@@ -859,9 +859,7 @@ impl Qrow {
             return;
         }
         if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
-            self.message = Some(
-                "Wait for the connection to finish saving, then switch workspaces again.".into(),
-            );
+            self.message = Some(format!("{SAVING_NOTICE}, then switch workspaces again."));
             cx.notify();
             return;
         }

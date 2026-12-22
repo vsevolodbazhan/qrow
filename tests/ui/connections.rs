@@ -1,6 +1,6 @@
 use crate::support::{
     MemoryCredentials, TestApp, assert_tooltip_header_center, bounds_of, connection_row, label,
-    menu_item, offline_profile,
+    menu_item, offline_profile, present, shows,
 };
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{InputEvent as _, MouseMoveEvent, TestAppContext, px};
@@ -10,12 +10,12 @@ use qrow::{
 };
 use std::time::Duration;
 
-fn open_new_connection(app: &TestApp, cx: &mut TestAppContext) {
+pub(super) fn open_new_connection(app: &TestApp, cx: &mut TestAppContext) {
     app.click(cx, "add-connection");
     app.wait_for(cx, "connection-name");
 }
 
-fn fill_connection(app: &TestApp, cx: &mut TestAppContext, name: &str) {
+pub(super) fn fill_connection(app: &TestApp, cx: &mut TestAppContext, name: &str) {
     app.fill(cx, "connection-name", name);
     app.fill(cx, "connection-host", "127.0.0.1");
     app.fill(cx, "connection-port", "10009");
@@ -1227,4 +1227,53 @@ fn the_read_only_switch_saves_and_clears_the_setting(cx: &mut TestAppContext) {
         Duration::from_secs(10),
         |_, _| app.saved().profiles.first().is_some_and(|p| !p.read_only),
     );
+}
+
+/// Escape during a save closes the form, but the save goes on.
+#[gpui_kit::test]
+fn a_new_form_waits_for_the_save_of_a_dismissed_form(cx: &mut TestAppContext) {
+    let app = TestApp::launch(cx, Workspace::default());
+    open_new_connection(&app, cx);
+    fill_connection(&app, cx, "First");
+    let credentials = app.credentials.clone();
+    let held = credentials.saves.lock().unwrap();
+    app.click(cx, "save-profile");
+    app.press(cx, "escape");
+    app.wait_gone(cx, "save-profile");
+    app.click(cx, "add-connection");
+    assert!(!app.update(cx, |window, _| present(window, &"connection-name".into())));
+    let notice = "Wait for the connection to finish saving";
+    assert!(app.update(cx, |window, _| shows(window, notice)));
+    drop(held);
+    app.wait_until(cx, "first connection", Duration::from_secs(10), |_, _| {
+        saved_names(&app) == ["First"]
+    });
+    assert!(!app.update(cx, |window, _| shows(window, notice)));
+    open_new_connection(&app, cx);
+    fill_connection(&app, cx, "Second");
+    app.click(cx, "save-profile");
+    app.wait_gone(cx, "save-profile");
+    app.wait_until(cx, "second connection", Duration::from_secs(10), |_, _| {
+        saved_names(&app) == ["First", "Second"]
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_save_of_a_dismissed_form_shows_its_error(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let app = TestApp::launch(cx, Workspace::default());
+    open_new_connection(&app, cx);
+    fill_connection(&app, cx, "Refused");
+    let credentials = app.credentials.clone();
+    credentials.refuse_saves.store(true, Ordering::SeqCst);
+    let held = credentials.saves.lock().unwrap();
+    app.click(cx, "save-profile");
+    app.press(cx, "escape");
+    app.wait_gone(cx, "save-profile");
+    drop(held);
+    app.wait_until(cx, "the error", Duration::from_secs(10), |window, _| {
+        shows(window, "The synthetic password store refuses the save")
+    });
+    // The form is gone, so a new one can open.
+    open_new_connection(&app, cx);
 }

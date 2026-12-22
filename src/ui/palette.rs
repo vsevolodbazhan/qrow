@@ -1058,7 +1058,9 @@ impl Qrow {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
-            window.close_dialog(cx);
+            if let Some(dialog) = self.palette_dialog.take() {
+                close_own_dialog(&dialog, window, cx);
+            }
             cx.notify();
         }
     }
@@ -1070,6 +1072,10 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The question covers an open palette and keeps the keyboard.
+        if self.quit_question_open() {
+            return;
+        }
         self.cancel_auto_completion();
         // A palette that fades out is gone for the user: the new one opens.
         if self
@@ -1150,6 +1156,7 @@ impl Qrow {
                     });
                 })
         });
+        self.palette_dialog = Root::read(window, cx).dialog_focus_handle().cloned();
         cx.defer_in(window, move |_, window, cx| {
             focus_view.update(cx, |view, cx| view.focus(window, cx));
         });

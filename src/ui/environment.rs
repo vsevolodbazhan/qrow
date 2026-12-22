@@ -2,11 +2,25 @@ use crate::{
     storage::{self, Credentials, Keychain, MemoryTokenStore, TokenStore},
     tls::Trust,
 };
-use std::{path::PathBuf, sync::Arc};
+use gpui_kit::{App, Window};
+use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 /// Opens the authorization URL of a browser sign-in. It runs on a background
 /// thread.
 pub type Browser = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
+
+/// Takes a closed window off the screen while Qrow keeps running.
+pub type HideWindow = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Hides the app on macOS, where the Dock icon shows it again. Other
+/// platforms have no such icon, so the window stays in the taskbar.
+fn hide_window(window: &mut Window, cx: &mut App) {
+    if cfg!(target_os = "macos") {
+        cx.hide();
+    } else {
+        window.minimize_window();
+    }
+}
 
 /// Where a Qrow window keeps its workspace, connection passwords, and
 /// sign-in tokens, and which certificate authorities it trusts.
@@ -28,6 +42,7 @@ pub struct Environment {
     browser: Option<Browser>,
     /// How this copy updates. `None` never checks for updates.
     updates: Option<Arc<crate::update::Setup>>,
+    hide_window: HideWindow,
 }
 
 impl Environment {
@@ -47,6 +62,7 @@ impl Environment {
                 storage::local_data_directory().join("updates"),
             )
             .map(Arc::new),
+            hide_window: Rc::new(hide_window),
         }
     }
 
@@ -62,6 +78,7 @@ impl Environment {
             trust: Trust::system(),
             browser: None,
             updates: None,
+            hide_window: Rc::new(hide_window),
         }
     }
 
@@ -84,6 +101,7 @@ impl Environment {
             trust: Trust::system(),
             browser: None,
             updates: None,
+            hide_window: Rc::new(hide_window),
         }
     }
 
@@ -103,6 +121,7 @@ impl Environment {
             trust: Trust::system(),
             browser: None,
             updates: None,
+            hide_window: Rc::new(hide_window),
         }
     }
 
@@ -110,6 +129,13 @@ impl Environment {
     /// server in tests.
     pub fn with_updates(mut self, setup: crate::update::Setup) -> Self {
         self.updates = Some(Arc::new(setup));
+        self
+    }
+
+    /// Calls `hide` for a closed window that keeps running, for example to
+    /// count the calls in tests, where the platform cannot hide a window.
+    pub fn with_hide_window(mut self, hide: HideWindow) -> Self {
+        self.hide_window = hide;
         self
     }
 
@@ -163,6 +189,10 @@ impl Environment {
 
     pub(crate) fn browser(&self) -> Option<Browser> {
         self.browser.clone()
+    }
+
+    pub(crate) fn hide_window(&self) -> HideWindow {
+        self.hide_window.clone()
     }
 
     pub(crate) fn updates(&self) -> Option<Arc<crate::update::Setup>> {

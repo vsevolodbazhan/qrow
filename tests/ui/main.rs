@@ -12,6 +12,7 @@ mod assistant_sql;
 mod assistant_tabs;
 mod assistant_threads;
 mod assistant_transcript;
+mod background;
 mod catalog;
 mod cell_inspector;
 mod completion;

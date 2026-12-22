@@ -1,8 +1,9 @@
 # Use Qrow from a local MCP client
 
 Use a saved connection from Claude Code, Claude Desktop, Codex, or another
-local Model Context Protocol (MCP) client. Keep Qrow open. You can use MCP
-with the built-in [assistant](assistant.md) off.
+local Model Context Protocol (MCP) client. Qrow must run. It can
+[keep running](workspace.md#close-the-window) after you close its window. You
+can use MCP with the built-in [assistant](assistant.md) off.
 
 ## Connect a client
 
