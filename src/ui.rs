@@ -198,6 +198,13 @@ pub fn init(cx: &mut App) {
     shortcuts::apply(&BTreeMap::new(), cx);
 }
 
+/// Closes a dialog by its handle, because another one can be above it.
+fn close_own_dialog(dialog: &FocusHandle, window: &mut Window, cx: &mut App) {
+    Root::update(window, cx, |root, window, cx| {
+        root.close_dialog_for(dialog, window, cx)
+    });
+}
+
 /// Wraps a Qrow view in its window shell and the GPUI Kit root.
 pub fn root(qrow: Entity<Qrow>, window: &mut Window, cx: &mut Context<Root>) -> Root {
     let shell = cx.new(|_| WindowView::new(qrow));
@@ -796,6 +803,8 @@ struct ProfileEditor {
     /// The field to focus in the next frame: the first invalid one.
     focus_field: std::cell::Cell<Option<usize>>,
     saving: Option<mpsc::Receiver<Result<ProfileSave, String>>>,
+    /// The dialog of the form. The error of a failed quit can open above it.
+    dialog: Option<FocusHandle>,
 }
 struct ProfileSave {
     profile: Profile,
@@ -1058,6 +1067,8 @@ pub struct Qrow {
     hide_window: HideWindow,
     /// A closed full-screen window hides after it leaves full screen.
     leaving_full_screen: bool,
+    /// A quit during that time replaces the hide, also when the quit fails.
+    hide_after_full_screen: bool,
     workspace_manager_open: bool,
     workspace_manager_selected: Option<Uuid>,
     workspace_manager_focus: FocusHandle,
@@ -1095,6 +1106,8 @@ pub struct Qrow {
     _focus_lost: Subscription,
     _assistant_submit: Subscription,
     pending_quit: Option<PendingQuit>,
+    /// A question about closing or quitting is open, or the error of a failed
+    /// quit. Close and Quit wait for its answer.
     quit_warning_open: bool,
     quit_work_confirmed: bool,
     quit_confirmed: bool,
@@ -1121,6 +1134,8 @@ pub struct Qrow {
     last_result_selection: std::cell::Cell<Option<(EntityId, bool)>>,
     /// The open Command Palette / Quick Jump modal, if any.
     palette: Option<Entity<palette::PaletteView>>,
+    /// The dialog of the palette. Another dialog can open above it.
+    palette_dialog: Option<FocusHandle>,
     /// The height of the status bar in the last frame. Side sheets end
     /// above it.
     status_bar_height: std::rc::Rc<std::cell::Cell<Pixels>>,
@@ -1495,6 +1510,7 @@ impl Qrow {
             browser: environment.browser(),
             hide_window: environment.hide_window(),
             leaving_full_screen: false,
+            hide_after_full_screen: false,
             workspace_manager_open: false,
             workspace_manager_selected: None,
             workspace_manager_focus: cx.focus_handle().tab_stop(true),
@@ -1542,6 +1558,7 @@ impl Qrow {
             cell_inspector: None,
             last_result_selection: std::cell::Cell::new(None),
             palette: None,
+            palette_dialog: None,
             status_bar_height: Default::default(),
             workspace_body_size: Default::default(),
             _demo_manifest: demo_manifest,
@@ -2072,6 +2089,7 @@ impl Qrow {
     }
 
     pub(super) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_after_full_screen = false;
         if self.pending_quit.is_some() || self.quit_confirmed || self.quit_warning_open {
             return;
         }
@@ -2124,6 +2142,7 @@ impl Qrow {
 
     fn quit_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
         self.message = Some(error.clone());
+        self.quit_warning_open = true;
         let weak = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let retry = weak.clone();
@@ -2138,6 +2157,7 @@ impl Qrow {
                 .width(px(560.))
                 .on_close(move |_, _, cx| {
                     let _ = dismiss.update(cx, |this, cx| {
+                        this.quit_warning_open = false;
                         this.quit_work_confirmed = false;
                         cx.notify();
                     });
@@ -2162,6 +2182,7 @@ impl Qrow {
                                 // A failed save cancels the earlier quit decision.
                                 // Ask again if work is still active on the next quit.
                                 let _ = keep_editing.update(cx, |this, cx| {
+                                    this.quit_warning_open = false;
                                     this.quit_work_confirmed = false;
                                     this.updates.restarting = false;
                                     cx.notify();
@@ -2174,8 +2195,10 @@ impl Qrow {
                                 .label("Retry save and quit")
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ =
-                                        retry.update(cx, |this, cx| this.request_quit(window, cx));
+                                    let _ = retry.update(cx, |this, cx| {
+                                        this.quit_warning_open = false;
+                                        this.request_quit(window, cx);
+                                    });
                                 }),
                         ),
                 )
@@ -2943,8 +2966,9 @@ impl Qrow {
                         tab.input.update(cx, |_, cx| cx.notify());
                     }
                 }
-                self.form = None;
-                window.close_dialog(cx);
+                if let Some(dialog) = self.form.take().and_then(|form| form.dialog) {
+                    close_own_dialog(&dialog, window, cx);
+                }
                 if had_mcp_access {
                     window.push_notification(
                         toast::notice(
@@ -4631,8 +4655,12 @@ impl Qrow {
             field_errors: Vec::new(),
             focus_field: Default::default(),
             saving: None,
+            dialog: None,
         });
         self.open_profile_dialog(window, cx);
+        if let Some(form) = &mut self.form {
+            form.dialog = Root::read(window, cx).dialog_focus_handle().cloned();
+        }
         cx.notify();
     }
     /// Choose a new shared catalog, and move to its name. A new list

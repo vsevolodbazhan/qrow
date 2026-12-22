@@ -198,3 +198,101 @@ fn a_quit_while_leaving_full_screen_keeps_its_question_on_screen(cx: &mut TestAp
     assert_eq!(app.hides.get(), 1);
     drop(guard);
 }
+
+/// The end of the fade closes the palette, not the question above it.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn a_fading_palette_does_not_close_the_first_close_question(cx: &mut TestAppContext) {
+    let mut workspace = workspace(None);
+    workspace.settings.smooth_transitions = true;
+    let app = TestApp::launch(cx, workspace);
+    cx.update(|cx| cx.set_reduce_motion(false));
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    app.press(cx, "escape");
+    close(&app, cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    app.wait_gone(cx, "command-palette");
+    assert!(asks(&app, cx), "The question stays on screen");
+    cx.update(|cx| cx.set_reduce_motion(true));
+    app.click(cx, "keep-running");
+    assert_eq!(app.hides.get(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn a_failed_quit_keeps_its_error_on_screen(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let app = TestApp::launch(cx, workspace(Some(true)));
+    let directory = app.data_dir().to_owned();
+    let allow_writes = |mode| {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    app.type_sql(cx, "SELECT 'unsaved'");
+    app.update(cx, |window, _| window.toggle_fullscreen());
+    close(&app, cx);
+    allow_writes(0o500);
+    app.dispatch(cx, Quit);
+    app.wait_for(cx, "keep-editing");
+    allow_writes(0o700);
+    // The delayed hide of the first close must not hide the error.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(app.hides.get(), 0);
+    // A new close or quit waits for the answer.
+    close(&app, cx);
+    app.dispatch(cx, Quit);
+    assert_eq!(app.hides.get(), 0);
+    assert!(!quitting(&app, cx));
+    app.click(cx, "keep-editing");
+    app.wait_gone(cx, "keep-editing");
+    close(&app, cx);
+    assert_eq!(app.hides.get(), 1);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_failed_quit_can_save_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let app = TestApp::launch(cx, workspace(Some(true)));
+    let directory = app.data_dir().to_owned();
+    let allow_writes = |mode| {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    app.type_sql(cx, "SELECT 'unsaved'");
+    allow_writes(0o500);
+    app.dispatch(cx, Quit);
+    app.wait_for(cx, "retry-save-and-quit");
+    allow_writes(0o700);
+    app.click(cx, "retry-save-and-quit");
+    assert!(quitting(&app, cx));
+    app.wait_saved(cx, "the SQL", |workspace| {
+        workspace
+            .tabs
+            .iter()
+            .any(|tab| tab.sql == "SELECT 'unsaved'")
+    });
+}
+
+/// The setting is no answer to a question that is open in the main window.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn the_setting_keeps_an_open_quit_question_on_screen(cx: &mut TestAppContext) {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let app = TestApp::launch(cx, workspace(Some(false)));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel));
+    app.dispatch(cx, OpenSettings);
+    app.settings_page(cx, "General");
+    close(&app, cx);
+    assert!(app.update_main(cx, |window, _| present(window, &"keep-working".into())));
+    app.click(cx, "keep-running-on-close");
+    app.wait_saved(cx, "keep running on", |workspace| {
+        workspace.settings.keep_running == Some(true)
+    });
+    close(&app, cx);
+    assert_eq!(app.hides.get(), 0);
+    drop(guard);
+}

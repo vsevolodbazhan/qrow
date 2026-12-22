@@ -1058,7 +1058,9 @@ impl Qrow {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
-            window.close_dialog(cx);
+            if let Some(dialog) = self.palette_dialog.take() {
+                close_own_dialog(&dialog, window, cx);
+            }
             cx.notify();
         }
     }
@@ -1150,6 +1152,7 @@ impl Qrow {
                     });
                 })
         });
+        self.palette_dialog = Root::read(window, cx).dialog_focus_handle().cloned();
         cx.defer_in(window, move |_, window, cx| {
             focus_view.update(cx, |view, cx| view.focus(window, cx));
         });

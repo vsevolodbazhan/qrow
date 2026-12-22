@@ -36,6 +36,7 @@ impl Qrow {
     /// Hides the window. macOS keeps a hidden full-screen window on its
     /// space, so the window first leaves full screen.
     fn hide_closed_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_after_full_screen = true;
         if self.leaving_full_screen {
             return;
         }
@@ -57,10 +58,7 @@ impl Qrow {
             cx.background_executor().timer(FULL_SCREEN_EXIT_REST).await;
             this.update_in(cx, |this, window, cx| {
                 this.leaving_full_screen = false;
-                // A quit during the animation can show a question.
-                let quitting =
-                    this.quit_warning_open || this.pending_quit.is_some() || this.quit_confirmed;
-                if !quitting && !window.is_fullscreen() {
+                if this.hide_after_full_screen && !window.is_fullscreen() {
                     hide(window, cx);
                 }
             })
@@ -100,6 +98,7 @@ impl Qrow {
                             move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let _ = quit.update(cx, |this, cx| {
+                                    this.quit_warning_open = false;
                                     this.choose_keep_running(false, cx);
                                     this.request_user_quit(window, cx);
                                 });
@@ -112,6 +111,7 @@ impl Qrow {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = keep.update(cx, |this, cx| {
+                                        this.quit_warning_open = false;
                                         this.choose_keep_running(true, cx);
                                         this.request_close(window, cx);
                                     });
@@ -123,7 +123,6 @@ impl Qrow {
     }
 
     pub(super) fn choose_keep_running(&mut self, keep: bool, cx: &mut Context<Self>) {
-        self.quit_warning_open = false;
         self.settings.keep_running = Some(keep);
         self.changed(cx);
     }
