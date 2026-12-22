@@ -153,3 +153,48 @@ fn a_full_screen_window_leaves_full_screen_before_it_hides(cx: &mut TestAppConte
     assert!(!app.update(cx, |window, _| window.is_fullscreen()));
     assert_eq!(app.hides.get(), 1);
 }
+
+/// A finished save closes the topmost dialog. The question must not be it.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn the_first_close_waits_for_a_connection_save(cx: &mut TestAppContext) {
+    use super::connections::{fill_connection, open_new_connection};
+    let app = TestApp::launch(cx, workspace(None));
+    open_new_connection(&app, cx);
+    fill_connection(&app, cx, "Synthetic");
+    let credentials = app.credentials.clone();
+    let held = credentials.saves.lock().unwrap();
+    app.click(cx, "save-profile");
+    close(&app, cx);
+    assert!(!asks(&app, cx));
+    drop(held);
+    app.wait_saved(cx, "the connection", |workspace| {
+        !workspace.profiles.is_empty()
+    });
+    app.wait_gone(cx, "save-profile");
+    close(&app, cx);
+    app.wait_for(cx, "keep-running");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn a_quit_while_leaving_full_screen_keeps_its_question_on_screen(cx: &mut TestAppContext) {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let app = TestApp::launch(cx, workspace(Some(true)));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel));
+    app.update(cx, |window, _| window.toggle_fullscreen());
+    close(&app, cx);
+    app.dispatch(cx, Quit);
+    app.wait_for(cx, "keep-working");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(app.hides.get(), 0);
+    // After the answer, a new close hides the window.
+    app.click(cx, "keep-working");
+    app.wait_gone(cx, "keep-working");
+    close(&app, cx);
+    assert_eq!(app.hides.get(), 1);
+    drop(guard);
+}

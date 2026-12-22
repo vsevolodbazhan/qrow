@@ -20,6 +20,13 @@ impl Qrow {
             return;
         }
         if self.settings.keep_running.is_none() {
+            // A finished save closes the topmost dialog, which must be its form.
+            if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
+                self.message =
+                    Some("Wait for the connection to finish saving, then close again.".into());
+                cx.notify();
+                return;
+            }
             self.confirm_keep_running(window, cx);
         } else {
             self.hide_closed_window(window, cx);
@@ -50,7 +57,10 @@ impl Qrow {
             cx.background_executor().timer(FULL_SCREEN_EXIT_REST).await;
             this.update_in(cx, |this, window, cx| {
                 this.leaving_full_screen = false;
-                if !window.is_fullscreen() {
+                // A quit during the animation can show a question.
+                let quitting =
+                    this.quit_warning_open || this.pending_quit.is_some() || this.quit_confirmed;
+                if !quitting && !window.is_fullscreen() {
                     hide(window, cx);
                 }
             })

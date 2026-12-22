@@ -10,12 +10,12 @@ use qrow::{
 };
 use std::time::Duration;
 
-fn open_new_connection(app: &TestApp, cx: &mut TestAppContext) {
+pub(super) fn open_new_connection(app: &TestApp, cx: &mut TestAppContext) {
     app.click(cx, "add-connection");
     app.wait_for(cx, "connection-name");
 }
 
-fn fill_connection(app: &TestApp, cx: &mut TestAppContext, name: &str) {
+pub(super) fn fill_connection(app: &TestApp, cx: &mut TestAppContext, name: &str) {
     app.fill(cx, "connection-name", name);
     app.fill(cx, "connection-host", "127.0.0.1");
     app.fill(cx, "connection-port", "10009");

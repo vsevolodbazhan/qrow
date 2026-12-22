@@ -48,6 +48,8 @@ use zeroize::Zeroizing;
 pub struct MemoryCredentials {
     passwords: Mutex<HashMap<Uuid, String>>,
     reads: AtomicUsize,
+    /// A test holds this lock to keep a password save in progress.
+    pub saves: Mutex<()>,
 }
 
 impl MemoryCredentials {
@@ -70,6 +72,7 @@ impl Credentials for MemoryCredentials {
             .ok_or_else(|| anyhow::anyhow!("No synthetic password for {id}"))
     }
     fn set_password(&self, id: Uuid, password: &str) -> Result<()> {
+        let _allowed = self.saves.lock().unwrap();
         self.passwords.lock().unwrap().insert(id, password.into());
         Ok(())
     }
