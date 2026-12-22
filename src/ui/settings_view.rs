@@ -1208,7 +1208,7 @@ fn general_page(owner: WeakEntity<Qrow>, keeps_running: bool) -> SettingPage {
         .resettable(false)
         .group(SettingGroup::new().item(setting_item(
             "Keep Running",
-            "Continue queries, sessions, and MCP access after the window closes.",
+            "Continue queries and MCP access after the window closes.",
             &["background", "close", "window", "quit", "hide", "mcp"],
             move |_: &mut Window, _: &mut App| {
                 let owner = owner.clone();
