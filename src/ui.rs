@@ -198,6 +198,10 @@ pub fn init(cx: &mut App) {
     shortcuts::apply(&BTreeMap::new(), cx);
 }
 
+/// The start of each message about an action that waits for a connection save.
+/// The end of the save clears the message.
+const SAVING_NOTICE: &str = "Wait for the connection to finish saving";
+
 /// Closes a dialog by its handle, because another one can be above it.
 fn close_own_dialog(dialog: &FocusHandle, window: &mut Window, cx: &mut App) {
     Root::update(window, cx, |root, window, cx| {
@@ -2099,8 +2103,7 @@ impl Qrow {
             return;
         }
         if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
-            self.message =
-                Some("Wait for the connection to finish saving, then quit again.".into());
+            self.message = Some(format!("{SAVING_NOTICE}, then quit again."));
             cx.notify();
             return;
         }
@@ -2846,6 +2849,13 @@ impl Qrow {
         let Some(result) = result else {
             return false;
         };
+        if self
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with(SAVING_NOTICE))
+        {
+            self.message = None;
+        }
         match result {
             Ok(saved) => {
                 let ProfileSave {
@@ -4379,7 +4389,7 @@ impl Qrow {
     ) {
         // A new form would drop the result of the save.
         if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
-            self.message = Some("Wait for the connection to finish saving, then try again.".into());
+            self.message = Some(format!("{SAVING_NOTICE}, then try again."));
             cx.notify();
             return;
         }

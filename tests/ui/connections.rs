@@ -1242,10 +1242,13 @@ fn a_new_form_waits_for_the_save_of_a_dismissed_form(cx: &mut TestAppContext) {
     app.wait_gone(cx, "save-profile");
     app.click(cx, "add-connection");
     assert!(!app.update(cx, |window, _| present(window, &"connection-name".into())));
+    let notice = "Wait for the connection to finish saving";
+    assert!(app.update(cx, |window, _| shows(window, notice)));
     drop(held);
     app.wait_until(cx, "first connection", Duration::from_secs(10), |_, _| {
         saved_names(&app) == ["First"]
     });
+    assert!(!app.update(cx, |window, _| shows(window, notice)));
     open_new_connection(&app, cx);
     fill_connection(&app, cx, "Second");
     app.click(cx, "save-profile");

@@ -595,7 +595,7 @@ Then it runs these scenarios, each with a new workspace:
 
 | Scenario | Checks |
 | --- | --- |
-| `window-close-only` | The question of the first window close. After **Quit**, the failed save, as for **⌘Q**. A later close quits without the question. |
+| `window-close-only` | The question of the first window close. After **Quit**, the failed save, as for **⌘Q**. The next close shows the save error without the question, and **Retry save and quit** saves and quits. |
 | `assistant-layout-only` | Pixels of assistant messages at a scale of 1.1 and a pane width of 536: a message with inline code keeps one line, a wrapped message with inline code shows all its lines, bold text wraps inside the reply, the user bubble ends at the right edge of the composer, and the composer has equal space above the field and below **Send**. |
 | `assistant-selection-only` | In One Dark, a selection in a user message changes the color of its bubble and keeps the color of its text. |
 | `assistant-delete-menu-only` | **About Qrow**, **Settings…**, and **Quit Qrow** stay enabled after **Delete**, **Cancel**, or **Escape** closes the conversation delete dialog. About opens after each close. Settings opens after deletion. These actions do not need another click in the workspace. |

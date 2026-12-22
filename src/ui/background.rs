@@ -22,8 +22,7 @@ impl Qrow {
         if self.settings.keep_running.is_none() {
             // A finished save closes the topmost dialog, which must be its form.
             if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
-                self.message =
-                    Some("Wait for the connection to finish saving, then close again.".into());
+                self.message = Some(format!("{SAVING_NOTICE}, then close again."));
                 cx.notify();
                 return;
             }

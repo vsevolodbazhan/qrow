@@ -534,7 +534,9 @@ Linux and Windows have these limitations:
 The window close button quits Qrow in these cases:
 
 - **Keep Running** is off.
-- The window shows the demo, or Qrow cannot save the workspace.
+- The window shows the demo.
+- Saving is off, for example in the second window of the same data. Qrow then
+  shows **Could not save workspace** and stays open until you select an action.
 
 ## Quit and save
 

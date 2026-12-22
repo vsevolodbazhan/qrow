@@ -685,7 +685,7 @@ final class Driver {
         }
         try requestQuit()
         if closeWindow {
-            // The first close asks one time. Later closes quit without the question.
+            // The first close asks one time. Later closes go to the quit without the question.
             _ = try wait("Keep running", timeout: 10)
             try press("Quit")
         }
