@@ -9,7 +9,20 @@ use qrow::{
     storage::Credentials,
     ui::OpenSettings,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// Vertex AI rejects a tool when a parameter schema has no single type.
+fn assert_schema_types(schema: &Value, path: &str) {
+    assert!(schema["type"].is_string(), "{path} has no type: {schema}");
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            assert_schema_types(property, &format!("{path}.{name}"));
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        assert_schema_types(items, &format!("{path}[]"));
+    }
+}
 
 #[gpui_kit::test]
 fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContext) {
@@ -52,6 +65,9 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
             && t["annotations"]["destructiveHint"] == false
             && !t.to_string().contains("tab-edit")
     }));
+    for tool in tools {
+        assert_schema_types(&tool["inputSchema"], tool["name"].as_str().unwrap());
+    }
     let run_query = tools.iter().find(|t| t["name"] == "run_query").unwrap();
     assert_eq!(run_query["annotations"]["openWorldHint"], true);
     assert_eq!(run_query["annotations"]["idempotentHint"], false);
