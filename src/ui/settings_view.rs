@@ -957,13 +957,10 @@ impl Qrow {
                         &self.settings,
                         self.changed_on_page(ResetPage::Appearance, cx),
                     ))
-                    // Not tested on Windows.
-                    .when(cfg!(not(target_os = "windows")), |panel| {
-                        panel.page(general_page(
-                            cx.weak_entity(),
-                            self.settings.keeps_running(),
-                        ))
-                    })
+                    .page(general_page(
+                        cx.weak_entity(),
+                        self.settings.keeps_running(),
+                    ))
                     .page(
                         SettingPage::new("Export")
                             .resettable(false)

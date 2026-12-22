@@ -139,7 +139,7 @@ fn settings_turn_keep_running_off(cx: &mut TestAppContext) {
 
 /// The switch is off until the user turns it on, and its help text says what
 /// happens to the window.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[gpui_kit::test]
 fn settings_turn_keep_running_on_and_off(cx: &mut TestAppContext) {
     let app = TestApp::launch(cx, workspace(None));
@@ -166,10 +166,10 @@ fn settings_turn_keep_running_on_and_off(cx: &mut TestAppContext) {
     assert_eq!(app.hides.get(), 1);
 }
 
-/// Linux restores a minimized window to full screen, so Qrow asks for the
+/// Linux and Windows restore a minimized window to full screen, so Qrow asks for the
 /// minimize at once and does not leave full screen. The test platform only
 /// counts the request; it does not minimize a window.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[gpui_kit::test]
 fn a_close_asks_to_minimize_without_leaving_full_screen(cx: &mut TestAppContext) {
     let app = TestApp::launch(cx, workspace(Some(true)));
@@ -326,7 +326,6 @@ fn a_failed_quit_can_save_again(cx: &mut TestAppContext) {
 }
 
 /// The setting is no answer to a question that is open in the main window.
-#[cfg(not(target_os = "windows"))]
 #[gpui_kit::test]
 fn the_setting_keeps_an_open_quit_question_on_screen(cx: &mut TestAppContext) {
     use std::sync::{Arc, atomic::AtomicBool};

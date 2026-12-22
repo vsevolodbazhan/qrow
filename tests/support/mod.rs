@@ -1091,7 +1091,6 @@ impl TestApp {
             "Updates",
         ]
         .iter()
-        .filter(|page| cfg!(not(target_os = "windows")) || **page != "General")
         .position(|page| *page == title)
         .unwrap_or_else(|| panic!("No Settings page {title}"));
         let item = ElementId::Name(format!("0-{index}").into());
