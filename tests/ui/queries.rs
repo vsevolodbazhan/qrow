@@ -594,6 +594,59 @@ fn activity_copy_preserves_timestamps_and_error_details(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn activity_copy_buttons_align_with_and_without_a_tab(cx: &mut TestAppContext) {
+    use crate::support::elements;
+    use gpui_kit::{ElementId, Pixels};
+
+    let profile = Profile {
+        name: "Activity alignment".into(),
+        ..Profile::default()
+    };
+    let id = profile.id;
+    let tab = SavedTab::new(1, Some(id));
+    let tab_id = tab.id;
+    let app = TestApp::launch(
+        cx,
+        Workspace {
+            tabs: vec![tab],
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+    );
+    app.qrow
+        .update(cx, |qrow, cx| {
+            let mut with_tab = ActivityEntry::new(Severity::Error, "Query 1: Query failed");
+            with_tab.tab = Some(tab_id);
+            qrow.record_activity(id, with_tab, cx);
+            qrow.record_activity(
+                id,
+                ActivityEntry::new(Severity::Error, "Query failed").with_source("MCP"),
+                cx,
+            );
+        })
+        .expect("The window is open");
+    app.settle(cx);
+    app.context_menu(cx, connection_row(id));
+    app.choose(cx, "popup-menu", "Show activity");
+    app.wait_for(cx, "activity");
+
+    app.update(cx, |window, _| {
+        let copy_rights: Vec<Pixels> = elements(window)
+            .into_iter()
+            .filter(|element| {
+                matches!(
+                    element.path().last(),
+                    Some(ElementId::NamedInteger(name, _)) if name.as_ref() == "activity-copy"
+                )
+            })
+            .map(|element| element.bounds().right())
+            .collect();
+        assert_eq!(copy_rights.len(), 2, "{copy_rights:?}");
+        assert_eq!(copy_rights[0], copy_rights[1], "{copy_rights:?}");
+    });
+}
+
+#[gpui_kit::test]
 fn connection_failure_reaches_the_connection_list(cx: &mut TestAppContext) {
     // A port that was free a moment ago refuses the connection.
     let port = TcpListener::bind("127.0.0.1:0")

@@ -725,22 +725,24 @@ impl ActivityView {
                                 }),
                         )
                     })
-                    .when_some(error, |row, error| {
-                        row.action(
-                            Button::new(("activity-copy", id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Copy)
-                                .tooltip("Copy error")
-                                .accessibility_label("Copy error")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
-                                }),
-                        )
+                    // Every row keeps both action slots, so that a missing
+                    // action leaves a gap and the icons stay in columns.
+                    .action(match error {
+                        Some(error) => Button::new(("activity-copy", id))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .tooltip("Copy error")
+                            .accessibility_label("Copy error")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(error.clone()));
+                            })
+                            .into_any_element(),
+                        None => action_slot().into_any_element(),
                     })
-                    .when_some(tab, |row, tab| {
-                        let view = view.downgrade();
-                        row.action(
+                    .action(match tab {
+                        Some(tab) => {
+                            let view = view.downgrade();
                             // On every row the arrow would repeat, so it shows
                             // on hover and on keyboard focus only.
                             Button::new(("activity-show-tab", id))
@@ -756,12 +758,19 @@ impl ActivityView {
                                     let _ = view.update(cx, |_, cx| {
                                         cx.emit(ActivityViewEvent::ShowTab(tab));
                                     });
-                                }),
-                        )
+                                })
+                                .into_any_element()
+                        }
+                        None => action_slot().into_any_element(),
                     }),
             )
             .into_any_element()
     }
+}
+
+/// An empty slot the size of an extra-small icon button.
+fn action_slot() -> Div {
+    div().size_5().flex_shrink_0()
 }
 
 fn format_copy_entry(entry: &ActivityEntry) -> String {
