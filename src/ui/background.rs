@@ -16,7 +16,7 @@ impl Qrow {
             self.request_user_quit(window, cx);
             return;
         }
-        if self.pending_quit.is_some() || self.quit_confirmed || self.quit_warning_open {
+        if self.pending_quit.is_some() || self.quit_confirmed || self.quit_question_open() {
             return;
         }
         if self.settings.keep_running.is_none() {
@@ -68,29 +68,22 @@ impl Qrow {
 
     /// Asks one time, because the window disappears but Qrow does not stop.
     fn confirm_keep_running(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quit_warning_open = true;
+        let question = self.ask_quit_question();
         let description = if self.mcp.enabled() {
             "Queries, sessions, and MCP access continue after the window closes. You can change this in Settings."
         } else {
             "Queries and sessions continue after the window closes. You can change this in Settings."
         };
-        let dismiss = cx.weak_entity();
         let quit = cx.weak_entity();
         let keep = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let dismiss = dismiss.clone();
+            let _open = &question;
             let quit = quit.clone();
             let keep = keep.clone();
             alert
                 .title("Keep Qrow running?")
                 .description(description)
                 .width(px(560.))
-                .on_close(move |_, _, cx| {
-                    let _ = dismiss.update(cx, |this, cx| {
-                        this.quit_warning_open = false;
-                        cx.notify();
-                    });
-                })
                 .footer(
                     DialogFooter::new()
                         .justify_end()
@@ -98,7 +91,6 @@ impl Qrow {
                             move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let _ = quit.update(cx, |this, cx| {
-                                    this.quit_warning_open = false;
                                     this.choose_keep_running(false, cx);
                                     this.request_user_quit(window, cx);
                                 });
@@ -111,7 +103,6 @@ impl Qrow {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = keep.update(cx, |this, cx| {
-                                        this.quit_warning_open = false;
                                         this.choose_keep_running(true, cx);
                                         this.request_close(window, cx);
                                     });

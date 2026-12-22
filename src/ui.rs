@@ -1106,9 +1106,10 @@ pub struct Qrow {
     _focus_lost: Subscription,
     _assistant_submit: Subscription,
     pending_quit: Option<PendingQuit>,
-    /// A question about closing or quitting is open, or the error of a failed
-    /// quit. Close and Quit wait for its answer.
-    quit_warning_open: bool,
+    /// The open question about closing or quitting, or the error of a failed
+    /// quit. Close and Quit wait for its answer. Its dialog owns the value, so
+    /// the question ends however the dialog closes.
+    quit_question: std::rc::Weak<()>,
     quit_work_confirmed: bool,
     quit_confirmed: bool,
     finished: bool,
@@ -1543,7 +1544,7 @@ impl Qrow {
             _focus_lost: focus_lost,
             _assistant_submit: assistant_submit,
             pending_quit: None,
-            quit_warning_open: false,
+            quit_question: Default::default(),
             quit_work_confirmed: false,
             quit_confirmed: false,
             finished: false,
@@ -2020,31 +2021,36 @@ impl Qrow {
         }
     }
 
+    fn quit_question_open(&self) -> bool {
+        self.quit_question.strong_count() > 0
+    }
+
+    /// Starts a question about closing or quitting. The builder of its dialog
+    /// must keep the value.
+    fn ask_quit_question(&mut self) -> std::rc::Rc<()> {
+        let question = std::rc::Rc::new(());
+        self.quit_question = std::rc::Rc::downgrade(&question);
+        question
+    }
+
     fn confirm_quit_while_working(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quit_warning_open {
+        if self.quit_question_open() {
             return;
         }
         let Some(description) = self.active_work_description(cx) else {
             return;
         };
-        self.quit_warning_open = true;
+        let question = self.ask_quit_question();
         let keep_working = cx.weak_entity();
         let quit_anyway = cx.weak_entity();
-        let dismiss = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
+            let _open = &question;
             let keep_working = keep_working.clone();
             let quit_anyway = quit_anyway.clone();
-            let dismiss = dismiss.clone();
             alert
                 .title("Work is still running")
                 .description(description)
                 .width(px(560.))
-                .on_close(move |_, _, cx| {
-                    let _ = dismiss.update(cx, |this, cx| {
-                        this.quit_warning_open = false;
-                        cx.notify();
-                    });
-                })
                 .footer(
                     DialogFooter::new()
                         .justify_end()
@@ -2055,7 +2061,6 @@ impl Qrow {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = keep_working.update(cx, |this, cx| {
-                                        this.quit_warning_open = false;
                                         this.updates.restarting = false;
                                         cx.notify();
                                     });
@@ -2068,7 +2073,6 @@ impl Qrow {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = quit_anyway.update(cx, |this, cx| {
-                                        this.quit_warning_open = false;
                                         this.quit_work_confirmed = true;
                                         cx.global::<ExportJobs>().cancel();
                                         this.request_quit(window, cx);
@@ -2090,7 +2094,7 @@ impl Qrow {
 
     pub(super) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hide_after_full_screen = false;
-        if self.pending_quit.is_some() || self.quit_confirmed || self.quit_warning_open {
+        if self.pending_quit.is_some() || self.quit_confirmed || self.quit_question_open() {
             return;
         }
         if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
@@ -2142,9 +2146,10 @@ impl Qrow {
 
     fn quit_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
         self.message = Some(error.clone());
-        self.quit_warning_open = true;
+        let question = self.ask_quit_question();
         let weak = cx.weak_entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
+            let _open = &question;
             let retry = weak.clone();
             let discard = weak.clone();
             let keep_editing = weak.clone();
@@ -2157,7 +2162,6 @@ impl Qrow {
                 .width(px(560.))
                 .on_close(move |_, _, cx| {
                     let _ = dismiss.update(cx, |this, cx| {
-                        this.quit_warning_open = false;
                         this.quit_work_confirmed = false;
                         cx.notify();
                     });
@@ -2182,7 +2186,6 @@ impl Qrow {
                                 // A failed save cancels the earlier quit decision.
                                 // Ask again if work is still active on the next quit.
                                 let _ = keep_editing.update(cx, |this, cx| {
-                                    this.quit_warning_open = false;
                                     this.quit_work_confirmed = false;
                                     this.updates.restarting = false;
                                     cx.notify();
@@ -2195,10 +2198,8 @@ impl Qrow {
                                 .label("Retry save and quit")
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = retry.update(cx, |this, cx| {
-                                        this.quit_warning_open = false;
-                                        this.request_quit(window, cx);
-                                    });
+                                    let _ =
+                                        retry.update(cx, |this, cx| this.request_quit(window, cx));
                                 }),
                         ),
                 )
@@ -2884,10 +2885,12 @@ impl Qrow {
                 }
                 crate::model::prune_shared_catalogs(&mut self.profiles, &mut self.shared_catalogs);
                 if is_new {
+                    // The error of a failed quit keeps the keyboard.
+                    let focus_editor = !self.quit_question_open();
                     if had_profiles {
                         let tab = self.make_tab(SavedTab::new(1, Some(id)), window, cx);
                         self.tabs.push(tab);
-                        self.activate(self.tabs.len() - 1, window, cx);
+                        self.show_tab(self.tabs.len() - 1, focus_editor, window, cx);
                     } else {
                         for tab in &mut self.tabs {
                             tab.saved.profile = Some(id);
@@ -2897,7 +2900,7 @@ impl Qrow {
                             .iter()
                             .position(|tab| tab.saved.profile == Some(id))
                         {
-                            self.activate(index, window, cx);
+                            self.show_tab(index, focus_editor, window, cx);
                         }
                     }
                 }
@@ -4367,6 +4370,11 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A menu that was open before a dialog can still get here.
+        let dialog = self.form.as_ref().and_then(|form| form.dialog.clone());
+        if dialog.is_none() && window.has_active_dialog(cx) {
+            return;
+        }
         if !is_new && self.profile_busy(profile.id) {
             self.message =
                 Some("Wait for queries using this connection to finish before editing it.".into());
@@ -4655,10 +4663,12 @@ impl Qrow {
             field_errors: Vec::new(),
             focus_field: Default::default(),
             saving: None,
-            dialog: None,
+            dialog,
         });
         self.open_profile_dialog(window, cx);
-        if let Some(form) = &mut self.form {
+        if let Some(form) = &mut self.form
+            && form.dialog.is_none()
+        {
             form.dialog = Root::read(window, cx).dialog_focus_handle().cloned();
         }
         cx.notify();

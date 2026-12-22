@@ -1,10 +1,10 @@
 //! Closing the window: Qrow keeps running, or quits.
 use crate::support::{TestApp, present, shows};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use qrow::{
     model::{Settings, Workspace},
-    ui::{OpenSettings, Quit},
+    ui::{OpenCommandPalette, OpenSettings, Quit},
 };
 
 const QUITTING: &str = "Saving workspace before quitting…";
@@ -294,5 +294,68 @@ fn the_setting_keeps_an_open_quit_question_on_screen(cx: &mut TestAppContext) {
     });
     close(&app, cx);
     assert_eq!(app.hides.get(), 0);
+    drop(guard);
+}
+
+/// The question belongs to the window that asked, and goes away with it.
+#[gpui_kit::test]
+fn quit_asks_again_after_the_settings_window_closed_with_its_question(cx: &mut TestAppContext) {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let app = TestApp::launch(cx, workspace(Some(true)));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel));
+    app.dispatch(cx, OpenSettings);
+    app.update(cx, |window, cx| window.dispatch_action(Box::new(Quit), cx));
+    app.wait_for(cx, "keep-working");
+    let settings = app.settings_window(cx).expect("Settings is open");
+    if VisualTestContext::from_window(settings, cx).simulate_close() {
+        cx.update_window(settings, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+    cx.run_until_parked();
+    assert!(app.settings_window(cx).is_none());
+    app.dispatch(cx, Quit);
+    app.wait_for(cx, "keep-working");
+    drop(guard);
+}
+
+/// The menu bar still works while a question covers the palette.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn the_palette_does_not_take_the_keyboard_from_a_question(cx: &mut TestAppContext) {
+    let app = TestApp::launch(cx, workspace(None));
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
+    close(&app, cx);
+    app.wait_for(cx, "keep-running");
+    app.dispatch(cx, OpenCommandPalette);
+    app.press(cx, "escape");
+    app.wait_gone(cx, "keep-running");
+    close(&app, cx);
+    app.wait_for(cx, "keep-running");
+    app.click(cx, "keep-running");
+    assert_eq!(app.hides.get(), 1);
+}
+
+/// A menu that was open before the question can still start an edit.
+#[gpui_kit::test]
+fn a_connection_does_not_open_below_a_question(cx: &mut TestAppContext) {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let profile = crate::support::offline_profile("Synthetic");
+    let row = crate::support::connection_row(profile.id);
+    let mut workspace = workspace(Some(true));
+    workspace.profiles = vec![profile];
+    let app = TestApp::launch(cx, workspace);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel));
+    app.context_menu(cx, row);
+    app.dispatch(cx, Quit);
+    app.wait_for(cx, "keep-working");
+    app.choose(cx, "popup-menu", "Edit");
+    app.click(cx, "keep-working");
+    app.wait_gone(cx, "keep-working");
+    // No invisible form keeps the palette closed.
+    app.press(cx, "secondary-k");
+    app.wait_for(cx, "command-palette");
     drop(guard);
 }

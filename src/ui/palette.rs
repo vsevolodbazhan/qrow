@@ -1072,6 +1072,10 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The question covers an open palette and keeps the keyboard.
+        if self.quit_question_open() {
+            return;
+        }
         self.cancel_auto_completion();
         // A palette that fades out is gone for the user: the new one opens.
         if self
