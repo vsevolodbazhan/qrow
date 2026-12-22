@@ -684,6 +684,11 @@ final class Driver {
             }
         }
         try requestQuit()
+        if closeWindow {
+            // The first close asks one time. Later closes quit without the question.
+            _ = try wait("Keep running", timeout: 10)
+            try press("Quit")
+        }
         _ = try wait("Keep editing", timeout: 10)
         try require(process.isRunning, "Failed final save closed the application")
         try require(savedSQL(baseline, at: backup), "Failed save changed the previous workspace")
