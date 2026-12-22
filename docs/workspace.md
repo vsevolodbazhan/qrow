@@ -513,11 +513,29 @@ While the window is hidden, queries, exports, Assistant turns, and
 window again. A full-screen window leaves full screen before it hides. To stop
 Qrow, use **⌘Q**.
 
+On Linux, the window close button quits Qrow until you turn on
+**Settings → General → Keep Running**. Then the close button minimizes the
+window, and the same work continues. To show the window again, use the taskbar,
+the dock, or the window switcher of your desktop. A maximized or full-screen
+window returns in the same state. To stop Qrow, use **Ctrl+Q** or
+**Application menu → Quit Qrow**.
+
+Linux has these limitations:
+
+- Some window managers do not minimize windows, for example Sway and i3. There,
+  the close button has no effect while **Keep Running** is on. The window stays
+  open, and **Ctrl+Q** quits Qrow.
+- If your window manager minimizes windows but cannot show them again, keep
+  **Keep Running** off.
+- If you start Qrow again, it does not show the minimized window. A second
+  window opens. It reports that the first process uses the data, and it does
+  not save.
+
 The window close button quits Qrow in these cases:
 
 - **Keep Running** is off.
 - The window shows the demo, or Qrow cannot save the workspace.
-- Qrow runs on Linux or Windows.
+- Qrow runs on Windows.
 
 ## Quit and save
 

@@ -4,7 +4,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 use qrow::{
     model::{Settings, Workspace},
-    ui::{OpenCommandPalette, OpenSettings, Quit},
+    ui::{OpenSettings, Quit},
 };
 
 const QUITTING: &str = "Saving workspace before quitting…";
@@ -137,6 +137,50 @@ fn settings_turn_keep_running_off(cx: &mut TestAppContext) {
     assert!(quitting(&app, cx) && !asks(&app, cx));
 }
 
+/// The switch is off until the user turns it on, and its help text says what
+/// happens to the window.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn settings_turn_keep_running_on_and_off(cx: &mut TestAppContext) {
+    let app = TestApp::launch(cx, workspace(None));
+    app.dispatch(cx, OpenSettings);
+    app.settings_page(cx, "General");
+    assert!(app.update(cx, |window, _| shows(
+        window,
+        "Minimize on close. Queries and MCP access continue."
+    )));
+    app.click(cx, "keep-running-on-close");
+    app.wait_saved(cx, "keep running on", |workspace| {
+        workspace.settings.keep_running == Some(true)
+    });
+    close(&app, cx);
+    assert!(!asks(&app, cx) && !quitting(&app, cx));
+    assert_eq!(app.hides.get(), 1);
+
+    app.click(cx, "keep-running-on-close");
+    app.wait_saved(cx, "keep running off", |workspace| {
+        workspace.settings.keep_running == Some(false)
+    });
+    close(&app, cx);
+    assert!(quitting(&app, cx) && !asks(&app, cx));
+    assert_eq!(app.hides.get(), 1);
+}
+
+/// A minimized window returns to full screen, so it does not leave it first.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_full_screen_window_hides_at_once_and_stays_full_screen(cx: &mut TestAppContext) {
+    let app = TestApp::launch(cx, workspace(Some(true)));
+    app.update(cx, |window, _| window.toggle_fullscreen());
+    close(&app, cx);
+    assert_eq!(app.hides.get(), 1);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    cx.run_until_parked();
+    assert!(app.update(cx, |window, _| window.is_fullscreen()));
+    assert_eq!(app.hides.get(), 1);
+}
+
 #[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn a_full_screen_window_leaves_full_screen_before_it_hides(cx: &mut TestAppContext) {
@@ -220,7 +264,7 @@ fn a_fading_palette_does_not_close_the_first_close_question(cx: &mut TestAppCont
     assert_eq!(app.hides.get(), 1);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[gpui_kit::test]
 fn a_failed_quit_keeps_its_error_on_screen(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -232,6 +276,9 @@ fn a_failed_quit_keeps_its_error_on_screen(cx: &mut TestAppContext) {
     app.type_sql(cx, "SELECT 'unsaved'");
     app.update(cx, |window, _| window.toggle_fullscreen());
     close(&app, cx);
+    // macOS leaves full screen first. Other platforms hide at once.
+    let hides = app.hides.get();
+    assert_eq!(hides, usize::from(cfg!(not(target_os = "macos"))));
     allow_writes(0o500);
     app.dispatch(cx, Quit);
     app.wait_for(cx, "keep-editing");
@@ -240,16 +287,16 @@ fn a_failed_quit_keeps_its_error_on_screen(cx: &mut TestAppContext) {
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(4));
     cx.run_until_parked();
-    assert_eq!(app.hides.get(), 0);
+    assert_eq!(app.hides.get(), hides);
     // A new close or quit waits for the answer.
     close(&app, cx);
     app.dispatch(cx, Quit);
-    assert_eq!(app.hides.get(), 0);
+    assert_eq!(app.hides.get(), hides);
     assert!(!quitting(&app, cx));
     app.click(cx, "keep-editing");
     app.wait_gone(cx, "keep-editing");
     close(&app, cx);
-    assert_eq!(app.hides.get(), 1);
+    assert_eq!(app.hides.get(), hides + 1);
 }
 
 #[cfg(unix)]
@@ -277,7 +324,7 @@ fn a_failed_quit_can_save_again(cx: &mut TestAppContext) {
 }
 
 /// The setting is no answer to a question that is open in the main window.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "windows"))]
 #[gpui_kit::test]
 fn the_setting_keeps_an_open_quit_question_on_screen(cx: &mut TestAppContext) {
     use std::sync::{Arc, atomic::AtomicBool};
@@ -328,7 +375,7 @@ fn the_palette_does_not_take_the_keyboard_from_a_question(cx: &mut TestAppContex
     app.wait_for(cx, "command-palette");
     close(&app, cx);
     app.wait_for(cx, "keep-running");
-    app.dispatch(cx, OpenCommandPalette);
+    app.dispatch(cx, qrow::ui::OpenCommandPalette);
     app.press(cx, "escape");
     app.wait_gone(cx, "keep-running");
     close(&app, cx);
