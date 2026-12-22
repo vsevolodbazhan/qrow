@@ -29,8 +29,10 @@ use qrow::{
     ui::{self, Browser, Environment, Qrow},
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -730,9 +732,16 @@ pub struct TestApp {
     pub qrow: WeakEntity<Qrow>,
     pub credentials: Arc<MemoryCredentials>,
     pub sign_ins: Option<SignIns>,
+    /// How often Qrow hid its closed window. The test platform cannot.
+    pub hides: Rc<Cell<usize>>,
     workspace: PathBuf,
     actions: Mutex<Vec<String>>,
     _directory: TempDir,
+}
+
+fn count_hides(hides: &Rc<Cell<usize>>) -> ui::HideWindow {
+    let hides = hides.clone();
+    Rc::new(move |_, _| hides.set(hides.get() + 1))
 }
 
 impl TestApp {
@@ -821,6 +830,8 @@ impl TestApp {
         let credentials = Arc::new(credentials);
         let environment =
             Environment::isolated_store(data_dir.clone(), data_dir.clone(), credentials.clone());
+        let hides = Rc::new(Cell::new(0));
+        let environment = environment.with_hide_window(count_hides(&hides));
         let mut qrow = None;
         let window = cx.open_window(size(px(1280.), px(820.)), |window, cx| {
             let view = cx.new(|cx| Qrow::new(environment, Instant::now(), window, cx));
@@ -834,6 +845,7 @@ impl TestApp {
             qrow: qrow.expect("The window has a Qrow view"),
             credentials,
             sign_ins: None,
+            hides,
             workspace,
             actions: Mutex::new(Vec::new()),
             _directory: directory,
@@ -915,6 +927,8 @@ impl TestApp {
             }
             None => Environment::demo(),
         };
+        let hides = Rc::new(Cell::new(0));
+        let environment = environment.with_hide_window(count_hides(&hides));
         let mut qrow = None;
         let window = cx.open_window(size(px(1280.), px(820.)), |window, cx| {
             let view = cx.new(|cx| Qrow::new(environment, Instant::now(), window, cx));
@@ -926,6 +940,7 @@ impl TestApp {
             qrow: qrow.expect("The window has a Qrow view"),
             credentials,
             sign_ins,
+            hides,
             workspace: path,
             actions: Mutex::new(Vec::new()),
             _directory: directory,
@@ -1059,6 +1074,7 @@ impl TestApp {
     pub fn settings_page(&self, cx: &mut TestAppContext, title: &str) {
         let index = [
             "Appearance",
+            "General",
             "Export",
             "Assistant",
             "MCP",
@@ -1066,6 +1082,7 @@ impl TestApp {
             "Updates",
         ]
         .iter()
+        .filter(|page| cfg!(target_os = "macos") || **page != "General")
         .position(|page| *page == title)
         .unwrap_or_else(|| panic!("No Settings page {title}"));
         let item = ElementId::Name(format!("0-{index}").into());

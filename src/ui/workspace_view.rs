@@ -1530,7 +1530,7 @@ impl Qrow {
                 TitleBar::new()
                     .bg(cx.theme().title_bar)
                     .on_close_window(
-                        cx.listener(|this, _, window, cx| this.request_quit(window, cx)),
+                        cx.listener(|this, _, window, cx| this.request_close(window, cx)),
                     )
                     .when(cfg!(not(target_os = "macos")), |bar| {
                         #[cfg(not(target_os = "macos"))]

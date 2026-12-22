@@ -2,6 +2,7 @@ mod about_view;
 mod activity_view;
 mod assistant_tools;
 mod assistant_view;
+mod background;
 mod button_pair;
 mod catalog_tree;
 mod cell_inspector;
@@ -47,7 +48,7 @@ mod workspace_view;
 mod workspaces;
 pub use crate::assets::Assets;
 pub use assistant_view::CODEX_IDLE_TIMEOUT;
-pub use environment::{Browser, Environment};
+pub use environment::{Browser, Environment, HideWindow};
 pub use workspace_view::WindowView;
 
 use crate::themes;
@@ -1054,6 +1055,9 @@ pub struct Qrow {
     credentials: Arc<dyn storage::Credentials>,
     tokens: Arc<dyn storage::TokenStore>,
     browser: Option<environment::Browser>,
+    hide_window: HideWindow,
+    /// A closed full-screen window hides after it leaves full screen.
+    leaving_full_screen: bool,
     workspace_manager_open: bool,
     workspace_manager_selected: Option<Uuid>,
     workspace_manager_focus: FocusHandle,
@@ -1489,6 +1493,8 @@ impl Qrow {
             credentials: environment.credentials(),
             tokens: environment.tokens(),
             browser: environment.browser(),
+            hide_window: environment.hide_window(),
+            leaving_full_screen: false,
             workspace_manager_open: false,
             workspace_manager_selected: None,
             workspace_manager_focus: cx.focus_handle().tab_stop(true),
@@ -1610,7 +1616,7 @@ impl Qrow {
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| {
-                this.request_user_quit(window, cx);
+                this.request_close(window, cx);
             })
             .is_err()
         });
@@ -2057,7 +2063,8 @@ impl Qrow {
         cx.notify();
     }
 
-    /// Quit that the user asks for: the Quit command or closing the window.
+    /// Quit that the user asks for: the Quit command, or closing a window that
+    /// does not keep running.
     /// It replaces an earlier Restart to update that did not finish.
     pub(super) fn request_user_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.updates.restarting = false;

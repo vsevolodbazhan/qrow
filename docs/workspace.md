@@ -500,14 +500,33 @@ Postgres profiles store an optional TLS mode. A profile without this field uses
 its earlier TLS checkbox. An enabled checkbox still verifies the certificate
 and hostname. See [Postgres connections](connections.md#use-postgres).
 
+## Close the window
+
+On macOS, Qrow can keep running after you close its window. The first time that
+you close the window, select **Keep running** or **Quit**. Qrow remembers the
+choice. To change it, use **Settings → General → Keep Running**.
+
+While the window is hidden, queries, exports, Assistant turns, and
+[MCP access](mcp.md) continue. Tabs keep their results. Sessions follow their
+[idle behavior](connections.md#sessions-and-idle-behavior), so a session with
+**Keep connected** stays open until you quit. Click the Dock icon to show the
+window again. A full-screen window leaves full screen before it hides. To stop
+Qrow, use **⌘Q**.
+
+The window close button quits Qrow in these cases:
+
+- **Keep Running** is off.
+- The window shows the demo, or Qrow cannot save the workspace.
+- Qrow runs on Linux or Windows.
+
 ## Quit and save
 
-Qrow saves after a short editing delay. **Qrow → Quit Qrow**, **⌘Q**, and the
-window close button wait for confirmation that the latest workspace is saved.
-You can continue to edit while a save is in progress. Qrow saves those new edits
-before it exits.
+Qrow saves after a short editing delay. **Qrow → Quit Qrow**, **⌘Q**, and a
+window close button that quits wait for confirmation that the latest workspace
+is saved. You can continue to edit while a save is in progress. Qrow saves those
+new edits before it exits.
 
-If an Assistant turn or query is active when you quit or close the window, Qrow
+If an Assistant turn or query is active when you quit, Qrow
 shows **Work is still running**. Select **Keep working** to leave Qrow open.
 Select **Quit anyway** to stop the active work. Qrow still saves the workspace
 before it exits.

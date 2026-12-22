@@ -843,6 +843,7 @@ fn settings_restore_defaults_and_stay_within_supported_bounds() {
         results_minimized: false,
         check_for_updates: true,
         update_channel: None,
+        keep_running: None,
         shortcuts: Default::default(),
     };
     settings.sanitize();

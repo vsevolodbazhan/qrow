@@ -249,6 +249,10 @@ pub struct Settings {
     /// The release channel that updates follow. `None` follows the channel
     /// of the running build.
     pub update_channel: Option<crate::update::Channel>,
+    /// Keep running after the user closes the window. `None` is the default
+    /// of the platform, which the user has not confirmed yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_running: Option<bool>,
     /// The keyboard shortcuts that differ from their defaults, by command.
     /// `None` removes the shortcut of a command.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -288,8 +292,17 @@ impl Default for Settings {
             results_minimized: false,
             check_for_updates: true,
             update_channel: None,
+            keep_running: None,
             shortcuts: BTreeMap::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Whether Qrow keeps running after the user closes the window. macOS
+    /// apps usually do; on other platforms the close button quits.
+    pub fn keeps_running(&self) -> bool {
+        self.keep_running.unwrap_or(cfg!(target_os = "macos"))
     }
 }
 
