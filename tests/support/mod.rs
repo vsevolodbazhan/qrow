@@ -50,6 +50,8 @@ pub struct MemoryCredentials {
     reads: AtomicUsize,
     /// A test holds this lock to keep a password save in progress.
     pub saves: Mutex<()>,
+    /// Password saves fail while this is true.
+    pub refuse_saves: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryCredentials {
@@ -73,6 +75,10 @@ impl Credentials for MemoryCredentials {
     }
     fn set_password(&self, id: Uuid, password: &str) -> Result<()> {
         let _allowed = self.saves.lock().unwrap();
+        anyhow::ensure!(
+            !self.refuse_saves.load(Ordering::SeqCst),
+            "The synthetic password store refuses the save"
+        );
         self.passwords.lock().unwrap().insert(id, password.into());
         Ok(())
     }

@@ -166,10 +166,12 @@ fn settings_turn_keep_running_on_and_off(cx: &mut TestAppContext) {
     assert_eq!(app.hides.get(), 1);
 }
 
-/// A minimized window returns to full screen, so it does not leave it first.
+/// Linux restores a minimized window to full screen, so Qrow asks for the
+/// minimize at once and does not leave full screen. The test platform only
+/// counts the request; it does not minimize a window.
 #[cfg(target_os = "linux")]
 #[gpui_kit::test]
-fn a_full_screen_window_hides_at_once_and_stays_full_screen(cx: &mut TestAppContext) {
+fn a_close_asks_to_minimize_without_leaving_full_screen(cx: &mut TestAppContext) {
     let app = TestApp::launch(cx, workspace(Some(true)));
     app.update(cx, |window, _| window.toggle_fullscreen());
     close(&app, cx);

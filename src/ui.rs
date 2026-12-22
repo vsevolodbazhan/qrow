@@ -803,7 +803,8 @@ struct ProfileEditor {
     /// The field to focus in the next frame: the first invalid one.
     focus_field: std::cell::Cell<Option<usize>>,
     saving: Option<mpsc::Receiver<Result<ProfileSave, String>>>,
-    /// The dialog of the form. The error of a failed quit can open above it.
+    /// The dialog of the form, until the user dismisses it during a save. The
+    /// error of a failed quit can open above it.
     dialog: Option<FocusHandle>,
 }
 struct ProfileSave {
@@ -2987,8 +2988,14 @@ impl Qrow {
             }
             Err(error) => {
                 let form = self.form.as_mut().unwrap();
-                form.error = Some(error);
-                form.saving = None;
+                if form.dialog.is_some() {
+                    form.error = Some(error);
+                    form.saving = None;
+                } else {
+                    // The user dismissed the form during the save.
+                    self.form = None;
+                    self.message = Some(error);
+                }
             }
         }
         true
@@ -4370,6 +4377,12 @@ impl Qrow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A new form would drop the result of the save.
+        if self.form.as_ref().is_some_and(|form| form.saving.is_some()) {
+            self.message = Some("Wait for the connection to finish saving, then try again.".into());
+            cx.notify();
+            return;
+        }
         // A menu that was open before a dialog can still get here.
         let dialog = self.form.as_ref().and_then(|form| form.dialog.clone());
         if dialog.is_none() && window.has_active_dialog(cx) {
