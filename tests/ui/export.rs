@@ -619,6 +619,21 @@ fn quit_with_an_active_export_keeps_the_writer_when_declined(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn quit_asks_again_after_escape_closed_the_warning(cx: &mut TestAppContext) {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let app = demo(cx);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = cx.update(|cx| cx.global::<qrow::ui::ExportJobs>().register(cancel));
+    for _ in 0..2 {
+        app.dispatch(cx, qrow::ui::Quit);
+        app.wait_for(cx, "keep-working");
+        app.press(cx, "escape");
+        app.wait_gone(cx, "keep-working");
+    }
+    drop(guard);
+}
+
+#[gpui_kit::test]
 fn confirmed_quit_cancels_an_export_before_waiting_for_cleanup(cx: &mut TestAppContext) {
     use std::sync::{
         Arc,
