@@ -400,6 +400,8 @@ The local data directory contains:
   connected in the last 30 days.
 - `workspaces/<id>/mcp-access.json`: the MCP switch and the IDs and settings
   fingerprints of the selected connections.
+- `workspaces/<id>/mcp-audit.jsonl`: the [MCP history](mcp.md#mcp-history) of
+  the last 30 days, with the SQL of MCP clients.
 - `workspaces/<id>/catalog/`: the [schema copies](connections.md#browse-schemas)
   of the workspace.
 - `workspaces/<id>/dbt/`: the compact copies of attached

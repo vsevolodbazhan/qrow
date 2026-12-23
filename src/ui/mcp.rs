@@ -80,6 +80,11 @@ impl Qrow {
         self.with_mcp(cx, |service, host| service.revoke(id, host));
     }
 
+    /// Deletes what MCP clients did on the connection from this computer.
+    pub(super) fn forget_mcp_history(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.with_mcp(cx, |service, host| service.forget_history(id, host));
+    }
+
     /// Starts or fails MCP queries waiting on the OIDC browser sign-in `id`.
     pub(super) fn finish_mcp_sign_in_waits(
         &mut self,

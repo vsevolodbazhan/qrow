@@ -104,8 +104,31 @@ if the client sent no name. Entries have:
 
 While an MCP query runs, the connection and the **Activity** button show the
 blue **In use** dot. A failed MCP query shows a red unread-error dot until you
-open Activity. Activity stays in memory only and clears when you quit Qrow or
-change workspaces.
+open Activity.
+
+### MCP history
+
+Qrow saves these entries on this computer, one file for each workspace. They
+show in Activity again after a restart, also when MCP is off. The file,
+`mcp-audit.jsonl` in the
+[local data directory](workspace.md#saved-state), has one JSON object on each
+line. It also has IDs that Activity does not show: `session` is the connection
+of a client, and `query` joins a submitted query with its outcome.
+
+The history has the SQL text, which can include private values. It has no
+result rows. It does not include calls that only list connections, read cached
+metadata, or read more result pages.
+
+Qrow keeps records for 30 days, up to 4 MiB for each workspace. It removes the
+oldest records first. It checks their age when a workspace opens, and each day
+that clients send queries. **Clear activity** deletes the saved history of that
+connection. Deleting a connection or a workspace deletes its history too.
+
+If Qrow cannot save the history, the **Qrow** log in Activity shows an error,
+and queries still run. If Qrow stops unexpectedly, a query that was running has
+no outcome. The history helps you to review what your agents did. It is not
+proof, because programs that run as your OS user can change the file and
+clients choose their names.
 
 ## Tools and limits
 

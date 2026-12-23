@@ -2,7 +2,8 @@
 //!
 //! Each connection has one flat log, in the order the entries arrive: schema
 //! refreshes, keep-alives, sessions, and short query events of its tabs. The
-//! log is in memory and has a size limit. Query tab Logs keep only what
+//! log is in memory and has a size limit. The [MCP service](crate::mcp) saves
+//! its own entries and adds them again at the next start. Query tab Logs keep only what
 //! changes something for their tab; see [`tab_event`].
 
 use crate::logs::{LogEvent, LogKind, Severity};
@@ -72,6 +73,14 @@ impl ActivityEntry {
     /// The entry with `source` in its source column.
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
         self.title = Some(source.into());
+        self
+    }
+
+    /// The entry as an earlier session of the app recorded it at `timestamp`.
+    /// Its error does not count as unseen.
+    pub fn restored(mut self, timestamp: SystemTime) -> Self {
+        self.timestamp = timestamp;
+        self.counts = false;
         self
     }
 

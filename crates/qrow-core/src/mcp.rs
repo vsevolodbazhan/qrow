@@ -1,9 +1,10 @@
 //! Read-only access for local MCP clients: grants, queries, result pages, and
-//! what goes to Activity.
+//! the audit log, which also shows in Activity.
 //!
 //! The [`Service`] decides what a client can do. It does not depend on a user
 //! interface. Its [`Host`] supplies the connections, sign-ins, and cached
 //! metadata, and calls [`Service::tick`] after each wake.
+mod audit;
 mod clients;
 mod protocol;
 mod query;
@@ -17,7 +18,8 @@ use crate::{
     storage,
     worker::{Event, Worker},
 };
-use clients::{ClientInfo, KnownClients};
+use audit::Record;
+use clients::KnownClients;
 use query::Preview;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,8 +40,8 @@ pub type Reply = Result<Value, &'static str>;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 const MAX_RUNNING: usize = 4;
 const MAX_RESULTS: usize = 8;
-/// Cap blocked-query SQL recorded in Activity so repeated rejected calls cannot
-/// quickly evict a connection's Activity history.
+/// Cap the SQL of a blocked query in the audit log and in Activity so repeated
+/// rejected calls cannot quickly evict their history.
 const MAX_BLOCKED_SQL: usize = 4 * 1024;
 
 /// What the service needs from the application that runs it.
@@ -77,6 +79,7 @@ pub struct Service {
     /// The clients that reported a name and are still connected.
     live: Vec<Client>,
     known: KnownClients,
+    audit: audit::Log,
 }
 
 /// A client in Settings: connected now, or in the last 30 days.
@@ -89,6 +92,7 @@ pub struct ClientRow {
 }
 
 struct Submission {
+    id: Uuid,
     client: Client,
     request: Value,
     connection: Uuid,
@@ -99,6 +103,19 @@ struct Submission {
 impl Submission {
     fn deadline(&self) -> Instant {
         self.started + query::TIMEOUT
+    }
+
+    /// The record of an outcome, with the time that the query took.
+    fn record(&self, severity: Severity, outcome: &str) -> Record {
+        let message = with_duration(outcome, self.started.elapsed());
+        self.exact_record(severity, &message)
+    }
+
+    fn exact_record(&self, severity: Severity, message: &str) -> Record {
+        Record {
+            query: Some(self.id),
+            ..Record::new(self.connection, &self.client, severity, message)
+        }
     }
 }
 
@@ -157,8 +174,19 @@ impl Service {
         }
         self.allowed.clear();
         self.results.clear();
-        self.waiting.clear();
-        for query in std::mem::take(&mut self.running) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let running = std::mem::take(&mut self.running);
+        for job in waiting
+            .iter()
+            .map(|wait| &wait.job)
+            .chain(running.iter().map(|query| &query.job))
+        {
+            // The host is closing, so nothing can show an error of the log.
+            let _ = self
+                .audit
+                .append(&job.record(Severity::Info, "Query cancelled: MCP stopped."));
+        }
+        for query in running {
             self.retire(query.worker);
         }
     }
@@ -338,6 +366,7 @@ impl Service {
         let Some(local) = local.filter(|_| self.endpoint.is_some()) else {
             return;
         };
+        self.restore_audit(local, host);
         let path = local.join("mcp-access.json");
         self.access_path = Some(path.clone());
         let Ok(bytes) = std::fs::read(path) else {
@@ -365,6 +394,40 @@ impl Service {
         }
     }
 
+    /// Shows the audit log of earlier sessions in Activity, also when MCP is
+    /// off. The errors were in an earlier session, so they are not unseen.
+    fn restore_audit(&mut self, local: &Path, host: &mut dyn Host) {
+        let (audit, records, result) = audit::Log::open(local, SystemTime::now());
+        self.audit = audit;
+        if let Err(error) = result {
+            report(host, format!("Could not update the MCP history: {error}"));
+        }
+        for record in records {
+            if host.profiles().iter().any(|p| p.id == record.connection) {
+                let entry = record.entry().restored(record.timestamp());
+                host.record(record.connection, entry);
+            }
+        }
+    }
+
+    /// Deletes the audit log of the connection.
+    pub fn forget_history(&mut self, connection: Uuid, host: &mut dyn Host) {
+        if let Err(error) = self.audit.forget(connection) {
+            report(
+                host,
+                format!("Could not delete the MCP history of a connection: {error}"),
+            );
+        }
+    }
+
+    /// Adds `record` to the audit log and to Activity.
+    fn record(&mut self, record: &Record, host: &mut dyn Host) {
+        if let Err(error) = self.audit.append(record) {
+            report(host, format!("Could not save the MCP history: {error}"));
+        }
+        host.record(record.connection, record.entry());
+    }
+
     fn save(&mut self, host: &mut dyn Host) {
         let Some(path) = &self.access_path else {
             return;
@@ -385,13 +448,9 @@ impl Service {
         if let Err(error) = write() {
             // Do not leave old grants in place if a replacement fails.
             let _ = std::fs::remove_file(path);
-            host.record(
-                APPLICATION,
-                ActivityEntry::new(
-                    Severity::Error,
-                    format!("Could not save MCP access. Check access on restart: {error}"),
-                )
-                .with_source("MCP"),
+            report(
+                host,
+                format!("Could not save MCP access. Check access on restart: {error}"),
             );
         }
     }
@@ -424,14 +483,7 @@ impl Service {
                 }
                 Err(error) => {
                     self.failed = true;
-                    host.record(
-                        APPLICATION,
-                        ActivityEntry::new(
-                            Severity::Error,
-                            format!("Could not start MCP: {error}"),
-                        )
-                        .with_source("MCP"),
-                    );
+                    report(host, format!("Could not start MCP: {error}"));
                 }
             }
         }
@@ -457,6 +509,7 @@ impl Service {
     }
 
     fn remove_access(&mut self, id: Uuid, host: &mut dyn Host) {
+        const CANCELLED: &str = "Query cancelled: access revoked.";
         if !self.allowed.remove(&id) {
             return;
         }
@@ -466,40 +519,24 @@ impl Service {
             .extract_if(.., |q| q.job.connection == id)
             .collect::<Vec<_>>()
         {
+            let record = query.job.record(Severity::Info, CANCELLED);
+            self.record(&record, host);
             query
                 .job
                 .client
                 .send(protocol::reply(query.job.request, Err("Access revoked.")));
             self.retire(query.worker);
-            record_activity(
-                host,
-                id,
-                &query.job.client,
-                Severity::Info,
-                &format!(
-                    "Query cancelled: access revoked ({})",
-                    format_duration(query.job.started.elapsed())
-                ),
-            );
         }
         for wait in self
             .waiting
             .extract_if(.., |w| w.job.connection == id)
             .collect::<Vec<_>>()
         {
+            let record = wait.job.record(Severity::Info, CANCELLED);
+            self.record(&record, host);
             wait.job
                 .client
                 .send(protocol::reply(wait.job.request, Err("Access revoked.")));
-            record_activity(
-                host,
-                id,
-                &wait.job.client,
-                Severity::Info,
-                &format!(
-                    "Query cancelled: access revoked ({})",
-                    format_duration(wait.job.started.elapsed())
-                ),
-            );
         }
         host.changed();
     }
@@ -545,13 +582,7 @@ impl Service {
                     } else {
                         Severity::Error
                     };
-                    record_activity(
-                        host,
-                        job.connection,
-                        &job.client,
-                        severity,
-                        &with_duration(message, job.started.elapsed()),
-                    );
+                    self.record(&job.record(severity, message), host);
                     job.client.send(protocol::reply(job.request, Err(message)));
                 }
             }
@@ -612,16 +643,8 @@ impl Service {
                 {
                     let query = self.running.swap_remove(index);
                     self.retire(query.worker);
-                    record_activity(
-                        host,
-                        query.job.connection,
-                        &query.job.client,
-                        Severity::Info,
-                        &format!(
-                            "Query cancelled ({})",
-                            format_duration(query.job.started.elapsed())
-                        ),
-                    );
+                    let record = query.job.record(Severity::Info, "Query cancelled.");
+                    self.record(&record, host);
                     host.changed();
                 } else if let Some(index) = self
                     .waiting
@@ -629,16 +652,8 @@ impl Service {
                     .position(|w| w.job.client.id == client.id && &w.job.request == target)
                 {
                     let wait = self.waiting.swap_remove(index);
-                    record_activity(
-                        host,
-                        wait.job.connection,
-                        &wait.job.client,
-                        Severity::Info,
-                        &format!(
-                            "Query cancelled ({})",
-                            format_duration(wait.job.started.elapsed())
-                        ),
-                    );
+                    let record = wait.job.record(Severity::Info, "Query cancelled.");
+                    self.record(&record, host);
                     host.changed();
                 }
                 continue;
@@ -659,28 +674,14 @@ impl Service {
         let now = Instant::now();
         for wait in std::mem::take(&mut self.waiting) {
             if !wait.job.client.connected() {
-                record_activity(
-                    host,
-                    wait.job.connection,
-                    &wait.job.client,
-                    Severity::Info,
-                    &format!(
-                        "Client disconnected ({})",
-                        format_duration(wait.job.started.elapsed())
-                    ),
-                );
+                let record = wait.job.record(Severity::Info, "Client disconnected.");
+                self.record(&record, host);
                 host.changed();
                 continue;
             }
             if wait.job.deadline() <= now {
                 let message = "Sign-in timed out.";
-                record_activity(
-                    host,
-                    wait.job.connection,
-                    &wait.job.client,
-                    Severity::Error,
-                    &with_duration(message, wait.job.started.elapsed()),
-                );
+                self.record(&wait.job.record(Severity::Error, message), host);
                 wait.job
                     .client
                     .send(protocol::reply(wait.job.request, Err(message)));
@@ -717,30 +718,20 @@ impl Service {
             let reply = outcome.and_then(|()| query.preview.page(0));
             match &reply {
                 Ok(_) => {
-                    record_activity(
-                        host,
-                        connection,
-                        &query.job.client,
-                        Severity::Info,
-                        &format_completed(
-                            query.preview.row_count(),
-                            query.preview.truncated(),
-                            query.job.started.elapsed(),
-                        ),
+                    let message = format_completed(
+                        query.preview.row_count(),
+                        query.preview.truncated(),
+                        query.job.started.elapsed(),
                     );
+                    let record = query.job.exact_record(Severity::Info, &message);
+                    self.record(&record, host);
                     if self.results.len() >= MAX_RESULTS {
                         self.results.remove(0);
                     }
                     query.preview.expires = Instant::now() + query::RETENTION;
                     self.results.push(query.preview);
                 }
-                Err(message) => record_activity(
-                    host,
-                    connection,
-                    &query.job.client,
-                    Severity::Error,
-                    &with_duration(message, query.job.started.elapsed()),
-                ),
+                Err(message) => self.record(&query.job.record(Severity::Error, message), host),
             }
             self.retire(query.worker);
             query
@@ -801,35 +792,30 @@ impl Service {
             "run_query" => {
                 let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
                 let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
-                    record_activity_with_sql(
-                        host,
-                        id,
-                        client,
-                        Severity::Info,
-                        "Blocked a query by the read-only rule",
-                        &query.sql,
-                        true,
-                    );
+                    let message = "Blocked a query by the read-only rule";
+                    let record = Record {
+                        sql: recorded_sql(&query.sql, MAX_BLOCKED_SQL),
+                        blocked: true,
+                        ..Record::new(id, client, Severity::Info, message)
+                    };
+                    self.record(&record, host);
                 })?;
                 if self.active_count() >= MAX_RUNNING {
                     return Err("Too many active queries. Try again later.");
                 }
-                record_activity_with_sql(
-                    host,
-                    id,
-                    client,
-                    Severity::Info,
-                    "Submitted query",
-                    &query.sql,
-                    false,
-                );
                 let job = Submission {
+                    id: Uuid::new_v4(),
                     client: client.clone(),
                     request: request.clone(),
                     connection: query.connection_id,
                     sql: query.sql,
                     started: Instant::now(),
                 };
+                let record = Record {
+                    sql: recorded_sql(&job.sql, query::MAX_SQL),
+                    ..job.exact_record(Severity::Info, "Submitted query")
+                };
+                self.record(&record, host);
                 if let Authentication::Oidc { sign_in } = profile.authentication
                     && host.sign_in_pending(sign_in)
                 {
@@ -876,47 +862,16 @@ impl Service {
     }
 }
 
-/// The source of an MCP entry in Activity, with the client's name if it sent one.
-fn activity_source(info: Option<&ClientInfo>) -> String {
-    match info {
-        Some(info) => format!("MCP ({})", info.label()),
-        None => "MCP".to_owned(),
-    }
+/// The part of `sql` that the audit log and Activity keep.
+fn recorded_sql(sql: &str, max_bytes: usize) -> Option<String> {
+    (sql.len() <= query::MAX_SQL && !sql.contains('\0') && !sql.trim().is_empty())
+        .then(|| truncate_utf8(sql, max_bytes).to_owned())
 }
 
-fn activity_entry(client: &Client, severity: Severity, message: &str) -> ActivityEntry {
-    let source = activity_source(client.info());
-    ActivityEntry::new(severity, format!("{source}: {message}")).with_source(source)
-}
-
-fn record_activity(
-    host: &mut dyn Host,
-    id: Uuid,
-    client: &Client,
-    severity: Severity,
-    message: &str,
-) {
-    host.record(id, activity_entry(client, severity, message));
-}
-
-fn record_activity_with_sql(
-    host: &mut dyn Host,
-    id: Uuid,
-    client: &Client,
-    severity: Severity,
-    message: &str,
-    sql: &str,
-    blocked: bool,
-) {
-    let mut entry = activity_entry(client, severity, message);
-    if sql.len() <= query::MAX_SQL && !sql.contains('\0') {
-        entry = if blocked {
-            entry.with_blocked_sql(truncate_utf8(sql, MAX_BLOCKED_SQL))
-        } else {
-            entry.with_sql(sql)
-        };
-    }
-    host.record(id, entry);
+/// Shows a problem of MCP itself, which belongs to no connection.
+fn report(host: &mut dyn Host, error: String) {
+    let entry = ActivityEntry::new(Severity::Error, error).with_source("MCP");
+    host.record(APPLICATION, entry);
 }
 
 /// Catalog errors can include authentication details from the last refresh.
@@ -1227,11 +1182,71 @@ mod tests {
         assert!(!restored.allows(changed_id));
     }
 
+    #[test]
+    fn the_audit_log_survives_a_restart_until_the_user_deletes_it() {
+        let sign_in = Uuid::new_v4();
+        let mut connection = profile("warehouse");
+        connection.authentication = Authentication::Oidc { sign_in };
+        let id = connection.id;
+        let mut mcp = Harness::new(vec![connection]);
+        mcp.host.pending = Some(sign_in);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.connect();
+        let sql = |sql: &str| json!({"connection_id":id,"sql":sql});
+        mcp.call("run_query", sql("DELETE FROM t")).unwrap_err();
+        mcp.request("run_query", sql("SELECT 1"));
+        mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        mcp.service
+            .finish_sign_in(sign_in, &Err(Some("private".into())), &mut mcp.host);
+        mcp.receive();
+        mcp.request("run_query", sql("SELECT 2"));
+        mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        // Quitting records the end of the query that still waits.
+        mcp.service.shutdown();
+
+        let path = mcp.dir.path().join(super::audit::FILE);
+        let saved: Vec<super::Record> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(saved.len(), 5);
+        assert!(saved.iter().all(|r| r.session == saved[0].session));
+        assert_eq!(saved[0].query, None);
+        assert!(saved[1].query.is_some() && saved[1].query == saved[2].query);
+        assert!(saved[3].query == saved[4].query && saved[3].query != saved[1].query);
+
+        let live = std::mem::take(&mut mcp.host.activity);
+        let mut restored = Service::new(Some(mcp.dir.path()));
+        restored.restore(Some(mcp.dir.path()), &mut mcp.host);
+        let entries: Vec<_> = mcp.host.activity.iter().map(|(_, entry)| entry).collect();
+        assert_eq!(entries.len(), 5);
+        for ((_, live), entry) in live.iter().zip(&entries) {
+            assert_eq!((&live.text, live.sql()), (&entry.text, entry.sql()));
+            assert_eq!(live.can_open_sql_in_tab(), entry.can_open_sql_in_tab());
+            assert!(
+                live.timestamp.duration_since(entry.timestamp).unwrap() < Duration::from_secs(1)
+            );
+        }
+        assert!(live[2].1.counts() && entries[2].is_error() && !entries[2].counts());
+        assert!(
+            entries[4]
+                .text
+                .starts_with("MCP (test): Query cancelled: MCP stopped (")
+        );
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
+
+        restored.forget_history(id, &mut mcp.host);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
+
     fn running(worker: Worker) -> Running {
         let id = Uuid::new_v4();
         let started = Instant::now();
         Running {
             job: super::Submission {
+                id: Uuid::new_v4(),
                 client: Client::new(id, mpsc::sync_channel(1).0),
                 request: json!(1),
                 connection: Uuid::new_v4(),
