@@ -38,7 +38,9 @@ end of it. **Jump to latest** goes back to the end.
 Each entry is a row with lanes, like an entry in the
 [Logs of a tab](queries.md#logs):
 
-1. The time of the entry. The copied text also has the date.
+1. The time of the entry. The copied text also has the date. When the date
+   changes, the list shows the new date above the entry. A log that starts
+   today shows no date.
 2. An error icon, if the entry is an error. Errors also use the error color.
 3. The source of the entry: the tab name, or **dbt**, **Schemas**, **MCP**, or
    **Sign-in** for work without a tab, or **Updates** in the **Qrow** log.
@@ -81,7 +83,8 @@ entries in a chip, and **Copy all activity** and **Clear activity** as icon
 buttons with tooltips. **Copy all activity** copies the entries that show.
 **Copy error** on an error row copies that error. Both actions include the
 recorded date and time and the full text of each entry. **Clear activity**
-deletes the log of the connection.
+deletes the log of the connection, with its
+[saved MCP history](mcp.md#mcp-history).
 
 ## Unseen errors
 
@@ -111,7 +114,9 @@ green completion dot.
 
 ## Limits
 
-Qrow keeps Activity in memory. Quitting Qrow deletes it. Each connection keeps
+Qrow keeps Activity in memory. Quitting Qrow deletes it, but the entries of
+MCP clients [come back at the next start](mcp.md#mcp-history). Their errors do
+not count as unseen again. Each connection keeps
 up to 50,000 entries and 8 MiB of text. When a log is larger, Qrow removes the
 oldest entries and adds an `Older entries were removed` line at the start.
 Deleting a connection deletes its Activity.

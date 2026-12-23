@@ -58,6 +58,13 @@ pub fn timestamp_label(timestamp: SystemTime) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
+/// The date of [`timestamp_label`].
+pub fn date_label(timestamp: SystemTime) -> String {
+    let mut label = timestamp_label(timestamp);
+    label.truncate(label.find(' ').unwrap_or(label.len()));
+    label
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ExecutionId(pub u64);
 

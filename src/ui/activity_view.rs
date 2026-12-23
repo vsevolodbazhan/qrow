@@ -10,7 +10,7 @@ use super::{
     result_toolbar::ResultSummary,
 };
 use crate::activity::{Activity, ActivityEntry, TRIMMED_TEXT};
-use crate::logs::timestamp_label;
+use crate::logs::{date_label, timestamp_label};
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::{collections::HashSet, ops::Range};
+use std::{collections::HashSet, ops::Range, time::SystemTime};
 use uuid::Uuid;
 
 actions!(qrow_activity, [CloseActivity]);
@@ -129,6 +129,8 @@ pub(super) enum ActivityViewEvent {
     Closed,
     /// The connection whose currently visible errors were read.
     Seen(Uuid),
+    /// The user deleted the log of the connection.
+    Cleared(Uuid),
 }
 
 impl EventEmitter<ActivityViewEvent> for ActivityView {}
@@ -455,6 +457,7 @@ impl ActivityView {
             self.drop_expanded_for(id);
             self.activity.clear(id);
             cx.emit(ActivityViewEvent::Seen(id));
+            cx.emit(ActivityViewEvent::Cleared(id));
             self.rebuild_rows(cx);
             cx.notify();
         }
@@ -616,6 +619,21 @@ impl ActivityView {
             .into_any_element()
     }
 
+    /// The date to show above the entry of the row `index`, if it is not the
+    /// date of the row before it. A log that starts today shows no date.
+    fn new_day(&self, index: usize, entry: &ActivityEntry) -> Option<String> {
+        let log = self.shown.and_then(|id| self.activity.log(id))?;
+        let before = index
+            .checked_sub(1)
+            .and_then(|before| self.rows.get(before));
+        let before = match before {
+            Some(Row::Entry(position)) => log.entries().get(*position)?.timestamp,
+            Some(Row::Trimmed) | None => SystemTime::now(),
+        };
+        let day = date_label(entry.timestamp);
+        (day != date_label(before)).then_some(day)
+    }
+
     fn row(&self, index: usize, view: &Entity<Self>, cx: &App) -> AnyElement {
         let typography = self.typography.clone().unwrap_or(Typography {
             family: cx.theme().mono_font_family.clone(),
@@ -637,6 +655,7 @@ impl ActivityView {
         let Some(entry) = entry else {
             return div().into_any_element();
         };
+        let day = self.new_day(index, entry);
         let tab = entry.tab.filter(|tab| !self.closed_tabs.contains(tab));
         let error = entry.is_error().then(|| format_copy_entry(entry));
         let sql = entry.sql().map(str::to_owned);
@@ -657,6 +676,20 @@ impl ActivityView {
             .id(("activity-entry", id))
             .test_support()
             .w_full()
+            .when_some(day, |row, day| {
+                row.child(
+                    div()
+                        .id("activity-day")
+                        .test_support()
+                        .role(Role::Label)
+                        .aria_label(day.clone())
+                        .pt_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(day),
+                )
+            })
             .child(
                 LogRow::new(("activity-row", id), id, message)
                     .time(entry.timestamp)
@@ -912,6 +945,7 @@ impl Qrow {
                 self.mark_catalog_errors_seen(*profile);
                 cx.notify();
             }
+            ActivityViewEvent::Cleared(connection) => self.forget_mcp_history(*connection, cx),
             ActivityViewEvent::ShowTab(id) => {
                 let Some(index) = self.tabs.iter().position(|tab| tab.saved.id == *id) else {
                     return;

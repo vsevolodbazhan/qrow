@@ -5126,6 +5126,7 @@ impl Qrow {
                 .update(cx, |activity, cx| activity.tab_closed(tab, cx));
         }
         self.revoke_mcp(id, cx);
+        self.forget_mcp_history(id, cx);
         self.activity
             .update(cx, |activity, cx| activity.remove(id, cx));
         self.profiles.retain(|p| p.id != id);

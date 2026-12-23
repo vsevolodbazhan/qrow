@@ -314,6 +314,63 @@ fn mcp_restores_only_unchanged_grants_on_workspace_return(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn mcp_history_returns_after_a_restart_until_it_is_cleared(cx: &mut TestAppContext) {
+    let profile = Profile::default();
+    let id = profile.id;
+    let app = TestApp::launch(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            ..Workspace::default()
+        },
+    );
+    let mut client = Client::enable(&app, cx, id);
+    let blocked = json!({"connection_id":id,"sql":"DELETE FROM orders"});
+    client.tool(&app, cx, "run_query", blocked).unwrap_err();
+    drop(client);
+
+    // Move the entry to an earlier day, as after a restart on the next day.
+    let path = std::fs::read_dir(app.data_dir().join("workspaces"))
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .map_or(app.data_dir().to_path_buf(), |entry| entry.unwrap().path())
+        .join("mcp-audit.jsonl");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let time = record["time"].as_u64().unwrap() - 2 * 24 * 60 * 60 * 1000;
+    record["time"] = json!(time);
+    std::fs::write(&path, format!("{record}\n")).unwrap();
+    let day = qrow::logs::date_label(
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(time),
+    );
+
+    let app = app.relaunch(cx);
+    let mut client = Client::connect(&app, cx);
+    let blocked = json!({"connection_id":id,"sql":"DELETE FROM customers"});
+    client.tool(&app, cx, "run_query", blocked).unwrap_err();
+    app.context_menu(cx, crate::support::connection_row(id));
+    app.choose(cx, "popup-menu", "Show activity");
+    app.wait_for(cx, "activity");
+    let copied = app.copy_activity(cx);
+    let earlier = copied.find("DELETE FROM orders").expect(&copied);
+    assert!(earlier < copied.find("DELETE FROM customers").expect(&copied));
+    assert!(copied.starts_with(&format!("[{day} ")), "{copied}");
+    // Each day has one date above its first entry.
+    let today = qrow::logs::date_label(std::time::SystemTime::now());
+    app.update(cx, |window, _| {
+        for day in [&day, &today] {
+            assert!(crate::support::labelled(window, day).is_some(), "{day}");
+        }
+    });
+
+    app.click(cx, "activity-clear");
+    app.settle(cx);
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    drop(client);
+    let app = app.relaunch(cx);
+    assert!(!app.activity(cx, id).contains("DELETE"));
+}
+
+#[gpui_kit::test]
 fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     let app = TestApp::launch_store(
         cx,
