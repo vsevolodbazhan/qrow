@@ -1,0 +1,1326 @@
+//! Read-only access for local MCP clients: grants, queries, result pages, and
+//! what goes to Activity.
+//!
+//! The [`Service`] decides what a client can do. It does not depend on a user
+//! interface. Its [`Host`] supplies the connections, sign-ins, and cached
+//! metadata, and calls [`Service::tick`] after each wake.
+mod clients;
+mod protocol;
+mod query;
+mod transport;
+
+use crate::{
+    activity::{APPLICATION, ActivityEntry},
+    assistant::broker::MAX_TOOL_OUTPUT_BYTES,
+    logs::Severity,
+    model::{Authentication, Profile},
+    storage,
+    worker::{Event, Worker},
+};
+use clients::{ClientInfo, KnownClients};
+use query::Preview;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+pub use transport::bridge;
+use transport::{Client, Server};
+use uuid::Uuid;
+
+/// The result of a tool call. Clients read the error text, so it must not
+/// contain secrets, server messages, or local paths.
+pub type Reply = Result<Value, &'static str>;
+/// Asks the host to call [`Service::tick`] soon. Any thread can call it.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+const MAX_RUNNING: usize = 4;
+const MAX_RESULTS: usize = 8;
+/// Cap blocked-query SQL recorded in Activity so repeated rejected calls cannot
+/// quickly evict a connection's Activity history.
+const MAX_BLOCKED_SQL: usize = 4 * 1024;
+
+/// What the service needs from the application that runs it.
+pub trait Host {
+    /// All connections of the workspace. The service filters them by grant.
+    fn profiles(&self) -> &[Profile];
+    fn wake(&self) -> Wake;
+    /// A new worker with its own session, never the worker of a query tab.
+    /// Its events must wake the host.
+    fn worker(&self) -> Worker;
+    /// Whether the sign-in must finish in the browser, or is changing, before
+    /// a new session can open. The host starts the sign-ins that
+    /// [`Service::waiting_sign_ins`] returns.
+    fn sign_in_pending(&self, sign_in: Uuid) -> bool;
+    /// Answers a catalog or dbt tool of the assistant from cached data only.
+    /// The service checks the grant first and removes error details after.
+    fn metadata(&mut self, tool: &str, arguments: Value) -> Reply;
+    fn record(&mut self, connection: Uuid, entry: ActivityEntry);
+    /// The state that a user interface shows changed.
+    fn changed(&mut self);
+}
+
+/// The MCP access of one workspace. The default service is unavailable.
+#[derive(Default)]
+pub struct Service {
+    endpoint: Option<PathBuf>,
+    access_path: Option<PathBuf>,
+    server: Option<Server>,
+    allowed: HashSet<Uuid>,
+    failed: bool,
+    running: Vec<Running>,
+    waiting: Vec<WaitingSignIn>,
+    stopping: Vec<Worker>,
+    results: Vec<Preview>,
+    /// The clients that reported a name and are still connected.
+    live: Vec<Client>,
+    known: KnownClients,
+}
+
+/// A client in Settings: connected now, or in the last 30 days.
+pub struct ClientRow {
+    pub name: String,
+    pub label: String,
+    pub sessions: usize,
+    pub working: bool,
+    pub last_connected: String,
+}
+
+struct Submission {
+    client: Client,
+    request: Value,
+    connection: Uuid,
+    sql: String,
+    started: Instant,
+}
+
+impl Submission {
+    fn deadline(&self) -> Instant {
+        self.started + query::TIMEOUT
+    }
+}
+
+struct Running {
+    job: Submission,
+    worker: Worker,
+    preview: Preview,
+    can_retry_sign_in: bool,
+}
+
+struct WaitingSignIn {
+    job: Submission,
+    sign_in: Uuid,
+}
+
+impl Running {
+    fn poll(&mut self) -> Option<Result<(), &'static str>> {
+        if !self.job.client.connected() {
+            return Some(Err("Client disconnected."));
+        }
+        if self.job.deadline() <= Instant::now() {
+            return Some(Err("Query timed out."));
+        }
+        for event in self.worker.events.try_iter() {
+            // Once connected, SQL may have reached the server. Never replay it.
+            if matches!(event, Event::Connected) {
+                self.can_retry_sign_in = false;
+            }
+            match self.preview.accept(event) {
+                Ok(false) => {}
+                Ok(true) => return Some(Ok(())),
+                Err(message) => return Some(Err(message)),
+            }
+        }
+        self.worker
+            .is_finished()
+            .then_some(Err("Query worker stopped."))
+    }
+}
+
+impl Service {
+    // Keep cancellation asynchronous during normal use. A workspace change
+    // must also wait for workers already closing after a cancel or revocation.
+    fn retire(&mut self, worker: Worker) {
+        worker.shutdown();
+        self.stopping.push(worker);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.server = None;
+        let now = SystemTime::now();
+        for client in std::mem::take(&mut self.live) {
+            if let Some(info) = client.info() {
+                self.known.record(info, now);
+            }
+        }
+        self.allowed.clear();
+        self.results.clear();
+        self.waiting.clear();
+        for query in std::mem::take(&mut self.running) {
+            self.retire(query.worker);
+        }
+    }
+
+    pub fn wait_for_shutdown(&mut self, deadline: Instant) {
+        for worker in self.stopping.drain(..) {
+            worker.wait_for_shutdown(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.running.is_empty() || !self.waiting.is_empty()
+    }
+
+    pub fn busy_for(&self, connection: Uuid) -> bool {
+        self.running.iter().any(|q| q.job.connection == connection)
+            || self.waiting.iter().any(|w| w.job.connection == connection)
+    }
+
+    pub fn waiting_sign_ins(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.waiting.iter().map(|w| w.sign_in)
+    }
+
+    fn active_count(&self) -> usize {
+        self.running.len() + self.waiting.len()
+    }
+
+    fn has_active_request(&self, client: Uuid, request: &Value) -> bool {
+        self.running
+            .iter()
+            .any(|q| q.job.client.id == client && &q.job.request == request)
+            || self
+                .waiting
+                .iter()
+                .any(|w| w.job.client.id == client && &w.job.request == request)
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.server.is_some()
+    }
+
+    /// Whether the workspace can serve MCP at all.
+    pub fn available(&self) -> bool {
+        self.endpoint.is_some()
+    }
+
+    /// Whether the last attempt to start the server failed.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether clients can use the connection.
+    pub fn allows(&self, connection: Uuid) -> bool {
+        self.allowed.contains(&connection)
+    }
+
+    /// The text that asks a local agent to add Qrow to its MCP servers.
+    pub fn prompt(&self) -> Option<String> {
+        let endpoint = self.endpoint.as_ref()?;
+        let command = std::env::current_exe().ok()?;
+        let mut args = vec![json!("mcp")];
+        // A client does not inherit a custom data directory of this window.
+        if std::env::var_os("QROW_DATA_DIR").is_some()
+            || *endpoint != storage::local_data_directory().join(ENDPOINT)
+        {
+            args.push(json!(endpoint.to_str()?));
+        }
+        Some(format!(
+            "Add this MCP server:\n\nname: qrow\ncommand: {}\nargs: {}\n",
+            json!(command.to_str()?),
+            Value::Array(args)
+        ))
+    }
+
+    /// MCP for the local data directory `local`, or unavailable without one.
+    pub fn new(local: Option<&Path>) -> Self {
+        Self {
+            endpoint: local.map(|dir| dir.join(ENDPOINT)),
+            known: KnownClients::load(local, SystemTime::now()),
+            ..Self::default()
+        }
+    }
+
+    /// The connected clients first, then the others, newest first.
+    pub fn client_rows(&self) -> Vec<ClientRow> {
+        let now = SystemTime::now();
+        let named = |client: &Client, name: &str| client.info().is_some_and(|i| i.name == name);
+        let mut rows: Vec<_> = self
+            .known
+            .list
+            .iter()
+            .map(|known| ClientRow {
+                name: known.name.clone(),
+                label: known.label().to_owned(),
+                sessions: self.live.iter().filter(|c| named(c, &known.name)).count(),
+                working: self
+                    .running
+                    .iter()
+                    .any(|q| named(&q.job.client, &known.name))
+                    || self
+                        .waiting
+                        .iter()
+                        .any(|w| named(&w.job.client, &known.name)),
+                last_connected: clients::last_connected(known, now),
+            })
+            .collect();
+        rows.sort_by_key(|row| row.sessions == 0);
+        rows
+    }
+
+    /// Records the clients that disconnected. Returns whether any did.
+    fn forget_disconnected(&mut self) -> bool {
+        let (live, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.live)
+            .into_iter()
+            .partition(Client::connected);
+        self.live = live;
+        let now = SystemTime::now();
+        for client in &gone {
+            if let Some(info) = client.info() {
+                self.known.record(info, now);
+            }
+        }
+        !gone.is_empty()
+    }
+}
+
+/// The file that names the socket of the running window.
+const ENDPOINT: &str = "mcp.json";
+
+/// The endpoint file for `qrow mcp [PATH]`. A missing PATH, for example from
+/// a configuration that named a workspace's endpoint file, uses the file in
+/// the local data directory. The bridge checks it at each connection.
+fn bridge_endpoint(path: Option<std::ffi::OsString>) -> PathBuf {
+    path.map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| storage::local_data_directory().join(ENDPOINT))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Query {
+    connection_id: Uuid,
+    sql: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    connection_id: Uuid,
+    result_id: Uuid,
+    offset: usize,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct List {
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedAccess {
+    enabled: bool,
+    grants: BTreeMap<Uuid, Vec<u8>>,
+}
+
+// A workspace can change on another computer while the local grants stay here.
+fn profile_digest(profile: &Profile) -> anyhow::Result<Vec<u8>> {
+    use ring::digest::{SHA256, digest};
+    Ok(digest(&SHA256, &serde_json::to_vec(profile)?)
+        .as_ref()
+        .to_vec())
+}
+
+impl Service {
+    /// Reads the access that the workspace saved in its local directory. Only
+    /// connections that did not change since then get access again.
+    pub fn restore(&mut self, local: Option<&Path>, host: &mut dyn Host) {
+        let Some(local) = local.filter(|_| self.endpoint.is_some()) else {
+            return;
+        };
+        let path = local.join("mcp-access.json");
+        self.access_path = Some(path.clone());
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_slice::<SavedAccess>(&bytes) else {
+            return;
+        };
+        if !saved.enabled {
+            return;
+        }
+        self.start(host);
+        if !self.enabled() {
+            return;
+        }
+        for profile in host.profiles() {
+            if let Some(expected) = saved.grants.get(&profile.id)
+                && profile_digest(profile).is_ok_and(|actual| actual == *expected)
+            {
+                self.allowed.insert(profile.id);
+            }
+        }
+        if self.allowed.len() != saved.grants.len() {
+            self.save(host);
+        }
+    }
+
+    fn save(&mut self, host: &mut dyn Host) {
+        let Some(path) = &self.access_path else {
+            return;
+        };
+        let write = || -> anyhow::Result<()> {
+            let mut saved = SavedAccess {
+                enabled: self.enabled(),
+                grants: Default::default(),
+            };
+            for profile in host.profiles() {
+                if self.allowed.contains(&profile.id) {
+                    saved.grants.insert(profile.id, profile_digest(profile)?);
+                }
+            }
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            storage::write_atomically(path, &serde_json::to_vec(&saved)?)
+        };
+        if let Err(error) = write() {
+            // Do not leave old grants in place if a replacement fails.
+            let _ = std::fs::remove_file(path);
+            host.record(
+                APPLICATION,
+                ActivityEntry::new(
+                    Severity::Error,
+                    format!("Could not save MCP access. Check access on restart: {error}"),
+                )
+                .with_source("MCP"),
+            );
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, host: &mut dyn Host) {
+        if enabled {
+            self.start(host);
+            if !self.enabled() {
+                return;
+            }
+        } else {
+            self.server = None;
+            for id in self.allowed.clone() {
+                self.remove_access(id, host);
+            }
+        }
+        self.save(host);
+        host.changed();
+    }
+
+    fn start(&mut self, host: &mut dyn Host) {
+        if self.server.is_none() {
+            let Some(path) = self.endpoint.clone() else {
+                return;
+            };
+            match Server::start(path, host.wake()) {
+                Ok(server) => {
+                    self.server = Some(server);
+                    self.failed = false;
+                }
+                Err(error) => {
+                    self.failed = true;
+                    host.record(
+                        APPLICATION,
+                        ActivityEntry::new(
+                            Severity::Error,
+                            format!("Could not start MCP: {error}"),
+                        )
+                        .with_source("MCP"),
+                    );
+                }
+            }
+        }
+        host.changed();
+    }
+
+    /// Gives clients access to an existing connection while MCP is on.
+    pub fn allow(&mut self, id: Uuid, host: &mut dyn Host) {
+        if self.enabled() && host.profiles().iter().any(|p| p.id == id) {
+            self.allowed.insert(id);
+            self.save(host);
+            host.changed();
+        }
+    }
+
+    /// Removes access to the connection. Its queries stop and its cached
+    /// results go away.
+    pub fn revoke(&mut self, id: Uuid, host: &mut dyn Host) {
+        if self.allowed.contains(&id) {
+            self.remove_access(id, host);
+            self.save(host);
+        }
+    }
+
+    fn remove_access(&mut self, id: Uuid, host: &mut dyn Host) {
+        if !self.allowed.remove(&id) {
+            return;
+        }
+        self.results.retain(|r| r.connection != id);
+        for query in self
+            .running
+            .extract_if(.., |q| q.job.connection == id)
+            .collect::<Vec<_>>()
+        {
+            query
+                .job
+                .client
+                .send(protocol::reply(query.job.request, Err("Access revoked.")));
+            self.retire(query.worker);
+            record_activity(
+                host,
+                id,
+                &query.job.client,
+                Severity::Info,
+                &format!(
+                    "Query cancelled: access revoked ({})",
+                    format_duration(query.job.started.elapsed())
+                ),
+            );
+        }
+        for wait in self
+            .waiting
+            .extract_if(.., |w| w.job.connection == id)
+            .collect::<Vec<_>>()
+        {
+            wait.job
+                .client
+                .send(protocol::reply(wait.job.request, Err("Access revoked.")));
+            record_activity(
+                host,
+                id,
+                &wait.job.client,
+                Severity::Info,
+                &format!(
+                    "Query cancelled: access revoked ({})",
+                    format_duration(wait.job.started.elapsed())
+                ),
+            );
+        }
+        host.changed();
+    }
+
+    /// Whether an active MCP query worker is currently using `sign_in`.
+    pub fn sign_in_busy(&self, sign_in: Uuid, profiles: &[Profile]) -> bool {
+        self.running.iter().any(|query| {
+            profiles.iter().any(|profile| {
+                profile.id == query.job.connection
+                    && profile.authentication.sign_in() == Some(sign_in)
+            })
+        })
+    }
+
+    /// Starts or fails MCP queries waiting on the OIDC browser sign-in `id`.
+    pub fn finish_sign_in(
+        &mut self,
+        id: Uuid,
+        ended: &Result<(), Option<String>>,
+        host: &mut dyn Host,
+    ) {
+        let waiting: Vec<_> = self.waiting.extract_if(.., |w| w.sign_in == id).collect();
+        for wait in waiting {
+            let job = wait.job;
+            let result = match ended {
+                _ if !job.client.connected() => Err("Client disconnected."),
+                _ if job.deadline() <= Instant::now() => Err("Sign-in timed out."),
+                _ if !self.allowed.contains(&job.connection) => Err("Access revoked."),
+                Err(Some(_)) => Err("Sign-in failed. Check the Sign-ins sidebar in Qrow."),
+                Err(None) => Err("Sign-in cancelled."),
+                Ok(()) => host
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == job.connection && p.authentication.sign_in() == Some(id))
+                    .ok_or("Connection not available.")
+                    .and_then(|p| query::prepare(p.clone(), &job.sql)),
+            };
+            match result {
+                Ok(profile) => self.start_worker(job, profile, false, host),
+                Err(message) => {
+                    let severity = if matches!(ended, Err(None)) || !job.client.connected() {
+                        Severity::Info
+                    } else {
+                        Severity::Error
+                    };
+                    record_activity(
+                        host,
+                        job.connection,
+                        &job.client,
+                        severity,
+                        &with_duration(message, job.started.elapsed()),
+                    );
+                    job.client.send(protocol::reply(job.request, Err(message)));
+                }
+            }
+        }
+    }
+
+    fn start_worker(
+        &mut self,
+        job: Submission,
+        profile: Profile,
+        can_retry_sign_in: bool,
+        host: &dyn Host,
+    ) {
+        let worker = host.worker();
+        worker.run(profile, job.sql.clone());
+        self.running.push(Running {
+            worker,
+            preview: Preview::new(job.connection, job.client.id),
+            job,
+            can_retry_sign_in,
+        });
+    }
+
+    /// Handles the requests, query events, and time limits since the last
+    /// call. Returns the delay until the next time limit, or `None` when idle.
+    pub fn tick(&mut self, host: &mut dyn Host) -> Option<Duration> {
+        self.stopping.retain(|worker| !worker.is_finished());
+        if self.forget_disconnected() {
+            host.changed();
+        }
+        let server = self.server.as_ref()?;
+        let requests: Vec<_> = server.inbox.try_iter().take(32).collect();
+        if requests.len() == 32 {
+            host.wake()();
+        }
+        self.results.retain(|p| p.expires > Instant::now());
+        for (client, request) in requests {
+            // Remember a client that left before the window read its notice.
+            if request["method"] == "notifications/initialized" {
+                if let Some(info) = client.info() {
+                    self.known.record(info, SystemTime::now());
+                    if client.connected() {
+                        self.live.push(client);
+                    }
+                    host.changed();
+                }
+                continue;
+            }
+            if !client.connected() {
+                continue;
+            }
+            if request["method"] == "notifications/cancelled" {
+                let target = &request["params"]["requestId"];
+                if let Some(index) = self
+                    .running
+                    .iter()
+                    .position(|q| q.job.client.id == client.id && &q.job.request == target)
+                {
+                    let query = self.running.swap_remove(index);
+                    self.retire(query.worker);
+                    record_activity(
+                        host,
+                        query.job.connection,
+                        &query.job.client,
+                        Severity::Info,
+                        &format!(
+                            "Query cancelled ({})",
+                            format_duration(query.job.started.elapsed())
+                        ),
+                    );
+                    host.changed();
+                } else if let Some(index) = self
+                    .waiting
+                    .iter()
+                    .position(|w| w.job.client.id == client.id && &w.job.request == target)
+                {
+                    let wait = self.waiting.swap_remove(index);
+                    record_activity(
+                        host,
+                        wait.job.connection,
+                        &wait.job.client,
+                        Severity::Info,
+                        &format!(
+                            "Query cancelled ({})",
+                            format_duration(wait.job.started.elapsed())
+                        ),
+                    );
+                    host.changed();
+                }
+                continue;
+            }
+            let id = request["id"].clone();
+            if self.has_active_request(client.id, &id) {
+                client.send(protocol::error(id, -32600, "Duplicate request ID"));
+                continue;
+            }
+            let name = request["params"]["name"].as_str().unwrap_or_default();
+            let args = request["params"]["arguments"].clone();
+            match self.call(&client, &id, name, args, host) {
+                Ok(None) => {}
+                Ok(Some(value)) => client.send(protocol::reply(id, Ok(value))),
+                Err(message) => client.send(protocol::reply(id, Err(message))),
+            }
+        }
+        let now = Instant::now();
+        for wait in std::mem::take(&mut self.waiting) {
+            if !wait.job.client.connected() {
+                record_activity(
+                    host,
+                    wait.job.connection,
+                    &wait.job.client,
+                    Severity::Info,
+                    &format!(
+                        "Client disconnected ({})",
+                        format_duration(wait.job.started.elapsed())
+                    ),
+                );
+                host.changed();
+                continue;
+            }
+            if wait.job.deadline() <= now {
+                let message = "Sign-in timed out.";
+                record_activity(
+                    host,
+                    wait.job.connection,
+                    &wait.job.client,
+                    Severity::Error,
+                    &with_duration(message, wait.job.started.elapsed()),
+                );
+                wait.job
+                    .client
+                    .send(protocol::reply(wait.job.request, Err(message)));
+                host.changed();
+                continue;
+            }
+            self.waiting.push(wait);
+        }
+        for mut query in std::mem::take(&mut self.running) {
+            let Some(outcome) = query.poll() else {
+                self.running.push(query);
+                continue;
+            };
+            let connection = query.job.connection;
+            if outcome == Err(query::SIGN_IN_REQUIRED)
+                && query.can_retry_sign_in
+                && query.job.client.connected()
+                && self.allowed.contains(&connection)
+                && let Some(sign_in) = host
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == connection)
+                    .and_then(|p| p.authentication.sign_in())
+                && host.sign_in_pending(sign_in)
+            {
+                self.retire(query.worker);
+                self.waiting.push(WaitingSignIn {
+                    job: query.job,
+                    sign_in,
+                });
+                host.changed();
+                continue;
+            }
+            let reply = outcome.and_then(|()| query.preview.page(0));
+            match &reply {
+                Ok(_) => {
+                    record_activity(
+                        host,
+                        connection,
+                        &query.job.client,
+                        Severity::Info,
+                        &format_completed(
+                            query.preview.row_count(),
+                            query.preview.truncated(),
+                            query.job.started.elapsed(),
+                        ),
+                    );
+                    if self.results.len() >= MAX_RESULTS {
+                        self.results.remove(0);
+                    }
+                    query.preview.expires = Instant::now() + query::RETENTION;
+                    self.results.push(query.preview);
+                }
+                Err(message) => record_activity(
+                    host,
+                    connection,
+                    &query.job.client,
+                    Severity::Error,
+                    &with_duration(message, query.job.started.elapsed()),
+                ),
+            }
+            self.retire(query.worker);
+            query
+                .job
+                .client
+                .send(protocol::reply(query.job.request, reply));
+            host.changed();
+        }
+        self.running
+            .iter()
+            .map(|q| q.job.deadline())
+            .chain(self.waiting.iter().map(|w| w.job.deadline()))
+            .chain(self.results.iter().map(|p| p.expires))
+            .min()
+            .map(|t| t.saturating_duration_since(Instant::now()))
+    }
+
+    fn call(
+        &mut self,
+        client: &Client,
+        request: &Value,
+        name: &str,
+        args: Value,
+        host: &mut dyn Host,
+    ) -> Result<Option<Value>, &'static str> {
+        const INVALID: &str = "Invalid tool arguments.";
+        if name == "list_connections" {
+            let list: List = serde_json::from_value(args).map_err(|_| INVALID)?;
+            let mut connections = Vec::new();
+            let mut next = None;
+            let mut remaining = MAX_TOOL_OUTPUT_BYTES - 1024;
+            for p in host
+                .profiles()
+                .iter()
+                .filter(|p| self.allowed.contains(&p.id))
+                .skip(list.offset)
+            {
+                let entry = json!({"connection_id":p.id,"name":p.name,"dialect":p.database_type.connector_name(),
+                    "notes":p.assistant_notes,"dbt":p.dbt.is_some(),"read_only":true});
+                let bytes = entry.to_string().len() + 1;
+                if bytes > remaining && !connections.is_empty() {
+                    next = Some(list.offset + connections.len());
+                    break;
+                }
+                remaining = remaining.saturating_sub(bytes);
+                connections.push(entry);
+            }
+            return Ok(Some(json!({"connections":connections,"next_offset":next})));
+        }
+        let id: Uuid =
+            serde_json::from_value(args["connection_id"].clone()).map_err(|_| INVALID)?;
+        let profile = host
+            .profiles()
+            .iter()
+            .find(|p| p.id == id && self.allowed.contains(&id))
+            .ok_or("Connection not available.")?;
+        match name {
+            "run_query" => {
+                let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
+                let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
+                    record_activity_with_sql(
+                        host,
+                        id,
+                        client,
+                        Severity::Info,
+                        "Blocked a query by the read-only rule",
+                        &query.sql,
+                        true,
+                    );
+                })?;
+                if self.active_count() >= MAX_RUNNING {
+                    return Err("Too many active queries. Try again later.");
+                }
+                record_activity_with_sql(
+                    host,
+                    id,
+                    client,
+                    Severity::Info,
+                    "Submitted query",
+                    &query.sql,
+                    false,
+                );
+                let job = Submission {
+                    client: client.clone(),
+                    request: request.clone(),
+                    connection: query.connection_id,
+                    sql: query.sql,
+                    started: Instant::now(),
+                };
+                if let Authentication::Oidc { sign_in } = profile.authentication
+                    && host.sign_in_pending(sign_in)
+                {
+                    self.waiting.push(WaitingSignIn { job, sign_in });
+                } else {
+                    self.start_worker(job, profile, true, host);
+                }
+                host.changed();
+                Ok(None)
+            }
+            "read_results" => {
+                let page: Page = serde_json::from_value(args).map_err(|_| INVALID)?;
+                self.results
+                    .iter()
+                    .find(|p| {
+                        p.id == page.result_id
+                            && p.client == client.id
+                            && p.connection == page.connection_id
+                    })
+                    .ok_or("Result not available.")?
+                    .page(page.offset)
+                    .map(Some)
+            }
+            _ => {
+                let &(_, source, _) = protocol::METADATA
+                    .iter()
+                    .find(|t| t.0 == name)
+                    .ok_or(INVALID)?;
+                // Bound work on the host thread even if the client ignores
+                // the array limits in the advertised schemas.
+                if args.get("version").is_some()
+                    || args["patterns"].as_array().is_some_and(|v| v.len() > 20)
+                    || args["columns"].as_array().is_some_and(|v| v.len() > 50)
+                    || args.to_string().len() > 8192
+                {
+                    return Err(INVALID);
+                }
+                host.metadata(source, args).map(|mut value| {
+                    redact_errors(&mut value);
+                    Some(value)
+                })
+            }
+        }
+    }
+}
+
+/// The source of an MCP entry in Activity, with the client's name if it sent one.
+fn activity_source(info: Option<&ClientInfo>) -> String {
+    match info {
+        Some(info) => format!("MCP ({})", info.label()),
+        None => "MCP".to_owned(),
+    }
+}
+
+fn activity_entry(client: &Client, severity: Severity, message: &str) -> ActivityEntry {
+    let source = activity_source(client.info());
+    ActivityEntry::new(severity, format!("{source}: {message}")).with_source(source)
+}
+
+fn record_activity(
+    host: &mut dyn Host,
+    id: Uuid,
+    client: &Client,
+    severity: Severity,
+    message: &str,
+) {
+    host.record(id, activity_entry(client, severity, message));
+}
+
+fn record_activity_with_sql(
+    host: &mut dyn Host,
+    id: Uuid,
+    client: &Client,
+    severity: Severity,
+    message: &str,
+    sql: &str,
+    blocked: bool,
+) {
+    let mut entry = activity_entry(client, severity, message);
+    if sql.len() <= query::MAX_SQL && !sql.contains('\0') {
+        entry = if blocked {
+            entry.with_blocked_sql(truncate_utf8(sql, MAX_BLOCKED_SQL))
+        } else {
+            entry.with_sql(sql)
+        };
+    }
+    host.record(id, entry);
+}
+
+/// Catalog errors can include authentication details from the last refresh.
+/// Errors of a dbt manifest can include local paths and file contents.
+fn redact_errors(value: &mut Value) {
+    fn redact(value: &mut Value) {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("error");
+        }
+    }
+    redact(value);
+    if let Some(manifest) = value.get_mut("manifest") {
+        redact(manifest);
+    }
+    if let Some(schemas) = value.get_mut("schemas").and_then(Value::as_array_mut) {
+        schemas.iter_mut().for_each(redact);
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn format_duration(duration: Duration) -> String {
+    format!("{:.2} s", duration.as_secs_f64())
+}
+
+fn format_completed(rows: usize, truncated: bool, duration: Duration) -> String {
+    let count = crate::logs::group_digits(rows);
+    let rows = match (rows, truncated) {
+        (_, true) => format!("{count}+ rows"),
+        (1, false) => "1 row".to_owned(),
+        (_, false) => format!("{count} rows"),
+    };
+    format!("Query completed: {rows} ({})", format_duration(duration))
+}
+
+fn with_duration(message: &str, duration: Duration) -> String {
+    let duration = format_duration(duration);
+    match message.strip_suffix('.') {
+        Some(body) if !body.contains(". ") => format!("{body} ({duration})"),
+        _ => format!("{message} ({duration})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ActivityEntry, Arc, Authentication, Client, Duration, Host, Instant, PathBuf, Preview,
+        Profile, Reply, Running, Service, Uuid, Value, Wake, Worker, format_completed, json,
+        truncate_utf8, with_duration,
+    };
+    use crate::connector::DatabaseConnector;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        sync::mpsc,
+    };
+    #[cfg(windows)]
+    use uds_windows::UnixStream;
+
+    /// A host without a user interface.
+    struct TestHost {
+        profiles: Vec<Profile>,
+        wake: Wake,
+        pending: Option<Uuid>,
+        metadata: Value,
+        activity: Vec<(Uuid, ActivityEntry)>,
+    }
+
+    impl Host for TestHost {
+        fn profiles(&self) -> &[Profile] {
+            &self.profiles
+        }
+        fn wake(&self) -> Wake {
+            self.wake.clone()
+        }
+        fn worker(&self) -> Worker {
+            panic!("the test must not open a session")
+        }
+        fn sign_in_pending(&self, sign_in: Uuid) -> bool {
+            self.pending == Some(sign_in)
+        }
+        fn metadata(&mut self, _: &str, _: Value) -> Reply {
+            Ok(self.metadata.clone())
+        }
+        fn record(&mut self, connection: Uuid, entry: ActivityEntry) {
+            self.activity.push((connection, entry));
+        }
+        fn changed(&mut self) {}
+    }
+
+    /// The service with one client on its socket.
+    struct Harness {
+        service: Service,
+        host: TestHost,
+        woken: mpsc::Receiver<()>,
+        client: Option<BufReader<UnixStream>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Harness {
+        fn new(profiles: Vec<Profile>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (wake, woken) = mpsc::channel();
+            let mut host = TestHost {
+                profiles,
+                wake: Arc::new(move || {
+                    let _ = wake.send(());
+                }),
+                pending: None,
+                metadata: Value::Null,
+                activity: Vec::new(),
+            };
+            let mut service = Service::new(Some(dir.path()));
+            service.restore(Some(dir.path()), &mut host);
+            Self {
+                service,
+                host,
+                woken,
+                client: None,
+                dir,
+            }
+        }
+
+        fn connect(&mut self) {
+            let endpoint = std::fs::read(self.dir.path().join(super::ENDPOINT)).unwrap();
+            let socket: PathBuf = serde_json::from_slice(&endpoint).unwrap();
+            let socket = UnixStream::connect(socket).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            self.client = Some(BufReader::new(socket));
+            self.send(
+                &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","clientInfo":{"name":"test"}}}),
+            );
+            assert_eq!(self.receive()["id"], 0);
+            self.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        }
+
+        fn send(&mut self, message: &Value) {
+            let client = self.client.as_mut().unwrap();
+            writeln!(client.get_mut(), "{message}").unwrap();
+        }
+
+        fn receive(&mut self) -> Value {
+            let mut line = String::new();
+            self.client.as_mut().unwrap().read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        /// Ticks after each wake until `done`.
+        fn tick_until(&mut self, done: impl Fn(&Self) -> bool) {
+            while !done(self) {
+                self.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.service.tick(&mut self.host);
+            }
+        }
+
+        fn request(&mut self, name: &str, arguments: Value) {
+            self.send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}}));
+        }
+
+        /// Calls a tool that answers in the tick that reads the request.
+        fn call(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
+            self.request(name, arguments);
+            // The reply wakes nobody, so read it with ticks in between.
+            let client = self.client.as_ref().unwrap().get_ref();
+            client
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut line = String::new();
+            while !line.ends_with('\n') {
+                assert!(Instant::now() < deadline, "no reply to {name}");
+                self.service.tick(&mut self.host);
+                let _ = self.client.as_mut().unwrap().read_line(&mut line);
+            }
+            self.client
+                .as_ref()
+                .unwrap()
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            tool_result(&serde_json::from_str(&line).unwrap())
+        }
+    }
+
+    fn tool_result(reply: &Value) -> Result<Value, String> {
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        if reply["result"]["isError"] == true {
+            Err(text.into())
+        } else {
+            Ok(serde_json::from_str(text).unwrap())
+        }
+    }
+
+    fn profile(name: &str) -> Profile {
+        Profile {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn serves_only_allowed_connections_without_a_window() {
+        let (shared, private) = (profile("shared"), profile("private"));
+        let (id, other) = (shared.id, private.id);
+        let mut mcp = Harness::new(vec![shared, private]);
+        // A grant needs MCP to be on and an existing connection.
+        mcp.service.allow(id, &mut mcp.host);
+        assert!(!mcp.service.allows(id));
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.service.allow(Uuid::new_v4(), &mut mcp.host);
+        assert_eq!(mcp.service.allowed.len(), 1);
+        mcp.connect();
+
+        let list = mcp.call("list_connections", json!({})).unwrap();
+        assert_eq!(list["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(list["connections"][0]["name"], "shared");
+        assert_eq!(mcp.service.client_rows()[0].sessions, 1);
+
+        mcp.host.metadata = json!({"error":"private","schemas":[{"name":"sales","error":"private"}],
+            "manifest":{"error":"private","models":1}});
+        let schemas = json!({"connection_id":id});
+        assert_eq!(
+            mcp.call("catalog_list_schemas", schemas.clone()).unwrap(),
+            json!({"schemas":[{"name":"sales"}],"manifest":{"models":1}})
+        );
+        let unavailable = Err("Connection not available.".to_owned());
+        assert_eq!(
+            mcp.call("catalog_list_schemas", json!({"connection_id":other})),
+            unavailable
+        );
+        assert!(
+            mcp.call(
+                "run_query",
+                json!({"connection_id":id,"sql":"DELETE FROM t"})
+            )
+            .is_err()
+        );
+        let (connection, entry) = mcp.host.activity.last().unwrap();
+        assert_eq!(*connection, id);
+        assert_eq!(entry.sql(), Some("DELETE FROM t"));
+        assert!(!entry.can_open_sql_in_tab());
+
+        mcp.service.revoke(id, &mut mcp.host);
+        assert_eq!(mcp.call("catalog_list_schemas", schemas), unavailable);
+        mcp.service.set_enabled(false, &mut mcp.host);
+        assert!(!mcp.dir.path().join(super::ENDPOINT).exists());
+    }
+
+    #[test]
+    fn a_query_waits_for_the_sign_in_of_the_host() {
+        let sign_in = Uuid::new_v4();
+        let mut connection = profile("warehouse");
+        connection.authentication = Authentication::Oidc { sign_in };
+        let id = connection.id;
+        let mut mcp = Harness::new(vec![connection]);
+        mcp.host.pending = Some(sign_in);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.connect();
+        mcp.request("run_query", json!({"connection_id":id,"sql":"SELECT 1"}));
+        mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        assert_eq!(
+            mcp.service.waiting_sign_ins().collect::<Vec<_>>(),
+            [sign_in]
+        );
+        // No worker uses the sign-in yet, so it can start.
+        assert!(!mcp.service.sign_in_busy(sign_in, &mcp.host.profiles));
+        mcp.service
+            .finish_sign_in(sign_in, &Err(None), &mut mcp.host);
+        assert_eq!(
+            tool_result(&mcp.receive()),
+            Err("Sign-in cancelled.".into())
+        );
+        assert!(!mcp.service.busy());
+    }
+
+    #[test]
+    fn restores_grants_only_for_unchanged_connections() {
+        let (kept, changed) = (profile("kept"), profile("changed"));
+        let (kept_id, changed_id) = (kept.id, changed.id);
+        let mut mcp = Harness::new(vec![kept, changed]);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        for id in [kept_id, changed_id] {
+            mcp.service.allow(id, &mut mcp.host);
+        }
+        mcp.service.shutdown();
+        mcp.host.profiles[1].host = "other.example".into();
+        let mut restored = Service::new(Some(mcp.dir.path()));
+        restored.restore(Some(mcp.dir.path()), &mut mcp.host);
+        assert!(restored.enabled());
+        assert!(restored.allows(kept_id));
+        assert!(!restored.allows(changed_id));
+    }
+
+    fn running(worker: Worker) -> Running {
+        let id = Uuid::new_v4();
+        let started = Instant::now();
+        Running {
+            job: super::Submission {
+                client: Client::new(id, mpsc::sync_channel(1).0),
+                request: json!(1),
+                connection: Uuid::new_v4(),
+                sql: "SELECT 1".into(),
+                started,
+            },
+            worker,
+            preview: Preview::new(Uuid::new_v4(), id),
+            can_retry_sign_in: false,
+        }
+    }
+
+    #[test]
+    fn formats_mcp_completion_and_error_outcomes() {
+        assert_eq!(
+            format_completed(0, false, Duration::from_millis(50)),
+            "Query completed: 0 rows (0.05 s)"
+        );
+        assert_eq!(
+            format_completed(1, false, Duration::from_millis(210)),
+            "Query completed: 1 row (0.21 s)"
+        );
+        assert_eq!(
+            format_completed(1000, true, Duration::from_millis(1420)),
+            "Query completed: 1,000+ rows (1.42 s)"
+        );
+        assert_eq!(
+            with_duration("Query timed out.", Duration::from_secs(120)),
+            "Query timed out (120.00 s)"
+        );
+        assert_eq!(
+            with_duration(
+                "Query failed. Check the connection and SQL in Qrow.",
+                Duration::from_millis(450),
+            ),
+            "Query failed. Check the connection and SQL in Qrow. (0.45 s)"
+        );
+        assert_eq!(truncate_utf8("SELECT 1", 100), "SELECT 1");
+        assert_eq!(truncate_utf8("SELECT '長い'", 11), "SELECT '長");
+    }
+
+    #[test]
+    fn unexpected_exit_wakes_the_host_and_fails_the_request() {
+        let (wake, notified) = mpsc::channel();
+        let worker = Worker::with_connector(
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            Arc::new(DatabaseConnector::new(Default::default())),
+            Arc::new(|_| panic!("synthetic credential worker failure")),
+        );
+        let mut query = running(worker);
+        query.worker.run(Profile::default(), "SELECT 1".into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            notified
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let Some(result) = query.poll() {
+                assert_eq!(result, Err("Query worker stopped."));
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_running_and_previously_cancelled_workers() {
+        let mut service = Service::default();
+        let (exited, done) = mpsc::channel();
+        for _ in 0..2 {
+            let exited = exited.clone();
+            let worker = Worker::with_connector(
+                Arc::new(move || {
+                    let _ = exited.send(());
+                }),
+                Arc::new(DatabaseConnector::new(Default::default())),
+                Arc::new(|_| unreachable!()),
+            );
+            service.running.push(running(worker));
+        }
+        let cancelled = service.running.pop().unwrap();
+        service.retire(cancelled.worker);
+        service.shutdown();
+        assert!(!service.busy());
+        assert_eq!(service.stopping.len(), 2);
+        service.wait_for_shutdown(Instant::now() + Duration::from_secs(5));
+        assert!(service.stopping.is_empty());
+        for _ in 0..2 {
+            done.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+    }
+}

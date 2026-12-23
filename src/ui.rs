@@ -19,7 +19,6 @@ pub use export_dialog::ExportJobs;
 mod format_sql;
 mod log_row;
 mod mcp;
-pub use mcp::bridge as mcp_bridge;
 mod motion;
 mod output;
 mod palette;
@@ -991,7 +990,7 @@ struct PendingQuit {
 }
 
 pub struct Qrow {
-    mcp: mcp::Access,
+    mcp: crate::mcp::Service,
     settings: Settings,
     assistant: AssistantWorkspace,
     assistant_state: assistant_view::AssistantState,
@@ -1461,7 +1460,7 @@ impl Qrow {
         let mut this = Self {
             // One endpoint for the machine, so that a client configuration
             // stays valid in every workspace.
-            mcp: mcp::Access::new(
+            mcp: crate::mcp::Service::new(
                 environment
                     .local_directory()
                     .map(std::path::PathBuf::as_path)
@@ -2877,7 +2876,7 @@ impl Qrow {
                 let had_profiles = !self.profiles.is_empty();
                 let previous = self.profiles.iter().find(|p| p.id == id).cloned();
                 let action = profile_save_action(previous.as_ref(), &profile, password_changed);
-                let had_mcp_access = self.mcp.allowed.contains(&id);
+                let had_mcp_access = self.mcp.allows(id);
                 self.revoke_mcp(id, cx);
                 if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == id) {
                     *existing = profile.clone();

@@ -1019,9 +1019,9 @@ impl Qrow {
 
     fn mcp_page(&self, cx: &Context<Self>) -> SettingPage {
         let enabled = self.mcp.enabled();
-        let available = self.mcp.endpoint.is_some();
+        let available = self.mcp.available();
         let owner = cx.weak_entity();
-        let failed = self.mcp.error;
+        let failed = self.mcp.failed();
         let general = SettingGroup::new()
             .title("Local server")
             .item(setting_row_with_message(
@@ -1061,7 +1061,7 @@ impl Qrow {
             });
         for profile in &self.profiles {
             let id = profile.id;
-            let checked = self.mcp.allowed.contains(&id);
+            let checked = self.mcp.allows(id);
             let owner = cx.weak_entity();
             let label = format!("Allow MCP access to {}", profile.name);
             connections = connections.item(setting_row(
@@ -1077,14 +1077,10 @@ impl Qrow {
                         .accessibility_label(label.clone())
                         .on_click(move |on, _, cx| {
                             let _ = owner.update(cx, |this, cx| {
-                                if !*on {
+                                if *on {
+                                    this.allow_mcp(id, cx);
+                                } else {
                                     this.revoke_mcp(id, cx);
-                                } else if this.mcp.enabled()
-                                    && this.profiles.iter().any(|p| p.id == id)
-                                {
-                                    this.mcp.allowed.insert(id);
-                                    this.save_mcp(cx);
-                                    cx.notify();
                                 }
                             });
                         })

@@ -10,6 +10,7 @@ pub mod dbt;
 pub mod export;
 pub mod external_auth;
 pub mod logs;
+pub mod mcp;
 pub mod model;
 pub mod oidc;
 pub mod pagination;

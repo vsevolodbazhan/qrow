@@ -1150,7 +1150,7 @@ impl Qrow {
         self.saver = Some(new_saver);
         self.dirty = None;
         self.apply_workspace_layout(workspace.layout, window);
-        self.mcp = mcp::Access::new(self.store.as_ref().map(storage::DataStore::local_dir));
+        self.mcp = crate::mcp::Service::new(self.store.as_ref().map(storage::DataStore::local_dir));
         self.profiles = workspace.profiles;
         self.shared_catalogs = workspace.shared_catalogs;
         self.sign_ins = workspace.sign_ins;

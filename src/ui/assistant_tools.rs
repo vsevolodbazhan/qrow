@@ -385,20 +385,6 @@ enum CatalogRead {
     Missing(catalog::Missing),
 }
 
-// Catalog errors may include authentication details from the last refresh.
-fn redact_mcp_catalog_errors(value: &mut Value) {
-    if let Some(object) = value.as_object_mut() {
-        object.remove("error");
-    }
-    if let Some(schemas) = value.get_mut("schemas").and_then(Value::as_array_mut) {
-        for schema in schemas {
-            if let Some(object) = schema.as_object_mut() {
-                object.remove("error");
-            }
-        }
-    }
-}
-
 /// Read the requested data before waiting for unrelated parts of a refresh.
 fn read_catalog(
     request: &CatalogRequest,
@@ -1852,19 +1838,11 @@ impl Qrow {
     ) -> Result<Value, &'static str> {
         args["version"] = json!(TOOL_SCHEMA_VERSION);
         if name.starts_with("dbt-") {
-            let mut result = self
+            let result = self
                 .tool_dbt(name, args)
                 .map_err(|_| "Check the model and attached dbt project in Qrow.")?;
             if !result.success {
                 return Err("The dbt response is too large.");
-            }
-            // The worker's error can include local paths and file contents.
-            if let Some(manifest) = result
-                .content
-                .get_mut("manifest")
-                .and_then(Value::as_object_mut)
-            {
-                manifest.remove("error");
             }
             return Ok(result.content);
         }
@@ -1893,7 +1871,6 @@ impl Qrow {
         if matches!(request, CatalogRequest::Relation(_)) {
             self.add_dbt(id, &mut value);
         }
-        redact_mcp_catalog_errors(&mut value);
         Ok(value)
     }
 
@@ -2466,16 +2443,6 @@ mod tests {
     use crate::assistant::broker::TextEdit;
     use serde_json::json;
     use uuid::Uuid;
-
-    #[test]
-    fn mcp_redacts_catalog_errors_without_removing_metadata() {
-        let mut value = json!({"error":"private", "schemas":[{"name":"sales","error":"private"}]});
-        super::redact_mcp_catalog_errors(&mut value);
-        assert_eq!(value, json!({"schemas":[{"name":"sales"}]}));
-        let mut table = json!({"error":"private","columns":[{"name":"error"}]});
-        super::redact_mcp_catalog_errors(&mut table);
-        assert_eq!(table, json!({"columns":[{"name":"error"}]}));
-    }
 
     #[test]
     fn an_edit_keeps_the_selection_on_the_same_text() {

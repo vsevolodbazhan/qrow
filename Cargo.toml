@@ -127,9 +127,6 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-uds_windows = "1.2.1"
-
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 security-framework.workspace = true
 
