@@ -25,6 +25,7 @@ the [end-to-end tests](testing.md#run-the-servers) belongs to the server fixture
 | [Catalog](../crates/qrow-core/src/catalog.rs) | Cache the schemas, relations, and columns of a connection or of a shared catalog, and refresh them in a [catalog worker](../crates/qrow-core/src/catalog/worker.rs). |
 | [dbt index](../crates/qrow-core/src/dbt.rs) | Read a dbt `manifest.json` into a compact index of models, sources, tests, lineage, and metrics, and save the index in a [binary form](../crates/qrow-core/src/dbt/saved.rs). The index keeps the position of each SQL text in the manifest, not the SQL. |
 | [Connector boundary](../crates/qrow-core/src/connector/mod.rs) | Define session operations independently of the UI. |
+| [MCP service](../crates/qrow-core/src/mcp.rs) | Serve [local MCP clients](mcp.md): keep grants, run read-only queries, page results, and write Activity entries. The `qrow mcp` bridge is a part of this module. The [window](../src/ui/mcp.rs) is its host. |
 | [HiveServer2 connector](../crates/qrow-core/src/connector/hive.rs) | Implement authentication, session work, and result decoding for Kyuubi. |
 | [Postgres connector](../crates/qrow-core/src/connector/postgres.rs) | Implement password authentication, TLS modes, cancellation, and text results for Postgres. |
 | [External authentication](../crates/qrow-core/src/external_auth.rs) | Share in-memory tokens and cancellable browser work; let each connector implement its challenge protocol. |
@@ -125,6 +126,13 @@ waits for them. The window thread does not wait for the harness. **Reconnect**, 
 [idle stop](assistant.md#pane-and-connection-state) stop the harness on a
 separate thread. That thread kills the process groups of the harness if it
 does not stop in 1.5 seconds.
+
+The MCP service has no user interface dependency. Its host supplies the
+connections, the sign-in state, the cached catalog and dbt metadata, and the
+workers. The window is the only host, so MCP clients need a running window
+process. The window calls the service after each wake. The service does not
+poll. It checks grants before it asks the host for data, and it removes error
+details from metadata before a client gets it.
 
 Claude Code calls the Qrow tools through an MCP server that Qrow declares in
 the launch arguments. Claude Code sends the MCP messages to Qrow on the same

@@ -3,7 +3,7 @@
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use qrow::{
-    storage,
+    mcp, storage,
     ui::{self, Environment},
 };
 
@@ -103,7 +103,7 @@ fn initial_window_placement(
 
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mcp")) {
-        if let Err(error) = ui::mcp_bridge(std::env::args_os().nth(2)) {
+        if let Err(error) = mcp::bridge(std::env::args_os().nth(2)) {
             eprintln!("Qrow MCP stopped: {error}");
             std::process::exit(1);
         }

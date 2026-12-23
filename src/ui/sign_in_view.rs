@@ -293,7 +293,7 @@ impl Qrow {
 
     /// Whether a session that uses the sign-in runs work now.
     pub(super) fn sign_in_busy(&self, id: Uuid) -> bool {
-        self.mcp_sign_in_busy(id)
+        self.mcp.sign_in_busy(id, &self.profiles)
             || self.tabs.iter().any(|tab| {
                 tab.busy && tab.sign_in_wait.is_none() && self.uses_sign_in(tab.worker_profile, id)
             })

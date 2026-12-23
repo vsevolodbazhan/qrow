@@ -1,9 +1,14 @@
 //! One short-lived session per query. Never borrow a tab's transaction or cursor.
-use super::*;
+use super::Reply;
 use crate::{
     assistant::broker::{MAX_TOOL_ROWS, bound_rows_after},
-    model::{Column, Row},
+    model::{Column, Profile, Row},
+    sql,
+    worker::Event,
 };
+use serde_json::json;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 pub(super) const MAX_SQL: usize = 64 * 1024;
 const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;

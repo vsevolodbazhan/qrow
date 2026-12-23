@@ -1,8 +1,8 @@
-//! The stdio process only copies bytes. The live window owns the socket,
-//! request queue and every database capability.
-use super::*;
-use crate::sync::LockExt;
-use clients::ClientInfo;
+//! The stdio process only copies bytes. The running application owns the
+//! socket, request queue and every database capability.
+use super::{Wake, clients::ClientInfo, protocol};
+use crate::{storage, sync::LockExt};
+use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::{
@@ -14,11 +14,14 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
+    time::Duration,
 };
 #[cfg(windows)]
 use uds_windows::{UnixListener, UnixStream};
+use uuid::Uuid;
 
 const MAX_MESSAGE: u64 = 256 * 1024;
 const MAX_CLIENTS: usize = 8;
@@ -342,7 +345,7 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub fn start(endpoint: PathBuf, wake: async_channel::Sender<()>) -> anyhow::Result<Self> {
+    pub fn start(endpoint: PathBuf, wake: Wake) -> anyhow::Result<Self> {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {
@@ -382,7 +385,7 @@ impl Server {
                     thread::spawn(move || {
                         let _ = serve(id, socket, tx, &wake);
                         clients.lock_unpoisoned().remove(&id);
-                        let _ = wake.try_send(());
+                        wake();
                     });
                 }
             })?;
@@ -424,7 +427,7 @@ fn serve(
     id: Uuid,
     socket: UnixStream,
     tx: mpsc::SyncSender<(Client, Value)>,
-    wake: &async_channel::Sender<()>,
+    wake: &Wake,
 ) -> io::Result<()> {
     let mut writer = socket.try_clone()?;
     writer.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -463,7 +466,7 @@ fn serve(
             if tx.send((client.clone(), request)).is_err() {
                 break;
             }
-            let _ = wake.try_send(());
+            wake();
         }
     }
     client.connected.store(false, Ordering::Release);
@@ -476,7 +479,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::{
         io::{BufRead, BufReader, Write},
-        sync::mpsc,
+        sync::{Arc, mpsc},
         time::Duration,
     };
 
@@ -531,8 +534,7 @@ mod tests {
         }
 
         fn start(&self) -> Server {
-            let (wake, _) = async_channel::unbounded();
-            Server::start(self.endpoint.clone(), wake).unwrap()
+            Server::start(self.endpoint.clone(), Arc::new(|| {})).unwrap()
         }
     }
 
@@ -647,7 +649,7 @@ mod tests {
     fn stopping_keeps_an_endpoint_that_another_server_took() {
         let dir = tempfile::tempdir().unwrap();
         let endpoint = dir.path().join("mcp.json");
-        let (wake, _) = async_channel::bounded(1);
+        let wake: super::Wake = Arc::new(|| {});
         let first = Server::start(endpoint.clone(), wake.clone()).unwrap();
         let second = Server::start(endpoint.clone(), wake).unwrap();
         drop(first);
