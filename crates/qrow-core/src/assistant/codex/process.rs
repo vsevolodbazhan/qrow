@@ -398,7 +398,7 @@ mod windows_tests {
     fn stopping_a_run_kills_its_child_tree() {
         let mut command = Command::new("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command",
-            "$child = Start-Process -FilePath ($PSHOME + '\\powershell.exe') -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru; [Console]::Out.WriteLine($child.Id); Start-Sleep -Seconds 60"])
+            "$child = Start-Process -FilePath ($PSHOME + '\\powershell.exe') -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 600' -WindowStyle Hidden -PassThru; [Console]::Out.WriteLine($child.Id); Start-Sleep -Seconds 600"])
             .creation_flags(0x08000000 | 0x00000200)
             .stdout(Stdio::piped()).stderr(Stdio::null());
         let mut leader = LaunchChild::new(command.spawn().unwrap());
@@ -407,20 +407,35 @@ mod windows_tests {
             .read_line(&mut line)
             .unwrap();
         let descendant: u32 = line.trim().parse().unwrap();
-        kill_process_tree(leader.child_mut()).unwrap();
-        leader.child_mut().wait().unwrap();
-        let status = Command::new("powershell.exe")
+        // Windows can give the ID of a stopped process to a new one at once. Thus
+        // a second process opens the descendant before the stop, then waits for
+        // that same process. Its limit starts after the stop, because a busy
+        // computer can start `taskkill` slowly.
+        let mut watcher = Command::new("powershell.exe");
+        watcher
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 &format!(
-                    "if (Get-Process -Id {descendant} -ErrorAction SilentlyContinue) {{ exit 1 }}"
+                    "$process = Get-Process -Id {descendant} -ErrorAction Stop; [void]$process.Handle; [Console]::Out.WriteLine('ready'); [void][Console]::In.ReadLine(); if (-not $process.WaitForExit(15000)) {{ exit 1 }}; exit 0"
                 ),
             ])
             .creation_flags(0x08000000)
-            .status()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut watcher = LaunchChild::new(watcher.spawn().unwrap());
+        let mut ready = String::new();
+        std::io::BufReader::new(watcher.child_mut().stdout.take().unwrap())
+            .read_line(&mut ready)
             .unwrap();
+        assert_eq!(ready.trim(), "ready", "could not open the descendant");
+        assert!(leader.child_mut().try_wait().unwrap().is_none());
+        kill_process_tree(leader.child_mut()).unwrap();
+        leader.child_mut().wait().unwrap();
+        // The end of its input tells the watcher that the stop is complete.
+        drop(watcher.child_mut().stdin.take());
+        let status = watcher.child_mut().wait().unwrap();
         assert!(status.success(), "assistant descendant survived shutdown");
     }
 
