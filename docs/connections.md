@@ -107,6 +107,8 @@ The check applies to:
 - SQL that you run in a query tab.
 - Assistant queries, in **Ask before running** and in **Run automatically**.
   A blocked query does not ask for approval. The assistant receives the error.
+- Queries from [MCP clients](mcp.md#control-access), also when **Read-only** is
+  off.
 - Exports and **Copy as** that run the SQL again, also a retry of an export
   that started before you turned on **Read-only**.
 - The keep-alive query. **Save** rejects a keep-alive query that the check
