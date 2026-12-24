@@ -83,13 +83,17 @@ changing workspaces, or quitting ends the current sessions. A query in
 progress returns an error. Earlier result IDs no longer work. Clients can
 connect again on their next request when MCP is on.
 
-Each query uses a separate session with the connection's credentials. It
-cannot use a tab's transaction or change the editor. Qrow applies the
+MCP access is always read-only, also when **Read-only** is off in the settings
+of the connection. You cannot turn this off. Qrow applies the
 [assistant read-only checks](assistant.md) and the
-[read-only connection settings](connections.md#make-a-connection-read-only)
-to this session. Use a database account with read-only permissions. SQL
-checks cannot detect all functions with side effects. A query can still
-read sensitive data or use substantial server resources.
+[read-only connection rules](connections.md#make-a-connection-read-only) to
+each query.
+
+Each query uses a separate session with the connection's credentials. It
+cannot use a tab's transaction or change the editor. Use a database account
+with read-only permissions. SQL checks cannot detect all functions with side
+effects. A query can still read sensitive data or use substantial server
+resources.
 
 ## Review queries in Activity
 

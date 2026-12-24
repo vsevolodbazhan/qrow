@@ -1057,7 +1057,7 @@ impl Qrow {
         let mut page = SettingPage::new("MCP").resettable(false).group(general);
         let mut connections = SettingGroup::new().title("Connections")
             .description(if self.profiles.is_empty() { "Add a connection to share it." } else {
-                "Local clients can run read-only SQL and read results, notes, cached schemas and dbt metadata."
+                "Local clients can only read, even on connections that allow changes. They can run SQL and read results, notes, cached schemas and dbt metadata."
             });
         for profile in &self.profiles {
             let id = profile.id;
