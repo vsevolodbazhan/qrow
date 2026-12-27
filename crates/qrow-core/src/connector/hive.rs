@@ -409,7 +409,7 @@ fn query_failure(
             details,
         })
     } else {
-        QueryError(message).into()
+        QueryError::new(message).into()
     }
 }
 

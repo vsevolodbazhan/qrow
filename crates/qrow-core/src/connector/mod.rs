@@ -30,8 +30,31 @@ pub enum QueryState {
     Cancelled,
 }
 
-#[derive(Debug)]
-pub struct QueryError(pub String);
+/// An error of a statement that the server reported. The session still works.
+#[derive(Clone, Debug)]
+pub struct QueryError(pub String, Option<String>);
+
+impl QueryError {
+    pub fn new(message: String) -> Self {
+        Self(message, None)
+    }
+
+    /// Adds what the server says about the place and the cause of the error.
+    /// `Display` omits it.
+    pub fn with_help(mut self, help: Option<String>) -> Self {
+        self.1 = help;
+        self
+    }
+
+    /// The message and the help.
+    pub fn full(&self) -> String {
+        match &self.1 {
+            Some(help) => format!("{}\n{help}", self.0),
+            None => self.0.clone(),
+        }
+    }
+}
+
 impl std::fmt::Display for QueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)

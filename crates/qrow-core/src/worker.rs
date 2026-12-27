@@ -115,6 +115,9 @@ pub enum Event {
         disconnected: bool,
         /// The connection needs a new browser sign-in.
         sign_in_required: bool,
+        /// What the server said about the statement, or `None` for an error
+        /// of the connection, the sign-in, or Qrow.
+        statement_error: Option<String>,
     },
     CancelError(String),
     Disconnected,
@@ -337,6 +340,10 @@ impl Worker {
                         .execution
                         .as_ref()
                         .is_some_and(|execution| execution.execution_completed);
+                    let statement_error = error
+                        .downcast_ref::<QueryError>()
+                        .filter(|_| runner.session.is_some())
+                        .map(QueryError::full);
                     let mut disconnected =
                         error.downcast_ref::<QueryError>().is_none() || runner.session.is_none();
                     if !disconnected
@@ -371,6 +378,7 @@ impl Worker {
                         message,
                         disconnected,
                         sign_in_required,
+                        statement_error,
                     });
                 }
                 idle_started = Instant::now();
@@ -891,6 +899,7 @@ impl Runner {
                 message,
                 disconnected: false,
                 sign_in_required: false,
+                statement_error: None,
             });
             return Ok(());
         }

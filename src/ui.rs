@@ -2744,6 +2744,7 @@ impl Qrow {
                 message: _,
                 disconnected,
                 sign_in_required,
+                statement_error: _,
             } => {
                 tab.busy = false;
                 tab.cancelling = false;

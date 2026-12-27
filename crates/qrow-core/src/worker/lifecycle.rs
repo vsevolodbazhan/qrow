@@ -81,6 +81,7 @@ impl Runner {
                 message,
                 disconnected: true,
                 sign_in_required: false,
+                statement_error: None,
             });
         } else {
             let mut event = LogEvent::new(

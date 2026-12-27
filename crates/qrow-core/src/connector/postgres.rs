@@ -131,7 +131,7 @@ impl Cancel {
 
     fn check(&self) -> Result<()> {
         if self.requested.load(Ordering::SeqCst) {
-            return Err(QueryError("57014: Query cancelled".into()).into());
+            return Err(QueryError::new("57014: Query cancelled".into()).into());
         }
         Ok(())
     }
@@ -208,15 +208,30 @@ struct PostgresSession {
 
 fn query_error(error: tokio_postgres::Error) -> anyhow::Error {
     if let Some(database) = error.as_db_error() {
-        QueryError(format!(
+        QueryError::new(format!(
             "{}: {}",
             database.code().code(),
             database.message()
         ))
+        .with_help(error_help(database))
         .into()
     } else {
         error.into()
     }
+}
+
+/// The position and the hint of an error, for example the column that the
+/// server suggests in place of an unknown one.
+fn error_help(error: &tokio_postgres::error::DbError) -> Option<String> {
+    let position = match error.position() {
+        Some(tokio_postgres::error::ErrorPosition::Original(at)) => {
+            Some(format!("At character {at} of the SQL."))
+        }
+        _ => None,
+    };
+    let hint = error.hint().map(|hint| format!("Hint: {hint}"));
+    let help: Vec<_> = position.into_iter().chain(hint).collect();
+    (!help.is_empty()).then(|| help.join("\n"))
 }
 
 async fn connect_addresses(
