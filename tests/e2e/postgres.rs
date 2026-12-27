@@ -871,6 +871,6 @@ fn mcp_enforces_read_only_on_a_writable_postgres_profile(cx: &mut TestAppContext
     let result = client
         .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
         .unwrap();
-    assert_eq!(result["rows"], json!([["true", "1"]]));
+    assert_eq!(result["rows"], json!([["t", "1"]]));
     assert!(!app.saved().profiles[0].read_only);
 }
