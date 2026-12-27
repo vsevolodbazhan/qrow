@@ -1831,18 +1831,14 @@ impl Qrow {
 
     /// External clients can only use the local cache. In particular, a miss
     /// must not start a live refresh through another shared catalog member.
-    pub(super) fn mcp_metadata(
-        &mut self,
-        name: &str,
-        mut args: Value,
-    ) -> Result<Value, &'static str> {
+    pub(super) fn mcp_metadata(&mut self, name: &str, mut args: Value) -> crate::mcp::Reply {
         args["version"] = json!(TOOL_SCHEMA_VERSION);
         if name.starts_with("dbt-") {
             let result = self
                 .tool_dbt(name, args)
                 .map_err(|_| "Check the model and attached dbt project in Qrow.")?;
             if !result.success {
-                return Err("The dbt response is too large.");
+                return Err("The dbt response is too large.".into());
             }
             return Ok(result.content);
         }
@@ -1866,7 +1862,7 @@ impl Qrow {
         };
         let CatalogRead::Ready(mut value) = read_catalog(&request, &reader, None, 0, |_| false)
         else {
-            return Err("Not cached. Refresh the catalog in Qrow.");
+            return Err("Not cached. Refresh the catalog in Qrow.".into());
         };
         if matches!(request, CatalogRequest::Relation(_)) {
             self.add_dbt(id, &mut value);

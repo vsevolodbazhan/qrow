@@ -2,7 +2,7 @@
 use super::{Client, Reply, clients};
 use crate::assistant::broker::MAX_TOOL_OUTPUT_BYTES;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
 const INSTRUCTIONS: &str = "\
 Qrow provides read-only access to connections explicitly enabled in the active Qrow workspace. \
@@ -128,13 +128,13 @@ pub(super) fn reply(id: Value, result: Reply) -> Value {
         if text.len() <= MAX_TOOL_OUTPUT_BYTES {
             Ok(text)
         } else {
-            Err("Response too large. Narrow the request.")
+            Err("Response too large. Narrow the request.".into())
         }
     });
     let failed = text.is_err();
     success(
         id,
-        json!({"content":[{"type":"text","text":text.unwrap_or_else(String::from)}],"isError":failed}),
+        json!({"content":[{"type":"text","text":text.unwrap_or_else(Cow::into_owned)}],"isError":failed}),
     )
 }
 

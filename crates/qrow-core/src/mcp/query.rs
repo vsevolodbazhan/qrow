@@ -1,5 +1,5 @@
 //! One short-lived session per query. Never borrow a tab's transaction or cursor.
-use super::Reply;
+use super::{Error, Reply};
 use crate::{
     assistant::broker::{MAX_TOOL_ROWS, bound_rows_after},
     model::{Column, Profile, Row},
@@ -16,19 +16,29 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) const RETENTION: Duration = Duration::from_secs(300);
 pub(super) const SIGN_IN_REQUIRED: &str = "Sign in to this connection in Qrow first.";
 
-pub(super) fn prepare(mut profile: Profile, sql: &str) -> Result<Profile, &'static str> {
-    if sql.len() > MAX_SQL
-        || sql.contains('\0')
-        || sql::statement_ranges_for(sql, profile.database_type).len() != 1
-        || sql::read_only::check_auto_run(sql, profile.database_type).is_err()
-    {
-        return Err("Use one read-only SQL statement of at most 64 KiB.");
+/// The profile of a read-only session for `sql`, or why Qrow blocks the query.
+pub(super) fn prepare(mut profile: Profile, sql: &str) -> Result<Profile, Error> {
+    if sql.len() > MAX_SQL {
+        return Err("The SQL is longer than 64 KiB. Shorten it.".into());
     }
+    if sql.contains('\0') {
+        return Err("The SQL contains a NUL character. Remove it.".into());
+    }
+    match sql::statement_ranges_for(sql, profile.database_type).len() {
+        1 => {}
+        0 => return Err("The SQL has no statement. Send one read-only statement.".into()),
+        _ => return Err("Send one statement in each run_query call.".into()),
+    }
+    // The session is read-only, which also makes Postgres use standard strings.
     profile.read_only = true;
     profile.lifecycle.keep_alive_seconds = 0;
-    if profile.read_only_parameter().is_some() || profile.check_read_only(sql).is_err() {
-        return Err("This connection or statement is incompatible with read-only access.");
+    if let Some(name) = profile.read_only_parameter() {
+        return Err(format!(
+            "The session parameter {name} of this connection prevents read-only access. Ask the user to remove it in Connection Settings."
+        )
+        .into());
     }
+    sql::read_only::check_new_session(sql, profile.database_type)?;
     Ok(profile)
 }
 
@@ -65,13 +75,13 @@ impl Preview {
         self.truncated
     }
 
-    pub(super) fn accept(&mut self, event: Event) -> Result<bool, &'static str> {
+    pub(super) fn accept(&mut self, event: Event) -> Result<bool, Error> {
         match event {
             Event::Columns(columns) => {
                 if columns.len() > 1024
                     || serde_json::to_vec(&columns).map_or(true, |v| v.len() > 32 * 1024)
                 {
-                    return Err("Too many columns. Select fewer columns.");
+                    return Err("Too many columns. Select fewer columns.".into());
                 }
                 self.columns = columns;
             }
@@ -100,12 +110,12 @@ impl Preview {
             Event::Error {
                 sign_in_required: true,
                 ..
-            } => return Err(SIGN_IN_REQUIRED),
+            } => return Err(SIGN_IN_REQUIRED.into()),
             // Server and authentication errors can contain secrets.
             Event::Error { .. } | Event::Disconnected => {
-                return Err("Query failed. Check the connection and SQL in Qrow.");
+                return Err("Query failed. Check the connection and SQL in Qrow.".into());
             }
-            Event::Cancelled => return Err("Query cancelled."),
+            Event::Cancelled => return Err("Query cancelled.".into()),
             _ => {}
         }
         Ok(false)
@@ -113,7 +123,7 @@ impl Preview {
 
     pub(super) fn page(&self, offset: usize) -> Reply {
         if offset > self.rows.len() {
-            return Err("Invalid result offset.");
+            return Err("Invalid result offset.".into());
         }
         let mut value = json!({
             "result_id":self.id, "columns":self.columns, "truncated":self.truncated,
@@ -164,6 +174,34 @@ mod tests {
             );
             assert!(!profile.read_only);
         }
+    }
+
+    #[test]
+    fn a_blocked_query_gets_its_own_reason() {
+        let mut profile = Profile {
+            database_type: DatabaseType::Postgres,
+            ..Profile::default()
+        };
+        let long = format!("SELECT '{}'", "x".repeat(super::MAX_SQL));
+        for (sql, reason) in [
+            (long.as_str(), "longer than 64 KiB"),
+            ("SELECT '\0'", "NUL character"),
+            ("-- comment", "no statement"),
+            ("SELECT 1; SELECT 2", "one statement in each"),
+            ("DELETE FROM x", "DELETE only reads data"),
+        ] {
+            let error = prepare(profile.clone(), sql).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("Turn off"), "{error}");
+        }
+        for sql in ["SELECT 1 AS copy", r"SELECT 'a_b' LIKE 'a\_b'"] {
+            prepare(profile.clone(), sql).unwrap();
+        }
+        profile
+            .parameters
+            .insert("standard_conforming_strings".into(), "off".into());
+        let error = prepare(profile, "SELECT 1").unwrap_err();
+        assert!(error.contains("standard_conforming_strings"), "{error}");
     }
 
     #[test]

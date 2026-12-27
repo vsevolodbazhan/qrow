@@ -24,6 +24,7 @@ use query::Preview;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,7 +36,8 @@ use uuid::Uuid;
 
 /// The result of a tool call. Clients read the error text, so it must not
 /// contain secrets, server messages, or local paths.
-pub type Reply = Result<Value, &'static str>;
+pub type Reply = Result<Value, Error>;
+pub type Error = Cow<'static, str>;
 /// Asks the host to call [`Service::tick`] soon. Any thread can call it.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 const MAX_RUNNING: usize = 4;
@@ -132,12 +134,12 @@ struct WaitingSignIn {
 }
 
 impl Running {
-    fn poll(&mut self) -> Option<Result<(), &'static str>> {
+    fn poll(&mut self) -> Option<Result<(), Error>> {
         if !self.job.client.connected() {
-            return Some(Err("Client disconnected."));
+            return Some(Err("Client disconnected.".into()));
         }
         if self.job.deadline() <= Instant::now() {
-            return Some(Err("Query timed out."));
+            return Some(Err("Query timed out.".into()));
         }
         for event in self.worker.events.try_iter() {
             // Once connected, SQL may have reached the server. Never replay it.
@@ -152,7 +154,7 @@ impl Running {
         }
         self.worker
             .is_finished()
-            .then_some(Err("Query worker stopped."))
+            .then_some(Err("Query worker stopped.".into()))
     }
 }
 
@@ -521,10 +523,10 @@ impl Service {
         {
             let record = query.job.record(Severity::Info, CANCELLED);
             self.record(&record, host);
-            query
-                .job
-                .client
-                .send(protocol::reply(query.job.request, Err("Access revoked.")));
+            query.job.client.send(protocol::reply(
+                query.job.request,
+                Err("Access revoked.".into()),
+            ));
             self.retire(query.worker);
         }
         for wait in self
@@ -534,9 +536,10 @@ impl Service {
         {
             let record = wait.job.record(Severity::Info, CANCELLED);
             self.record(&record, host);
-            wait.job
-                .client
-                .send(protocol::reply(wait.job.request, Err("Access revoked.")));
+            wait.job.client.send(protocol::reply(
+                wait.job.request,
+                Err("Access revoked.".into()),
+            ));
         }
         host.changed();
     }
@@ -561,17 +564,17 @@ impl Service {
         let waiting: Vec<_> = self.waiting.extract_if(.., |w| w.sign_in == id).collect();
         for wait in waiting {
             let job = wait.job;
-            let result = match ended {
-                _ if !job.client.connected() => Err("Client disconnected."),
-                _ if job.deadline() <= Instant::now() => Err("Sign-in timed out."),
-                _ if !self.allowed.contains(&job.connection) => Err("Access revoked."),
-                Err(Some(_)) => Err("Sign-in failed. Check the Sign-ins sidebar in Qrow."),
-                Err(None) => Err("Sign-in cancelled."),
+            let result: Result<Profile, Error> = match ended {
+                _ if !job.client.connected() => Err("Client disconnected.".into()),
+                _ if job.deadline() <= Instant::now() => Err("Sign-in timed out.".into()),
+                _ if !self.allowed.contains(&job.connection) => Err("Access revoked.".into()),
+                Err(Some(_)) => Err("Sign-in failed. Check the Sign-ins sidebar in Qrow.".into()),
+                Err(None) => Err("Sign-in cancelled.".into()),
                 Ok(()) => host
                     .profiles()
                     .iter()
                     .find(|p| p.id == job.connection && p.authentication.sign_in() == Some(id))
-                    .ok_or("Connection not available.")
+                    .ok_or_else(|| "Connection not available.".into())
                     .and_then(|p| query::prepare(p.clone(), &job.sql)),
             };
             match result {
@@ -582,7 +585,7 @@ impl Service {
                     } else {
                         Severity::Error
                     };
-                    self.record(&job.record(severity, message), host);
+                    self.record(&job.record(severity, &message), host);
                     job.client.send(protocol::reply(job.request, Err(message)));
                 }
             }
@@ -684,7 +687,7 @@ impl Service {
                 self.record(&wait.job.record(Severity::Error, message), host);
                 wait.job
                     .client
-                    .send(protocol::reply(wait.job.request, Err(message)));
+                    .send(protocol::reply(wait.job.request, Err(message.into())));
                 host.changed();
                 continue;
             }
@@ -696,7 +699,7 @@ impl Service {
                 continue;
             };
             let connection = query.job.connection;
-            if outcome == Err(query::SIGN_IN_REQUIRED)
+            if matches!(&outcome, Err(error) if error == query::SIGN_IN_REQUIRED)
                 && query.can_retry_sign_in
                 && query.job.client.connected()
                 && self.allowed.contains(&connection)
@@ -756,7 +759,7 @@ impl Service {
         name: &str,
         args: Value,
         host: &mut dyn Host,
-    ) -> Result<Option<Value>, &'static str> {
+    ) -> Result<Option<Value>, Error> {
         const INVALID: &str = "Invalid tool arguments.";
         if name == "list_connections" {
             let list: List = serde_json::from_value(args).map_err(|_| INVALID)?;
@@ -801,7 +804,7 @@ impl Service {
                     self.record(&record, host);
                 })?;
                 if self.active_count() >= MAX_RUNNING {
-                    return Err("Too many active queries. Try again later.");
+                    return Err("Too many active queries. Try again later.".into());
                 }
                 let job = Submission {
                     id: Uuid::new_v4(),
@@ -851,7 +854,7 @@ impl Service {
                     || args["columns"].as_array().is_some_and(|v| v.len() > 50)
                     || args.to_string().len() > 8192
                 {
-                    return Err(INVALID);
+                    return Err(INVALID.into());
                 }
                 host.metadata(source, args).map(|mut value| {
                     redact_errors(&mut value);
@@ -1306,7 +1309,7 @@ mod tests {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap();
             if let Some(result) = query.poll() {
-                assert_eq!(result, Err("Query worker stopped."));
+                assert_eq!(result, Err("Query worker stopped.".into()));
                 break;
             }
         }
