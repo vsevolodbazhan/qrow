@@ -124,13 +124,12 @@ fn statement_error(message: &str) -> String {
     while let Some(scheme) = rest.find("://") {
         let (before, url) = rest.split_at(scheme + 3);
         text.push_str(before);
-        let end = url
-            .find(|c: char| c.is_whitespace() || "\"'`<>()[]{},".contains(c))
-            .unwrap_or(url.len());
+        // Credentials can contain any other character, so the whole word is
+        // the URL. This can also remove a quote or a bracket after it.
+        let end = url.find(char::is_whitespace).unwrap_or(url.len());
         let (url, after) = url.split_at(end);
-        let path = url.find(['?', ';', '#']).unwrap_or(url.len());
-        let host = url[..path].rfind('@').map_or(0, |at| at + 1);
-        text.push_str(&url[host..path]);
+        let url = &url[url.rfind('@').map_or(0, |at| at + 1)..];
+        text.push_str(&url[..url.find(['?', ';', '#']).unwrap_or(url.len())]);
         rest = after;
     }
     text.push_str(rest);
@@ -327,7 +326,11 @@ mod tests {
             ),
             (
                 "Cannot read jdbc:x://u:p@db:1/a;password=p, s3://b/k?sig=p#p and 'https://h/x?t=p'.",
-                "Query failed: Cannot read jdbc:x://db:1/a, s3://b/k and 'https://h/x'.",
+                "Query failed: Cannot read jdbc:x://db:1/a s3://b/k and 'https://h/x",
+            ),
+            (
+                "Cannot read https://[2001:db8::1]/data?token=p or postgresql://u:p,p'p@db/data",
+                "Query failed: Cannot read https://[2001:db8::1]/data or postgresql://db/data",
             ),
         ] {
             assert_eq!(super::statement_error(message), expected);
