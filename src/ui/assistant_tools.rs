@@ -15,6 +15,7 @@ use crate::assistant::{
     service::Command as AssistantCommand,
     transcripts::StoredToolDetail,
 };
+use crate::mcp::{Metadata, StartedRefresh};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::ops::Range;
@@ -368,13 +369,8 @@ pub(in crate::ui) struct PendingCatalogCall {
     deadline: Instant,
     /// The refresh that this call started. Missing data waits for another
     /// idle report, but available data can be returned before it.
-    refreshed: Option<StartedCatalogRefresh>,
+    refreshed: Option<StartedRefresh>,
     connection: Uuid,
-}
-
-struct StartedCatalogRefresh {
-    idle_reports: u64,
-    scope: crate::catalog::Scope,
 }
 
 /// A cached result or the reason that a catalog call cannot answer yet.
@@ -389,7 +385,7 @@ enum CatalogRead {
 fn read_catalog(
     request: &CatalogRequest,
     reader: &catalog::Reader<'_>,
-    refreshed: Option<&StartedCatalogRefresh>,
+    refreshed: Option<&StartedRefresh>,
     idle_reports: u64,
     reads: impl FnOnce(&crate::catalog::Scope) -> bool,
 ) -> CatalogRead {
@@ -465,6 +461,35 @@ fn failure(code: &str, message: impl Into<String>) -> ToolResult {
         content: json!({"version": TOOL_SCHEMA_VERSION,
         "error": {"code": code, "message": message.into()}}),
     }
+}
+
+fn error_message(result: &ToolResult) -> String {
+    result.content["error"]["message"]
+        .as_str()
+        .unwrap_or("The tool failed.")
+        .to_owned()
+}
+
+/// Whether a dbt tool can answer soon, after Qrow reads the manifest.
+fn manifest_is_loading(error: &ToolResult) -> bool {
+    matches!(
+        error.content["error"]["code"].as_str(),
+        Some("manifest_loading" | "manifest_changed")
+    )
+}
+
+/// The reply of a dbt tool for an MCP client. Errors of the manifest file can
+/// contain local paths.
+fn mcp_dbt_reply(result: ToolResult) -> crate::mcp::Reply {
+    if result.success {
+        return Ok(result.content);
+    }
+    Err(match result.content["error"]["code"].as_str() {
+        Some("manifest_unavailable" | "manifest_unreadable") => {
+            "Qrow cannot read the dbt manifest. Ask the user to check the dbt project in Connection Settings.".into()
+        }
+        _ => error_message(&result).into(),
+    })
 }
 
 fn success(value: Value) -> ToolResult {
@@ -1812,7 +1837,7 @@ impl Qrow {
                     .and_then(Value::as_str)
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .unwrap_or_default();
-                let refreshed = refreshed.map(|scope| StartedCatalogRefresh {
+                let refreshed = refreshed.map(|scope| StartedRefresh {
                     idle_reports: self.catalog.idle_reports(connection),
                     scope,
                 });
@@ -1829,45 +1854,112 @@ impl Qrow {
         }
     }
 
-    /// External clients can only use the local cache. In particular, a miss
-    /// must not start a live refresh through another shared catalog member.
-    pub(super) fn mcp_metadata(&mut self, name: &str, mut args: Value) -> crate::mcp::Reply {
+    /// Answers a metadata tool of an MCP client. Data that the cache does not
+    /// have is read with the connection of the call, never through another
+    /// member of a shared catalog.
+    pub(super) fn mcp_metadata(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        started: Option<&StartedRefresh>,
+        cx: &mut Context<Self>,
+    ) -> Metadata {
+        let mut args = arguments.clone();
         args["version"] = json!(TOOL_SCHEMA_VERSION);
-        if name.starts_with("dbt-") {
-            let result = self
-                .tool_dbt(name, args)
-                .map_err(|_| "Check the model and attached dbt project in Qrow.")?;
-            if !result.success {
-                return Err("The dbt response is too large.".into());
-            }
-            return Ok(result.content);
+        if name == "dbt-read-sql" {
+            return match self.dbt_sql_reader(&args) {
+                Ok(read) => {
+                    let (reply, receiver) = std::sync::mpsc::channel();
+                    let wake = self.wake.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = reply.send(mcp_dbt_reply(read()));
+                            let _ = wake.try_send(());
+                        })
+                        .detach();
+                    Metadata::Background(receiver)
+                }
+                Err(error) if manifest_is_loading(&error) => Metadata::Wait(None),
+                Err(error) => Metadata::Done(mcp_dbt_reply(error)),
+            };
         }
-        let request = CatalogRequest::parse(name, args).map_err(|_| "Invalid catalog request.")?;
+        if name.starts_with("dbt-") {
+            return match self.tool_dbt(name, args) {
+                Err(error) if manifest_is_loading(&error) => Metadata::Wait(None),
+                Ok(result) | Err(result) => Metadata::Done(mcp_dbt_reply(result)),
+            };
+        }
+        let request = match CatalogRequest::parse(name, args) {
+            Ok(request) => request,
+            Err(error) => return Metadata::Done(Err(error_message(&error).into())),
+        };
         let id = request.connection_id();
-        let profile = self
+        let Some(profile) = self
             .profiles
             .iter()
-            .find(|p| p.id == id && p.catalog.browses())
-            .ok_or("Schema browsing is off.")?;
+            .find(|profile| profile.id == id && profile.catalog.browses())
+        else {
+            return Metadata::Done(Err("Schema browsing is off for this connection. Query its system catalog with run_query.".into()));
+        };
         let settings = crate::model::effective_catalog(profile, &self.shared_catalogs);
+        let needs_sign_in = !self.catalog_warm(id)
+            && match profile.authentication {
+                Authentication::Password => false,
+                Authentication::Oidc { sign_in } => {
+                    self.sign_in_changing(sign_in) || self.sign_in_needs_browser(sign_in)
+                }
+                Authentication::TrinoExternal => {
+                    self.external_auth.status(id) != crate::external_auth::Status::SignedIn
+                }
+            };
         self.ensure_catalog(id);
+        // The worker loads the cache by itself, soon after it starts.
+        let Some(catalog) = self.catalog.catalog(id) else {
+            return Metadata::Wait(None);
+        };
         let reader = catalog::Reader {
-            catalog: self
-                .catalog
-                .catalog(id)
-                .ok_or("Loading the catalog. Retry shortly.")?,
+            catalog,
             member: id,
             settings: &settings,
             now: crate::catalog::now(),
         };
-        let CatalogRead::Ready(mut value) = read_catalog(&request, &reader, None, 0, |_| false)
-        else {
-            return Err("Not cached. Refresh the catalog in Qrow.".into());
+        let missing = match read_catalog(
+            &request,
+            &reader,
+            started,
+            self.catalog.idle_reports(id),
+            |scope| self.catalog.reads(id, scope),
+        ) {
+            CatalogRead::Ready(mut value) => {
+                if matches!(request, CatalogRequest::Relation(_)) {
+                    self.add_dbt(id, &mut value);
+                }
+                return Metadata::Done(Ok(value));
+            }
+            CatalogRead::Wait => return Metadata::Wait(None),
+            // The cause can contain details of the connection or the sign-in.
+            CatalogRead::Failed(_) => {
+                return Metadata::Done(Err("Qrow could not read this from the database. Query the system catalog with run_query, or ask the user to check the connection in Qrow.".into()));
+            }
+            CatalogRead::Missing(missing) => missing,
         };
-        if matches!(request, CatalogRequest::Relation(_)) {
-            self.add_dbt(id, &mut value);
+        // The first refresh can show that more is missing, for example the
+        // columns of a table after the list of schemas. Do not repeat one.
+        let Some(scope) = missing
+            .scope()
+            .filter(|scope| started.is_none_or(|started| started.scope != *scope))
+        else {
+            return Metadata::Done(Err(missing.error().1.into()));
+        };
+        if needs_sign_in {
+            return Metadata::Done(Err("Qrow has not read this yet, and the connection needs a browser sign-in. Run a query on the connection first, then call this tool again.".into()));
         }
-        Ok(value)
+        let idle_reports = self.catalog.idle_reports(id);
+        self.refresh_catalog(id, scope.clone(), cx);
+        Metadata::Wait(Some(StartedRefresh {
+            idle_reports,
+            scope,
+        }))
     }
 
     /// Answer a catalog tool call from the cache. A call for data that the
@@ -1876,7 +1968,7 @@ impl Qrow {
     fn catalog_step(
         &mut self,
         call: &ToolCall,
-        refreshed: Option<&StartedCatalogRefresh>,
+        refreshed: Option<&StartedRefresh>,
         cx: &mut Context<Self>,
     ) -> CatalogStep {
         let request = match CatalogRequest::parse(&call.name, call.arguments.clone()) {
@@ -2007,35 +2099,29 @@ impl Qrow {
         }
     }
 
-    /// Read the SQL of a model in the background, and answer the call when
-    /// the read ends.
-    fn tool_dbt_sql(&self, call: &ToolCall, cx: &mut Context<Self>) -> Option<ToolResult> {
+    /// Prepare to read the SQL of a model from the manifest. The returned
+    /// function reads the file, so it belongs in the background.
+    fn dbt_sql_reader(
+        &self,
+        arguments: &Value,
+    ) -> Result<impl FnOnce() -> ToolResult + Send + 'static, ToolResult> {
         use crate::assistant::dbt;
-        let prepared = (|| {
-            let input: DbtSqlInput = parse(call.arguments.clone())?;
-            version(input.version)?;
-            let (profile, state) = self.dbt_target(&call.arguments)?;
-            // The positions of the SQL in the file are wrong after a change,
-            // and the model can be new. A refresh makes them right.
-            if !state.is_current() {
-                self.dbt.refresh_path(&state.path);
-                return Err(failure(
-                    "manifest_changed",
-                    "The dbt manifest changed after Qrow read it. Qrow reads it again now; try again in a few seconds.",
-                ));
-            }
-            Ok((
-                input,
-                profile.id,
-                profile.dbt.clone().unwrap(),
-                state.clone(),
-            ))
-        })();
-        let (input, connection, project, state) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return Some(error),
-        };
-        let task = cx.background_executor().spawn(async move {
+        let input: DbtSqlInput = parse(arguments.clone())?;
+        version(input.version)?;
+        let (profile, state) = self.dbt_target(arguments)?;
+        // The positions of the SQL in the file are wrong after a change,
+        // and the model can be new. A refresh makes them right.
+        if !state.is_current() {
+            self.dbt.refresh_path(&state.path);
+            return Err(failure(
+                "manifest_changed",
+                "The dbt manifest changed after Qrow read it. Qrow reads it again now; try again in a few seconds.",
+            ));
+        }
+        let connection = profile.id;
+        let project = profile.dbt.clone().unwrap();
+        let state = state.clone();
+        Ok(move || {
             let index = state.index.as_ref().expect("a target has an index");
             let project = dbt::Project::new(index, &project, state.refreshed, false);
             let fail = |error: dbt::Failure| failure(error.code, error.message);
@@ -2065,7 +2151,17 @@ impl Qrow {
                 Ok(success(value))
             })();
             result.unwrap_or_else(|error| error)
-        });
+        })
+    }
+
+    /// Read the SQL of a model in the background, and answer the call when
+    /// the read ends.
+    fn tool_dbt_sql(&self, call: &ToolCall, cx: &mut Context<Self>) -> Option<ToolResult> {
+        let read = match self.dbt_sql_reader(&call.arguments) {
+            Ok(read) => read,
+            Err(error) => return Some(error),
+        };
+        let task = cx.background_executor().spawn(async move { read() });
         let call = call.clone();
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2173,7 +2269,7 @@ impl Qrow {
                     CatalogStep::Done(result) => result,
                     CatalogStep::Wait { refreshed } if Instant::now() < pending.deadline => {
                         if let Some(scope) = refreshed {
-                            pending.refreshed = Some(StartedCatalogRefresh {
+                            pending.refreshed = Some(StartedRefresh {
                                 idle_reports: self.catalog.idle_reports(pending.connection),
                                 scope,
                             });
@@ -2485,9 +2581,7 @@ mod tests {
 
     #[test]
     fn a_catalog_call_returns_available_schemas_before_its_refresh_is_idle() {
-        use super::{
-            CatalogRead, CatalogRequest, SchemasInput, StartedCatalogRefresh, read_catalog,
-        };
+        use super::{CatalogRead, CatalogRequest, SchemasInput, StartedRefresh, read_catalog};
         use crate::{
             assistant::catalog::Reader,
             catalog::{Catalog, Scope},
@@ -2508,7 +2602,7 @@ mod tests {
             offset: 0,
             limit: None,
         });
-        let refresh = StartedCatalogRefresh {
+        let refresh = StartedRefresh {
             idle_reports: 5,
             scope: Scope::Connection,
         };
@@ -2522,9 +2616,7 @@ mod tests {
 
     #[test]
     fn a_catalog_call_keeps_waiting_before_its_refresh_start_is_observed() {
-        use super::{
-            CatalogRead, CatalogRequest, SchemasInput, StartedCatalogRefresh, read_catalog,
-        };
+        use super::{CatalogRead, CatalogRequest, SchemasInput, StartedRefresh, read_catalog};
         use crate::{
             assistant::catalog::Reader,
             catalog::{Catalog, Scope},
@@ -2544,7 +2636,7 @@ mod tests {
             offset: 0,
             limit: None,
         });
-        let refresh = StartedCatalogRefresh {
+        let refresh = StartedRefresh {
             idle_reports: 5,
             scope: Scope::Connection,
         };
@@ -2560,9 +2652,7 @@ mod tests {
 
     #[test]
     fn a_catalog_call_reports_its_original_refresh_scope_error_for_missing_columns() {
-        use super::{
-            CatalogRead, CatalogRequest, DescribeInput, StartedCatalogRefresh, read_catalog,
-        };
+        use super::{CatalogRead, CatalogRequest, DescribeInput, StartedRefresh, read_catalog};
         use crate::{
             assistant::catalog::Reader,
             catalog::{Catalog, RelationEntry, RelationKind, Scope},
@@ -2595,7 +2685,7 @@ mod tests {
                 schema: "sales".into(),
                 relation: "orders".into(),
             });
-            let refresh = StartedCatalogRefresh {
+            let refresh = StartedRefresh {
                 idle_reports: 5,
                 scope,
             };

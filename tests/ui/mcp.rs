@@ -58,7 +58,7 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     let mut client = Client::enable(&app, cx, id);
     let tools = client.request(&app, cx, "tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     assert!(tools.iter().all(|t| {
         t["inputSchema"]["additionalProperties"] == false
             && t["annotations"]["readOnlyHint"] == true
@@ -909,4 +909,80 @@ fn a_client_started_before_mcp_connects_when_mcp_turns_on(cx: &mut TestAppContex
         .tool(&app, cx, "list_connections", json!({}))
         .unwrap();
     assert_eq!(listed["connections"][0]["connection_id"], json!(id));
+}
+
+#[gpui_kit::test]
+fn a_catalog_call_reads_missing_data_but_never_opens_the_browser(cx: &mut TestAppContext) {
+    use crate::support::{SignIns, offline_profile, trino_protocol::trust};
+    use qrow::model::{Authentication, DatabaseType};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let unreachable = Profile {
+        host: "127.0.0.1".into(),
+        port: std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(),
+        ..offline_profile("Unreachable")
+    };
+    let external = Profile {
+        database_type: DatabaseType::Trino,
+        tls: true,
+        authentication: Authentication::TrinoExternal,
+        ..offline_profile("External")
+    };
+    let (id, external_id) = (unreachable.id, external.id);
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(id, "synthetic-password").unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let count = opens.clone();
+    let app = TestApp::launch_with_sign_ins(
+        cx,
+        Workspace {
+            profiles: vec![unreachable, external],
+            ..Workspace::default()
+        },
+        credentials,
+        SignIns::new(
+            trust(),
+            Some(Arc::new(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+        ),
+    );
+    enable_access(&app, cx, id);
+    app.dispatch(cx, OpenSettings);
+    app.wait_for(cx, "settings-content");
+    app.settings_page(cx, "MCP");
+    app.click(cx, format!("mcp-{external_id}"));
+    app.press(cx, "escape");
+    app.wait_gone(cx, "settings-content");
+    let mut client = Client::connect(&app, cx);
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "catalog_list_schemas",
+            json!({"connection_id":id}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "Qrow could not read this from the database. Query the system catalog with run_query, or ask the user to check the connection in Qrow."
+    );
+    assert_eq!(app.credentials.reads(), 1);
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "catalog_list_schemas",
+            json!({"connection_id":external_id}),
+        )
+        .unwrap_err();
+    assert!(error.contains("needs a browser sign-in"), "{error}");
+    assert_eq!(opens.load(Ordering::SeqCst), 0);
 }
