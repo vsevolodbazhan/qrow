@@ -204,6 +204,8 @@ struct DescribeInput {
     connection_id: Uuid,
     schema: String,
     relation: String,
+    #[serde(default)]
+    columns: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -409,7 +411,9 @@ fn read_catalog(
             input.offset,
             input.limit.unwrap_or(catalog::DEFAULT_PAGE),
         ),
-        CatalogRequest::Relation(input) => reader.relation(&input.schema, &input.relation),
+        CatalogRequest::Relation(input) => {
+            reader.relation(&input.schema, &input.relation, &input.columns)
+        }
     };
     let missing = match result {
         Ok(value) => return CatalogRead::Ready(value),
@@ -2684,6 +2688,7 @@ mod tests {
                 connection_id: profile.id,
                 schema: "sales".into(),
                 relation: "orders".into(),
+                columns: Vec::new(),
             });
             let refresh = StartedRefresh {
                 idle_reports: 5,

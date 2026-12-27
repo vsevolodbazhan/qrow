@@ -53,7 +53,7 @@ pub(super) const METADATA: &[(&str, &str)] = &[
     ),
     (
         "catalog-describe-relation",
-        "Read a table or view, its columns, comments and matching dbt model. Qrow reads missing columns from the database first.",
+        "Read a table or view, its columns, comments and matching dbt model. Supply columns as a list of glob patterns when columns_truncated is true. Qrow reads missing columns from the database first.",
     ),
     (
         "dbt-search-models",

@@ -14,6 +14,9 @@ fn launch_with_preset(
     sql: &str,
     preset: qrow::model::transfer::TransferPreset,
 ) -> TestApp {
+    launch_edited(cx, sql, |profile| profile.transfer.preset = preset)
+}
+fn launch_edited(cx: &mut TestAppContext, sql: &str, edit: impl FnOnce(&mut Profile)) -> TestApp {
     let fixture = std::env::var("QROW_TRINO_FIXTURE").expect("Run with ./qtest run trino");
     assert!(fixture.starts_with("qrow-e2e-trino-"));
     let mut profile = Profile {
@@ -27,7 +30,7 @@ fn launch_with_preset(
         tls: true,
         ..Profile::default()
     };
-    profile.transfer.preset = preset;
+    edit(&mut profile);
     let credentials = MemoryCredentials::default();
     credentials
         .set_password(profile.id, "qrow-test-password")
@@ -736,7 +739,9 @@ fn selected_statements_run_sequentially_on_the_same_trino_session(cx: &mut TestA
 fn mcp_uses_the_trino_catalog_and_schema(cx: &mut TestAppContext) {
     use crate::support::mcp::Client;
     use serde_json::json;
-    let app = launch(cx, "SELECT 1");
+    let app = launch_edited(cx, "SELECT 1", |profile| {
+        profile.catalog.refresh = qrow::model::CatalogRefresh::Manual;
+    });
     let id = app.saved().profiles[0].id;
     let mut client = Client::enable(&app, cx, id);
     let sql = "SELECT current_catalog, current_schema";

@@ -162,9 +162,7 @@ pub fn sample(columns: &[Column], rows: &[Row]) -> Vec<ColumnProfile> {
                 })
             };
             let compare = |a: &&str, b: &&str| match class {
-                Class::Number => parse_finite_f64(a)
-                    .partial_cmp(&parse_finite_f64(b))
-                    .unwrap_or(Ordering::Equal),
+                Class::Number => compare_numbers(a, b),
                 _ => a.cmp(b),
             };
             let mut top: Vec<_> = counts.iter().filter(|(_, count)| **count > 1).collect();
@@ -214,6 +212,41 @@ pub fn scan(columns: &[Column], row: &Row) -> Option<(u64, Vec<ColumnProfile>)> 
         })
         .collect::<Option<_>>()?;
     Some((total, profiles))
+}
+
+/// Compares two finite numbers. An `f64` cannot tell apart long numbers that
+/// are close, so equal ones compare by their digits.
+fn compare_numbers(a: &str, b: &str) -> Ordering {
+    fn digits(value: &str) -> (&str, &str) {
+        let value = value.trim().trim_start_matches(['-', '+']);
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        (
+            whole.trim_start_matches('0'),
+            fraction.trim_end_matches('0'),
+        )
+    }
+    let rounded = parse_finite_f64(a).partial_cmp(&parse_finite_f64(b));
+    rounded
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| {
+            // An exponent has no digits to compare, and its value is an `f64`.
+            if [a, b].iter().any(|value| value.contains(['e', 'E'])) {
+                return Ordering::Equal;
+            }
+            let ((a_whole, a_fraction), (b_whole, b_fraction)) = (digits(a), digits(b));
+            let order = a_whole
+                .len()
+                .cmp(&b_whole.len())
+                .then_with(|| a_whole.cmp(b_whole))
+                .then_with(|| a_fraction.cmp(b_fraction));
+            if a.trim().starts_with('-') {
+                order.reverse()
+            } else {
+                order
+            }
+        })
+        // The same number in two forms must not change the result.
+        .then_with(|| a.cmp(b))
 }
 
 fn cut(value: &str) -> String {
@@ -305,6 +338,29 @@ mod tests {
         assert_eq!((day.nulls, day.top_values.len()), (2, 0));
         assert_eq!((&tags.min, tags.distinct), (&None, Some(2)));
         assert_eq!(sample(&columns, &[])[0].distinct, Some(0));
+    }
+
+    #[test]
+    fn long_numbers_compare_by_all_their_digits() {
+        for ascending in [
+            ["9007199254740992", "9007199254740993"],
+            ["-9007199254740993", "-9007199254740992"],
+            ["0.12345678901234567890", "0.12345678901234567891"],
+            ["99999999999999999999.9", "100000000000000000000"],
+            ["-2", "1"],
+            ["2e3", "1e10"],
+        ] {
+            assert_eq!(
+                compare_numbers(ascending[0], ascending[1]),
+                Ordering::Less,
+                "{ascending:?}"
+            );
+            assert_eq!(
+                compare_numbers(ascending[1], ascending[0]),
+                Ordering::Greater,
+                "{ascending:?}"
+            );
+        }
     }
 
     #[test]

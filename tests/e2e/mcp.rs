@@ -50,6 +50,7 @@ fn mcp_profiles_a_relation(cx: &mut TestAppContext) {
     let (mut workspace, credentials) = Kyuubi::get().workspace("SELECT 1", PASSWORD);
     let schema = format!("qrow_profile_{}", uuid::Uuid::new_v4().simple());
     workspace.profiles[0].catalog.include = vec![schema.clone()];
+    workspace.profiles[0].catalog.refresh = qrow::model::CatalogRefresh::Manual;
     let id = workspace.profiles[0].id;
     let app = TestApp::launch_with(cx, workspace, credentials);
     app.run_complete(cx, &format!("CREATE DATABASE {schema}"));

@@ -270,8 +270,14 @@ impl Reader<'_> {
         }))
     }
 
-    /// The columns and details of one relation.
-    pub fn relation(&self, schema: &str, relation: &str) -> Result<Value, Missing> {
+    /// The details of one relation, with the columns that match one of
+    /// `patterns`, or all columns without a pattern.
+    pub fn relation(
+        &self,
+        schema: &str,
+        relation: &str,
+        patterns: &[String],
+    ) -> Result<Value, Missing> {
         let Self {
             catalog,
             member,
@@ -296,7 +302,16 @@ impl Reader<'_> {
                 name.clone(),
             )));
         };
-        let mut count = columns.len();
+        let shown: Vec<_> = columns
+            .iter()
+            .filter(|column| {
+                patterns.is_empty()
+                    || patterns
+                        .iter()
+                        .any(|pattern| glob_match(pattern, &column.name))
+            })
+            .collect();
+        let mut count = shown.len();
         loop {
             let value = json!({
                 "schema": schema,
@@ -307,8 +322,8 @@ impl Reader<'_> {
                 "stale": stale(node.fetched_at, settings, now),
                 "error": short(node.error_for(member)),
                 "column_count": columns.len(),
-                "columns_truncated": count < columns.len(),
-                "columns": columns[..count].iter().map(|column| json!({
+                "columns_truncated": count < shown.len(),
+                "columns": shown[..count].iter().map(|column| json!({
                     "name": column.name,
                     "data_type": cut(&column.data_type, MAX_TYPE_BYTES),
                     "comment": short(column.comment.as_deref()),
@@ -859,7 +874,7 @@ mod tests {
             assert_eq!(list["schemas"][2]["error"], schema);
             let sales = reader(&catalog, member, &settings()).relations("sales", None, 0, 10);
             assert_eq!(sales.unwrap()["error"], schema);
-            let orders = reader(&catalog, member, &settings()).relation("sales", "orders");
+            let orders = reader(&catalog, member, &settings()).relation("sales", "orders", &[]);
             assert_eq!(orders.unwrap()["error"], table);
         }
     }
@@ -899,21 +914,21 @@ mod tests {
     fn a_relation_has_its_columns_or_the_refresh_that_reads_them() {
         let catalog = catalog();
         let orders = reader(&catalog, MEMBER, &settings())
-            .relation("sales", "ORDERS")
+            .relation("sales", "ORDERS", &[])
             .unwrap();
         assert_eq!(orders["relation"], "orders");
         assert_eq!(orders["columns"][1]["data_type"], "DECIMAL(10,2)");
         assert_eq!(orders["columns_truncated"], false);
         assert_eq!(orders["comment"], "About orders");
         assert_eq!(
-            reader(&catalog, MEMBER, &settings()).relation("sales", "daily"),
+            reader(&catalog, MEMBER, &settings()).relation("sales", "daily", &[]),
             Err(Missing::Columns(Scope::Relation(
                 "sales".into(),
                 "daily".into()
             )))
         );
         assert_eq!(
-            reader(&catalog, MEMBER, &settings()).relation("sales", "nothing"),
+            reader(&catalog, MEMBER, &settings()).relation("sales", "nothing", &[]),
             Err(Missing::RelationNotFound)
         );
         assert_eq!(Missing::Schemas.scope(), Some(Scope::Connection));
@@ -953,7 +968,7 @@ mod tests {
             NOW,
         );
         let described = reader(&catalog, MEMBER, &settings())
-            .relation("hr", "relation_0000")
+            .relation("hr", "relation_0000", &[])
             .unwrap();
         assert!(fits(&described));
         assert_eq!(described["columns_truncated"], true);
@@ -1002,11 +1017,38 @@ mod tests {
             NOW,
         );
         let described = reader(&catalog, MEMBER, &settings())
-            .relation("hr", "a")
+            .relation("hr", "a", &[])
             .unwrap();
         assert!(fits(&described));
         assert_eq!(described["columns_truncated"], false);
         assert_eq!(cut("short", 10), "short");
+    }
+
+    #[test]
+    fn patterns_reach_the_columns_that_a_wide_relation_cuts() {
+        let mut catalog = catalog();
+        let sales = std::sync::Arc::make_mut(catalog.schemas.get_mut("sales").unwrap());
+        let relations = sales.relations.as_mut().unwrap();
+        let orders = std::sync::Arc::make_mut(relations.get_mut("orders").unwrap());
+        orders.columns = Some(
+            (0..5_000)
+                .map(|n| CatalogColumn {
+                    name: format!("column_{n:04}"),
+                    data_type: "int".into(),
+                    comment: None,
+                })
+                .collect(),
+        );
+        let settings = settings();
+        let reader = reader(&catalog, MEMBER, &settings);
+        let all = reader.relation("sales", "orders", &[]).unwrap();
+        assert_eq!(all["columns_truncated"], true);
+        let some = reader
+            .relation("sales", "orders", &["COLUMN_499*".into()])
+            .unwrap();
+        assert_eq!(some["columns"].as_array().unwrap().len(), 10);
+        assert_eq!(some["columns_truncated"], false);
+        assert_eq!(some["column_count"], 5_000);
     }
 
     #[test]

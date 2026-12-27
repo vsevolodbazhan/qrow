@@ -71,7 +71,8 @@ impl Request {
 
     /// The arguments of the catalog tool that reads the columns.
     pub(super) fn describe(&self) -> Value {
-        json!({"connection_id":self.connection_id,"schema":self.schema,"relation":self.relation})
+        json!({"connection_id":self.connection_id,"schema":self.schema,"relation":self.relation,
+            "columns":self.columns.as_deref().unwrap_or_default()})
     }
 
     /// The SQL for the relation that the catalog tool `described`.

@@ -129,10 +129,11 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "limit": {"type": "integer", "minimum": 1, "maximum": catalog::MAX_PAGE}},
             "required": ["version", "connection_id", "schema"], "additionalProperties": false
         })),
-        ("catalog-describe-relation", "Read the kind, comment, and columns with their types and comments of one table or view from the schema catalog of a connection. When Qrow has not read the columns and a tab of the connection is connected, Qrow reads them first. Otherwise the result is not_cached; then ask the user to refresh it, or query the column catalog with SQL for this connector with query-run. When a dbt model, seed, snapshot, or source builds the table, dbt_model gives its unique ID for dbt-describe-model.", json!({
+        ("catalog-describe-relation", "Read the kind, comment, and columns with their types and comments of one table or view from the schema catalog of a connection. columns is a list of glob patterns that selects columns; use it when columns_truncated is true. When Qrow has not read the columns and a tab of the connection is connected, Qrow reads them first. Otherwise the result is not_cached; then ask the user to refresh it, or query the column catalog with SQL for this connector with query-run. When a dbt model, seed, snapshot, or source builds the table, dbt_model gives its unique ID for dbt-describe-model.", json!({
             "type": "object", "properties": {
                 "version": {"const": 1}, "connection_id": {"type": "string", "format": "uuid"},
-                "schema": {"type": "string"}, "relation": {"type": "string"}},
+                "schema": {"type": "string"}, "relation": {"type": "string"},
+                "columns": {"type": "array", "items": {"type": "string"}, "maxItems": 50}},
             "required": ["version", "connection_id", "schema", "relation"], "additionalProperties": false
         })),
         ("dbt-search-models", "Find the models, seeds, snapshots, and sources of the dbt project of a connection, from its manifest on this computer. It does not query the database and needs no schema catalog. patterns are globs that match the name, the table like core.orders, or the unique ID: * matches any text and ? one character, without regard to letter case. text matches words in the description. Each result gives the unique ID, the table, and the first line of the description. model_count is the total; use next_offset for the next page.", json!({
