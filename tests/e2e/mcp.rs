@@ -19,7 +19,7 @@ fn external_query_uses_saved_credentials_and_leaves_the_editor_alone(cx: &mut Te
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             json!({"connection_id":id,"sql":"SELECT 42 AS answer"}),
         )
         .unwrap();
@@ -28,7 +28,7 @@ fn external_query_uses_saved_credentials_and_leaves_the_editor_alone(cx: &mut Te
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             json!({"connection_id":id,"sql":"SELECT missing FROM VALUES (1) AS t(present)"}),
         )
         .unwrap_err();
@@ -87,7 +87,7 @@ fn mcp_opens_oidc_once_and_runs_pending_sql_over_tls(cx: &mut TestAppContext) {
             .tool(
                 &app,
                 cx,
-                "run_query",
+                "query_run",
                 json!({"connection_id":id,"sql":"SELECT current_user() AS account"}),
             )
             .unwrap();

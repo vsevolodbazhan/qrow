@@ -106,7 +106,7 @@ impl Client {
         assert!(
             init["result"]["instructions"]
                 .as_str()
-                .is_some_and(|text| text.contains("list_connections") && text.contains("run_query"))
+                .is_some_and(|text| text.contains("connection_list") && text.contains("query_run"))
         );
         let server_info = &init["result"]["serverInfo"];
         assert_eq!(server_info["name"], "qrow");

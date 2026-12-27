@@ -1652,7 +1652,7 @@ fn mcp_shares_oidc_and_respects_query_and_browser_cancellation(cx: &mut TestAppC
     );
     let mut client = Client::enable(&app, cx, id);
     for request in [10, 11] {
-        client.send(json!({"jsonrpc":"2.0","id":request,"method":"tools/call","params":{"name":"run_query","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
+        client.send(json!({"jsonrpc":"2.0","id":request,"method":"tools/call","params":{"name":"query_run","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
     }
     app.wait_until(cx, "browser sign-in", WAIT, |_, _| {
         opens.load(Ordering::SeqCst) > 0
@@ -1660,9 +1660,7 @@ fn mcp_shares_oidc_and_respects_query_and_browser_cancellation(cx: &mut TestAppC
     client.send(
         json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}),
     );
-    client
-        .tool(&app, cx, "list_connections", json!({}))
-        .unwrap();
+    client.tool(&app, cx, "connection_list", json!({})).unwrap();
     open_sign_ins(&app, cx);
     app.context_menu(cx, format!("sign-in-{}", sign_in.id));
     app.choose(cx, "popup-menu", "Cancel sign-in");
@@ -1690,7 +1688,7 @@ fn mcp_renews_a_rejected_oidc_refresh_before_connecting(cx: &mut TestAppContext)
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             serde_json::json!({"connection_id":id,"sql":"SELECT 1"}),
         )
         .unwrap_err();

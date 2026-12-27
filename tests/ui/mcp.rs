@@ -68,23 +68,21 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     for tool in tools {
         assert_schema_types(&tool["inputSchema"], tool["name"].as_str().unwrap());
     }
-    let run_query = tools.iter().find(|t| t["name"] == "run_query").unwrap();
-    assert_eq!(run_query["annotations"]["openWorldHint"], true);
-    assert_eq!(run_query["annotations"]["idempotentHint"], false);
-    let list_connections = tools
+    let query_run = tools.iter().find(|t| t["name"] == "query_run").unwrap();
+    assert_eq!(query_run["annotations"]["openWorldHint"], true);
+    assert_eq!(query_run["annotations"]["idempotentHint"], false);
+    let connection_list = tools
         .iter()
-        .find(|t| t["name"] == "list_connections")
+        .find(|t| t["name"] == "connection_list")
         .unwrap();
-    assert_eq!(list_connections["annotations"]["openWorldHint"], false);
-    assert_eq!(list_connections["annotations"]["idempotentHint"], true);
-    let listed = client
-        .tool(&app, cx, "list_connections", json!({}))
-        .unwrap();
+    assert_eq!(connection_list["annotations"]["openWorldHint"], false);
+    assert_eq!(connection_list["annotations"]["idempotentHint"], true);
+    let listed = client.tool(&app, cx, "connection_list", json!({})).unwrap();
     assert_eq!(
         listed["connections"],
         json!([{"connection_id":id,"name":"Protocol test","dialect":"trino","notes":"Test warehouse","dbt":false,"read_only":true}])
     );
-    for name in ["catalog_list_schemas", "dbt_search", "run_query"] {
+    for name in ["catalog_list_schemas", "dbt_search_models", "query_run"] {
         let error = client
             .tool(
                 &app,
@@ -100,7 +98,7 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
             .tool(
                 &app,
                 cx,
-                "run_query",
+                "query_run",
                 json!({"connection_id":id,"sql":"DELETE FROM t"})
             )
             .is_err()
@@ -111,15 +109,21 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             json!({"connection_id":id,"sql":"SELECT n FROM t"}),
         )
         .unwrap();
     assert_eq!(first["next_offset"], 100);
     let args = json!({"connection_id":id,"result_id":first["result_id"],"offset":100});
     let mut other = Client::connect(&app, cx);
-    assert!(other.tool(&app, cx, "read_results", args.clone()).is_err());
-    let last = client.tool(&app, cx, "read_results", args.clone()).unwrap();
+    assert!(
+        other
+            .tool(&app, cx, "query_read_results", args.clone())
+            .is_err()
+    );
+    let last = client
+        .tool(&app, cx, "query_read_results", args.clone())
+        .unwrap();
     assert_eq!(last["rows"], json!([["100"]]));
     assert!(last["next_offset"].is_null());
     assert_eq!(server.requests().len(), 2);
@@ -128,13 +132,11 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     app.settings_page(cx, "MCP");
     app.click(cx, format!("mcp-{id}"));
     assert_eq!(
-        client
-            .tool(&app, cx, "list_connections", json!({}))
-            .unwrap()["connections"],
+        client.tool(&app, cx, "connection_list", json!({})).unwrap()["connections"],
         json!([])
     );
     app.click(cx, format!("mcp-{id}"));
-    assert!(client.tool(&app, cx, "read_results", args).is_err());
+    assert!(client.tool(&app, cx, "query_read_results", args).is_err());
     app.click(cx, "enable-mcp");
     assert!(!app.data_dir().join("mcp.json").exists());
 }
@@ -155,7 +157,7 @@ fn settings_lists_connected_clients_and_activity_names_them(cx: &mut TestAppCont
     );
     let mut first = Client::enable(&app, cx, id);
     // The window reads the ready notice before this call.
-    first.tool(&app, cx, "list_connections", json!({})).unwrap();
+    first.tool(&app, cx, "connection_list", json!({})).unwrap();
     drop(first);
     let named = json!({"name":"qa-agent","title":"QA \u{7}Agent","version":"3.1"});
     first = Client::connect_as(&app, cx, named.clone());
@@ -184,7 +186,7 @@ fn settings_lists_connected_clients_and_activity_names_them(cx: &mut TestAppCont
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             json!({"connection_id":id,"sql":"DELETE FROM t"}),
         )
         .unwrap_err();
@@ -228,7 +230,7 @@ fn mcp_restores_only_selected_connections_and_remembers_revocation(cx: &mut Test
     enable_access(&app, cx, id);
     let app = app.relaunch(cx);
     let listed = Client::connect(&app, cx)
-        .tool(&app, cx, "list_connections", json!({}))
+        .tool(&app, cx, "connection_list", json!({}))
         .unwrap();
     assert_eq!(listed["connections"].as_array().unwrap().len(), 1);
     assert_eq!(listed["connections"][0]["connection_id"], json!(id));
@@ -239,7 +241,7 @@ fn mcp_restores_only_selected_connections_and_remembers_revocation(cx: &mut Test
     app.press(cx, "escape");
     let app = app.relaunch(cx);
     let listed = Client::connect(&app, cx)
-        .tool(&app, cx, "list_connections", json!({}))
+        .tool(&app, cx, "connection_list", json!({}))
         .unwrap();
     assert_eq!(listed["connections"], json!([]));
     app.dispatch(cx, OpenSettings);
@@ -307,7 +309,7 @@ fn mcp_restores_only_unchanged_grants_on_workspace_return(cx: &mut TestAppContex
         |_, _| endpoint.exists(),
     );
     let listed = Client::connect(&app, cx)
-        .tool(&app, cx, "list_connections", json!({}))
+        .tool(&app, cx, "connection_list", json!({}))
         .unwrap();
     assert_eq!(listed["connections"].as_array().unwrap().len(), 1);
     assert_eq!(listed["connections"][0]["connection_id"], json!(first));
@@ -326,7 +328,7 @@ fn mcp_history_returns_after_a_restart_until_it_is_cleared(cx: &mut TestAppConte
     );
     let mut client = Client::enable(&app, cx, id);
     let blocked = json!({"connection_id":id,"sql":"DELETE FROM orders"});
-    client.tool(&app, cx, "run_query", blocked).unwrap_err();
+    client.tool(&app, cx, "query_run", blocked).unwrap_err();
     drop(client);
 
     // Move the entry to an earlier day, as after a restart on the next day.
@@ -346,7 +348,7 @@ fn mcp_history_returns_after_a_restart_until_it_is_cleared(cx: &mut TestAppConte
     let app = app.relaunch(cx);
     let mut client = Client::connect(&app, cx);
     let blocked = json!({"connection_id":id,"sql":"DELETE FROM customers"});
-    client.tool(&app, cx, "run_query", blocked).unwrap_err();
+    client.tool(&app, cx, "query_run", blocked).unwrap_err();
     app.context_menu(cx, crate::support::connection_row(id));
     app.choose(cx, "popup-menu", "Show activity");
     app.wait_for(cx, "activity");
@@ -405,14 +407,12 @@ fn switching_workspaces_stops_mcp(cx: &mut TestAppContext) {
     app.press(cx, "escape");
     let mut client = Client::connect(&app, cx);
     assert_eq!(
-        client
-            .tool(&app, cx, "list_connections", json!({}))
-            .unwrap()["connections"],
+        client.tool(&app, cx, "connection_list", json!({})).unwrap()["connections"],
         json!([])
     );
     // A configuration from an older version names a workspace's endpoint file.
     let mut legacy = Client::connect_with(&app, cx, &["/missing/workspaces/old/mcp.json"]);
-    assert!(legacy.tool(&app, cx, "list_connections", json!({})).is_ok());
+    assert!(legacy.tool(&app, cx, "connection_list", json!({})).is_ok());
 }
 
 #[gpui_kit::test]
@@ -448,7 +448,7 @@ fn cancellation_stops_a_stalled_mcp_session(cx: &mut TestAppContext) {
         )),
         Some("Activity".into())
     );
-    client.send(json!({"jsonrpc":"2.0","method":"tools/call","id":"pending","params":{"name":"run_query","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
+    client.send(json!({"jsonrpc":"2.0","method":"tools/call","id":"pending","params":{"name":"query_run","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
     let mut stream = None;
     app.wait_until(cx, "Trino connection", Duration::from_secs(5), |_, _| {
         stream = listener.accept().ok().map(|pair| pair.0);
@@ -508,10 +508,10 @@ fn mcp_keeps_both_clients_connected_during_a_burst(cx: &mut TestAppContext) {
     let mut second = Client::connect(&app, cx);
     // Do not pump the window while sending more calls than fit in the inbox.
     for n in 0..48 {
-        first.send(json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":"list_connections"}}));
+        first.send(json!({"jsonrpc":"2.0","id":n,"method":"tools/call","params":{"name":"connection_list"}}));
     }
     let listed = second
-        .tool(&app, cx, "list_connections", json!(null))
+        .tool(&app, cx, "connection_list", json!(null))
         .unwrap();
     assert_eq!(listed["connections"][0]["connection_id"], json!(id));
     for n in 0..48 {
@@ -523,7 +523,7 @@ fn mcp_keeps_both_clients_connected_during_a_burst(cx: &mut TestAppContext) {
         &app,
         cx,
         "tools/call",
-        json!({"name":"list_connections","arguments":[]}),
+        json!({"name":"connection_list","arguments":[]}),
     );
     assert_eq!(invalid["error"]["code"], -32602);
     assert_eq!(
@@ -600,7 +600,7 @@ fn mcp_trino_external_signs_in_reuses_and_renews(cx: &mut TestAppContext) {
             .tool(
                 &app,
                 cx,
-                "run_query",
+                "query_run",
                 json!({"connection_id":id,"sql":"DELETE FROM t"})
             )
             .is_err()
@@ -609,7 +609,7 @@ fn mcp_trino_external_signs_in_reuses_and_renews(cx: &mut TestAppContext) {
     assert!(server.requests().is_empty());
     for expected in [1, 1, 2] {
         assert_eq!(
-            client.tool(&app, cx, "run_query", args.clone()).unwrap()["rows"],
+            client.tool(&app, cx, "query_run", args.clone()).unwrap()["rows"],
             json!([["1"]])
         );
         assert_eq!(opens.load(Ordering::SeqCst), expected);
@@ -668,7 +668,7 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
             .tool(
                 &app,
                 cx,
-                "run_query",
+                "query_run",
                 json!({"connection_id": id, "sql": blocked_sql}),
             )
             .is_err()
@@ -679,7 +679,7 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
             .tool(
                 &app,
                 cx,
-                "run_query",
+                "query_run",
                 json!({"connection_id": id, "sql": "SELECT \0secret"}),
             )
             .is_err()
@@ -693,7 +693,7 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             json!({"connection_id": id, "sql": long_sql}),
         )
         .unwrap();
@@ -705,7 +705,7 @@ fn mcp_activity_shows_expandable_sql_copy_open_in_tab_and_metrics(cx: &mut TestA
             .tool(
                 &app,
                 cx,
-                "run_query",
+                "query_run",
                 json!({"connection_id": id, "sql": single_line_sql}),
             )
             .unwrap()["downloaded_rows"],
@@ -876,13 +876,11 @@ fn a_client_started_before_mcp_connects_when_mcp_turns_on(cx: &mut TestAppContex
     assert!(not_ready(client.tool(
         &app,
         cx,
-        "list_connections",
+        "connection_list",
         json!({})
     )));
     enable_access(&app, cx, id);
-    let listed = client
-        .tool(&app, cx, "list_connections", json!({}))
-        .unwrap();
+    let listed = client.tool(&app, cx, "connection_list", json!({})).unwrap();
     assert_eq!(listed["connections"][0]["connection_id"], json!(id));
     // The window names the client from the replayed handshake.
     app.dispatch(cx, OpenSettings);
@@ -901,13 +899,11 @@ fn a_client_started_before_mcp_connects_when_mcp_turns_on(cx: &mut TestAppContex
     assert!(not_ready(client.tool(
         &app,
         cx,
-        "list_connections",
+        "connection_list",
         json!({})
     )));
     enable_access(&app, cx, id);
-    let listed = client
-        .tool(&app, cx, "list_connections", json!({}))
-        .unwrap();
+    let listed = client.tool(&app, cx, "connection_list", json!({})).unwrap();
     assert_eq!(listed["connections"][0]["connection_id"], json!(id));
 }
 
@@ -972,7 +968,7 @@ fn a_catalog_call_reads_missing_data_but_never_opens_the_browser(cx: &mut TestAp
         .unwrap_err();
     assert_eq!(
         error,
-        "Qrow could not read this from the database. Query the system catalog with run_query, or ask the user to check the connection in Qrow."
+        "Qrow could not read this from the database. Query the system catalog with query_run, or ask the user to check the connection in Qrow."
     );
     assert_eq!(app.credentials.reads(), 1);
     let error = client

@@ -527,7 +527,7 @@ mod tests {
         }
 
         fn call(&mut self, id: u64) -> Value {
-            self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}));
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"connection_list","arguments":{}}}));
             let reply = self.receive();
             assert_eq!(reply["id"], id, "{reply}");
             reply
@@ -562,14 +562,14 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|t| t["name"] == "run_query")
+                .any(|t| t["name"] == "query_run")
         );
         assert_eq!(tool_error(&bridge.call(3)), Some(NOT_READY));
 
         // The window learns of the client from the replayed handshake and
         // never sees its reply to the replayed `initialize`.
         let server = bridge.start();
-        bridge.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}));
+        bridge.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"connection_list","arguments":{}}}));
         let (client, ready) = next(&server);
         assert_eq!(ready["method"], "notifications/initialized");
         assert_eq!(client.info().unwrap().name, "test");
@@ -601,7 +601,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
         bridge.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         next(&server);
-        bridge.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_query","arguments":{}}}));
+        bridge.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"query_run","arguments":{}}}));
         let (_client, call) = next(&server);
         assert_eq!(call["id"], 7);
         drop(server);
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(bridge.receive()["result"]["protocolVersion"], "2025-06-18");
         bridge.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         next(&server);
-        let call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_connections","arguments":{}}});
+        let call = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"connection_list","arguments":{}}});
         bridge.send(call.clone());
         bridge.send(call);
         let (client, _) = next(&server);

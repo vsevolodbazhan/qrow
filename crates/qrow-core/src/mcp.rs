@@ -865,7 +865,7 @@ impl Service {
         host: &mut dyn Host,
     ) -> Result<Option<Value>, Error> {
         const INVALID: &str = "Invalid tool arguments.";
-        if name == "list_connections" {
+        if name == "connection_list" {
             let list: List = serde_json::from_value(args).map_err(|_| INVALID)?;
             let mut connections = Vec::new();
             let mut next = None;
@@ -896,7 +896,7 @@ impl Service {
             .find(|p| p.id == id && self.allowed.contains(&id))
             .ok_or("Connection not available.")?;
         match name {
-            "run_query" => {
+            "query_run" => {
                 let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
                 let timeout = query::timeout(query.timeout_seconds)?;
                 let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
@@ -935,7 +935,7 @@ impl Service {
                 host.changed();
                 Ok(None)
             }
-            "read_results" => {
+            "query_read_results" => {
                 let page: Page = serde_json::from_value(args).map_err(|_| INVALID)?;
                 self.results
                     .iter()
@@ -949,10 +949,7 @@ impl Service {
                     .map(Some)
             }
             _ => {
-                let &(_, source, _) = protocol::METADATA
-                    .iter()
-                    .find(|t| t.0 == name)
-                    .ok_or(INVALID)?;
+                let source = protocol::metadata_tool(name).ok_or(INVALID)?;
                 // Bound work on the host thread even if the client ignores
                 // the array limits in the advertised schemas.
                 if args.get("version").is_some()
@@ -1251,7 +1248,7 @@ mod tests {
         assert_eq!(mcp.service.allowed.len(), 1);
         mcp.connect();
 
-        let list = mcp.call("list_connections", json!({})).unwrap();
+        let list = mcp.call("connection_list", json!({})).unwrap();
         assert_eq!(list["connections"].as_array().unwrap().len(), 1);
         assert_eq!(list["connections"][0]["name"], "shared");
         assert_eq!(mcp.service.client_rows()[0].sessions, 1);
@@ -1270,7 +1267,7 @@ mod tests {
         );
         assert!(
             mcp.call(
-                "run_query",
+                "query_run",
                 json!({"connection_id":id,"sql":"DELETE FROM t"})
             )
             .is_err()
@@ -1320,18 +1317,18 @@ mod tests {
         mcp.service.tick(&mut mcp.host);
         assert_eq!(
             tool_result(&mcp.receive()),
-            Err("Find it with dbt_search.".into())
+            Err("Find it with dbt_search_models.".into())
         );
 
         mcp.host.metadata_ready = false;
-        mcp.request("catalog_list_tables", arguments.clone());
+        mcp.request("catalog_list_relations", arguments.clone());
         mcp.tick_until(|mcp| !mcp.service.lookups.is_empty());
         mcp.service.lookups[0].deadline = Instant::now();
         mcp.service.tick(&mut mcp.host);
         let error = tool_result(&mcp.receive()).unwrap_err();
         assert!(error.contains("still reading"), "{error}");
 
-        mcp.request("catalog_list_tables", arguments);
+        mcp.request("catalog_list_relations", arguments);
         mcp.tick_until(|mcp| !mcp.service.lookups.is_empty());
         mcp.service.revoke(id, &mut mcp.host);
         assert_eq!(tool_result(&mcp.receive()), Err("Access revoked.".into()));
@@ -1349,7 +1346,7 @@ mod tests {
         mcp.service.set_enabled(true, &mut mcp.host);
         mcp.service.allow(id, &mut mcp.host);
         mcp.connect();
-        mcp.request("run_query", json!({"connection_id":id,"sql":"SELECT 1"}));
+        mcp.request("query_run", json!({"connection_id":id,"sql":"SELECT 1"}));
         mcp.tick_until(|mcp| mcp.service.busy_for(id));
         assert_eq!(
             mcp.service.waiting_sign_ins().collect::<Vec<_>>(),
@@ -1396,13 +1393,13 @@ mod tests {
         mcp.service.allow(id, &mut mcp.host);
         mcp.connect();
         let sql = |sql: &str| json!({"connection_id":id,"sql":sql});
-        mcp.call("run_query", sql("DELETE FROM t")).unwrap_err();
-        mcp.request("run_query", sql("SELECT 1"));
+        mcp.call("query_run", sql("DELETE FROM t")).unwrap_err();
+        mcp.request("query_run", sql("SELECT 1"));
         mcp.tick_until(|mcp| mcp.service.busy_for(id));
         mcp.service
             .finish_sign_in(sign_in, &Err(Some("private".into())), &mut mcp.host);
         mcp.receive();
-        mcp.request("run_query", sql("SELECT 2"));
+        mcp.request("query_run", sql("SELECT 2"));
         mcp.tick_until(|mcp| mcp.service.busy_for(id));
         // Quitting records the end of the query that still waits.
         mcp.service.shutdown();

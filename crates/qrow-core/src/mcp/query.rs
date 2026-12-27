@@ -31,7 +31,7 @@ pub(super) fn prepare(mut profile: Profile, sql: &str) -> Result<Profile, Error>
     match sql::statement_ranges_for(sql, profile.database_type).len() {
         1 => {}
         0 => return Err("The SQL has no statement. Send one read-only statement.".into()),
-        _ => return Err("Send one statement in each run_query call.".into()),
+        _ => return Err("Send one statement in each query_run call.".into()),
     }
     // The session is read-only, which also makes Postgres use standard strings.
     profile.read_only = true;

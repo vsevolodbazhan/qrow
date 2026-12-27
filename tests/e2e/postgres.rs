@@ -777,7 +777,7 @@ fn a_read_only_connection_reads_blocks_writes_and_keeps_its_session(cx: &mut Tes
     app.wait_gone(cx, "save-profile");
     app.wait_for(cx, "mcp-access-removed");
     let listed = client
-        .tool(&app, cx, "list_connections", serde_json::json!({}))
+        .tool(&app, cx, "connection_list", serde_json::json!({}))
         .unwrap();
     assert_eq!(listed["connections"], serde_json::json!([]));
 }
@@ -872,7 +872,7 @@ fn mcp_reads_a_catalog_that_qrow_never_loaded(cx: &mut TestAppContext) {
         .tool(
             &app,
             cx,
-            "catalog_describe_table",
+            "catalog_describe_relation",
             json!({"connection_id":id,"schema":schema,"relation":"flights"}),
         )
         .unwrap();
@@ -881,7 +881,7 @@ fn mcp_reads_a_catalog_that_qrow_never_loaded(cx: &mut TestAppContext) {
         .tool(
             &app,
             cx,
-            "catalog_list_tables",
+            "catalog_list_relations",
             json!({"connection_id":id,"schema":schema}),
         )
         .unwrap();
@@ -900,17 +900,17 @@ fn mcp_enforces_read_only_on_a_writable_postgres_profile(cx: &mut TestAppContext
     let mut client = Client::enable(&app, cx, id);
     let sql = "SELECT current_setting('transaction_read_only') AS mode";
     let result = client
-        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .tool(&app, cx, "query_run", json!({"connection_id":id,"sql":sql}))
         .unwrap();
     assert_eq!(result["rows"], json!([["on"]]));
     let sql = r"SELECT 'a_b' LIKE 'a\_b' AS copy, length('\')";
     let result = client
-        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .tool(&app, cx, "query_run", json!({"connection_id":id,"sql":sql}))
         .unwrap();
     assert_eq!(result["rows"], json!([["t", "1"]]));
     let sql = "SELECT relnam FROM pg_class";
     let error = client
-        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .tool(&app, cx, "query_run", json!({"connection_id":id,"sql":sql}))
         .unwrap_err();
     assert!(
         error.starts_with(
@@ -924,7 +924,7 @@ fn mcp_enforces_read_only_on_a_writable_postgres_profile(cx: &mut TestAppContext
         .tool(
             &app,
             cx,
-            "run_query",
+            "query_run",
             json!({"connection_id":id,"sql":sql,"timeout_seconds":2}),
         )
         .unwrap_err();

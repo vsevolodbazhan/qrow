@@ -158,12 +158,12 @@ the app first.
 
 | Tool | Use |
 | --- | --- |
-| `list_connections` | Read connection IDs, names, dialects, notes and dbt availability. |
-| `catalog_list_schemas`, `catalog_list_tables`, `catalog_search`, `catalog_describe_table` | Read schemas, tables, views and columns from the schema catalog. |
-| `dbt_search`, `dbt_describe`, `dbt_lineage` | Read the index of the attached manifest. |
+| `connection_list` | Read connection IDs, names, dialects, notes and dbt availability. |
+| `catalog_list_schemas`, `catalog_list_relations`, `catalog_search`, `catalog_describe_relation` | Read schemas, tables, views and columns from the schema catalog. |
+| `dbt_search_models`, `dbt_describe_model`, `dbt_read_lineage` | Read the index of the attached manifest. |
 | `dbt_read_sql` | Read the compiled or raw SQL of a dbt model from the manifest. |
-| `run_query` | Send a connection ID and one read-only SQL statement of up to 64 KiB. Optionally send `timeout_seconds`. |
-| `read_results` | Send the connection ID, result ID and next offset to read another page from the same client session. |
+| `query_run` | Send a connection ID and one read-only SQL statement of up to 64 KiB. Optionally send `timeout_seconds`. |
+| `query_read_results` | Send the connection ID, result ID and next offset to read another page from the same client session. |
 
 The catalog tools read the cache of Qrow. If the cache does not have the data,
 Qrow reads it from the database with the connection of the call, and saves it

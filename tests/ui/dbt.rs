@@ -1346,18 +1346,18 @@ fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAp
             "booking_id",
         ),
         (
-            "catalog_list_tables",
+            "catalog_list_relations",
             json!({"connection_id":id,"schema":schema,"pattern":relation}),
             relation.as_str(),
         ),
         (
-            "catalog_describe_table",
+            "catalog_describe_relation",
             json!({"connection_id":id,"schema":schema,"relation":relation}),
             model.as_str(),
         ),
-        ("dbt_search", base, model.as_str()),
+        ("dbt_search_models", base, model.as_str()),
         (
-            "dbt_describe",
+            "dbt_describe_model",
             json!({"connection_id":id,"model":model}),
             model.as_str(),
         ),
@@ -1367,7 +1367,7 @@ fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAp
             "\"code\":\"raw\"",
         ),
         (
-            "dbt_lineage",
+            "dbt_read_lineage",
             json!({"connection_id":id,"model":model}),
             "resource_count",
         ),
@@ -1380,10 +1380,10 @@ fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAp
         (
             "dbt_read_sql",
             json!({"connection_id":id,"model":"missing"}),
-            "Find it with dbt_search.",
+            "Find it with dbt_search_models.",
         ),
         (
-            "catalog_list_tables",
+            "catalog_list_relations",
             json!({"connection_id":id,"schema":"missing"}),
             "Check the name with catalog_list_schemas.",
         ),

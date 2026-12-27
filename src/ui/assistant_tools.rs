@@ -1899,7 +1899,7 @@ impl Qrow {
             .iter()
             .find(|profile| profile.id == id && profile.catalog.browses())
         else {
-            return Metadata::Done(Err("Schema browsing is off for this connection. Query its system catalog with run_query.".into()));
+            return Metadata::Done(Err("Schema browsing is off for this connection. Query its system catalog with query_run.".into()));
         };
         let settings = crate::model::effective_catalog(profile, &self.shared_catalogs);
         let needs_sign_in = !self.catalog_warm(id)
@@ -1939,7 +1939,7 @@ impl Qrow {
             CatalogRead::Wait => return Metadata::Wait(None),
             // The cause can contain details of the connection or the sign-in.
             CatalogRead::Failed(_) => {
-                return Metadata::Done(Err("Qrow could not read this from the database. Query the system catalog with run_query, or ask the user to check the connection in Qrow.".into()));
+                return Metadata::Done(Err("Qrow could not read this from the database. Query the system catalog with query_run, or ask the user to check the connection in Qrow.".into()));
             }
             CatalogRead::Missing(missing) => missing,
         };
