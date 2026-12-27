@@ -128,8 +128,11 @@ fn statement_error(message: &str) -> String {
         // the URL. This can also remove a quote or a bracket after it.
         let end = url.find(char::is_whitespace).unwrap_or(url.len());
         let (url, after) = url.split_at(end);
-        let url = &url[url.rfind('@').map_or(0, |at| at + 1)..];
-        text.push_str(&url[..url.find(['?', ';', '#']).unwrap_or(url.len())]);
+        let host = url.rfind('@').map_or(0, |at| at + 1);
+        let parameters = url.find(['?', ';', '#']).unwrap_or(url.len());
+        // An `@` after a separator is in a password or in a parameter. Omit
+        // the URL, because either side can have a secret.
+        text.push_str(url.get(host..parameters).unwrap_or("…"));
         rest = after;
     }
     text.push_str(rest);
@@ -331,6 +334,10 @@ mod tests {
             (
                 "Cannot read https://[2001:db8::1]/data?token=p or postgresql://u:p,p'p@db/data",
                 "Query failed: Cannot read https://[2001:db8::1]/data or postgresql://db/data",
+            ),
+            (
+                "Cannot read x://db/a?user=u@h&password=p or x://u:p?p@db/a today",
+                "Query failed: Cannot read x://… or x://… today",
             ),
         ] {
             assert_eq!(super::statement_error(message), expected);
