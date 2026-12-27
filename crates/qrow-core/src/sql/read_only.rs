@@ -155,12 +155,27 @@ fn check_with(sql: &str, database_type: DatabaseType, rules: Rules) -> anyhow::R
     );
     let mut statement: Vec<(&str, Kind)> = vec![];
     let mut previous: Option<(std::ops::Range<usize>, Kind)> = None;
+    let mut after_string = false;
     for (range, kind) in tokens_for(sql, database_type) {
         let text = &sql[range.clone()];
         anyhow::ensure!(
             !ambiguous(sql, previous.as_ref(), (&range, kind), database_type),
             "The connection is read-only. Qrow cannot confirm where a string or comment of this statement ends. {TURN_OFF}"
         );
+        // Postgres joins strings on separate lines, also with comments between
+        // them, and reads all of them with the escape rules of the first. In
+        // `E'' \n '\''`, the backslash escapes the quote, but not in this lexer.
+        anyhow::ensure!(
+            !(after_string
+                && database_type == DatabaseType::Postgres
+                && kind == Kind::String
+                && text.starts_with('\'')
+                && text.contains('\\')),
+            "The connection is read-only. Qrow cannot confirm where a string that continues on another line ends. Write it as one string. {TURN_OFF}"
+        );
+        if kind != Kind::Comment && !(kind == Kind::Plain && text.trim().is_empty()) {
+            after_string = kind == Kind::String;
+        }
         if rules == Rules::AutoRun
             && database_type == DatabaseType::Postgres
             && kind == Kind::String
@@ -554,6 +569,29 @@ mod tests {
             "SELECT 1 FOR SHARE",
         ] {
             assert!(check_new_session(sql, postgres).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_continued_postgres_string_cannot_hide_a_call() {
+        let postgres = DatabaseType::Postgres;
+        for sql in [
+            "SELECT E''\n'\\' || ', set_config($$a$$, $$b$$, false) --'",
+            "SELECT E'' -- note\n'\\' || ', set_config($$a$$, $$b$$, false) --'",
+            "SELECT E''\n''\n'\\' || ', set_config($$a$$, $$b$$, false) --'",
+            "SELECT e'x'\r'\\' || ', set_config($$a$$, $$b$$, false) --'",
+        ] {
+            assert!(!allowed(sql, postgres), "{sql}");
+            assert!(check_auto_run(sql, postgres).is_err(), "{sql}");
+            assert!(check_new_session(sql, postgres).is_err(), "{sql}");
+        }
+        for sql in [
+            "SELECT 'a'\n'b'",
+            "SELECT E'\\n', 'x\\y'",
+            "SELECT 'x\\y' || 'z\\'",
+        ] {
+            assert!(allowed(sql, postgres), "{sql}");
+            assert_eq!(check_new_session(sql, postgres), Ok(()), "{sql}");
         }
     }
 
