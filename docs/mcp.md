@@ -89,6 +89,9 @@ of the connection. You cannot turn this off. Qrow applies the
 [read-only connection rules](connections.md#make-a-connection-read-only) to
 each query.
 
+If Qrow blocks a query, the client receives the reason, for example the keyword
+that can change data. The client can then correct the SQL.
+
 Each query uses a separate session with the connection's credentials. It
 cannot use a tab's transaction or change the editor. Use a database account
 with read-only permissions. SQL checks cannot detect all functions with side

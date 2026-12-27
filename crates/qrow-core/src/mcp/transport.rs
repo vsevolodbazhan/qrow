@@ -173,7 +173,7 @@ fn run_bridge(
             .filter(|_| id.is_some());
         // The reply that the window would send, or the error if it stops.
         let fallback = match &call {
-            Some(id) => Some(protocol::reply(id.clone(), Err(STOPPED))),
+            Some(id) => Some(protocol::reply(id.clone(), Err(STOPPED.into()))),
             None => id
                 .filter(|id| !id.is_null())
                 .and_then(|id| replies.iter().find(|r| r["id"] == id).cloned()),
@@ -218,7 +218,7 @@ fn run_bridge(
             write_value(&output, &reply);
         }
         if let Some(id) = call {
-            write_value(&output, &protocol::reply(id, Err(NOT_READY)));
+            write_value(&output, &protocol::reply(id, Err(NOT_READY.into())));
         }
     }
     let upstream = link

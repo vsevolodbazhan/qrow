@@ -48,7 +48,20 @@ const METADATA_FIRST: &[&str] = &["SHOW", "DESCRIBE", "DESC", "USE"];
 /// because it mutates session state).
 const AUTO_RUN_METADATA_FIRST: &[&str] = &["SHOW", "DESCRIBE", "DESC"];
 
+/// Statements that are a query. In all dialects, only [`NESTED_WRITE_KEYWORDS`]
+/// can make them write.
+const QUERY_FIRST: &[&str] = &["SELECT", "WITH", "VALUES", "TABLE", "FROM"];
+
+/// Keywords that can change data or settings inside a query, for example in a
+/// common table expression or in `FOR UPDATE`. The other write keywords only
+/// start a statement, so in a query they are names or functions, for example
+/// `SELECT 1 AS copy` or `truncate(x)`.
+const NESTED_WRITE_KEYWORDS: &[&str] =
+    &["INSERT", "UPDATE", "DELETE", "MERGE", "INTO", "SET_CONFIG"];
+
 /// Keywords that let an allowed statement change data, schema, or settings.
+/// A statement that is not a query can contain them, for example the Spark
+/// script `BEGIN DROP TABLE t; END`.
 const WRITE_KEYWORDS: &[&str] = &[
     "INSERT",
     "UPDATE",
@@ -94,7 +107,7 @@ const TURN_OFF: &str = "Turn off Read-only in Connection Settings to run it.";
 /// Returns an error when a statement of `sql` can change data on a
 /// read-only connection.
 pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
-    check_with(sql, database_type, false)
+    check_with(sql, database_type, Rules::Connection)
 }
 
 /// Stricter check used for assistant `AutoRunReadOnly` mode on potentially
@@ -106,10 +119,33 @@ pub fn check(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
 /// token inspection alone; database-enforced read-only guarantees require a
 /// read-only connection.
 pub fn check_auto_run(sql: &str, database_type: DatabaseType) -> anyhow::Result<()> {
-    check_with(sql, database_type, true)
+    check_with(sql, database_type, Rules::AutoRun)
 }
 
-fn check_with(sql: &str, database_type: DatabaseType, strict_auto_run: bool) -> anyhow::Result<()> {
+/// The rules of [`check_auto_run`] for a statement that runs alone in a new
+/// read-only session. The session sets `standard_conforming_strings`, so
+/// backslashes in Postgres strings are safe. The error is the reason, without
+/// advice about the settings of the connection.
+pub fn check_new_session(sql: &str, database_type: DatabaseType) -> Result<(), String> {
+    check_with(sql, database_type, Rules::NewSession).map_err(|error| {
+        let error = error.to_string();
+        error
+            .strip_suffix(TURN_OFF)
+            .unwrap_or(&error)
+            .trim_end()
+            .to_owned()
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rules {
+    Connection,
+    AutoRun,
+    NewSession,
+}
+
+fn check_with(sql: &str, database_type: DatabaseType, rules: Rules) -> anyhow::Result<()> {
+    let strict_auto_run = rules != Rules::Connection;
     // Spark replaces `${name}` before it reads the SQL, also in strings
     // and comments, so the text that this check reads is not the SQL that
     // runs.
@@ -125,7 +161,7 @@ fn check_with(sql: &str, database_type: DatabaseType, strict_auto_run: bool) -> 
             !ambiguous(sql, previous.as_ref(), (&range, kind), database_type),
             "The connection is read-only. Qrow cannot confirm where a string or comment of this statement ends. {TURN_OFF}"
         );
-        if strict_auto_run
+        if rules == Rules::AutoRun
             && database_type == DatabaseType::Postgres
             && kind == Kind::String
             && text.starts_with('\'')
@@ -298,7 +334,7 @@ fn check_statement(
         })
     {
         anyhow::bail!(
-            "Spark reflection and dynamic IDENTIFIER calls require approval in auto-run mode."
+            "Spark reflection and dynamic IDENTIFIER calls can run code that Qrow cannot check."
         );
     }
     let metadata_first = if strict_auto_run {
@@ -309,10 +345,17 @@ fn check_statement(
     if metadata_first.contains(&keyword.as_str()) {
         return Ok(());
     }
+    let mut query = QUERY_FIRST.contains(&keyword.as_str());
     // `EXPLAIN ANALYZE` runs the statement that it explains.
     if keyword == "EXPLAIN" {
         let rest = &tokens[first + 1..];
         let body = explained(rest);
+        query = body
+            .iter()
+            .find(|&&(text, _)| text != "(")
+            .is_some_and(|&(text, kind)| {
+                is_word(text, kind) && QUERY_FIRST.contains(&text.to_ascii_uppercase().as_str())
+            });
         if strict_auto_run {
             let option_len = rest.len().saturating_sub(body.len());
             let runs_statement = rest[..option_len].iter().any(|&(word, kind)| {
@@ -329,7 +372,7 @@ fn check_statement(
             });
             anyhow::ensure!(
                 !runs_statement,
-                "EXPLAIN ANALYZE executes its statement and requires approval."
+                "EXPLAIN ANALYZE runs its statement. Use EXPLAIN without ANALYZE."
             );
         }
         check_statement(body, database_type, strict_auto_run)?;
@@ -373,9 +416,14 @@ fn check_statement(
         !changes_setting,
         "The connection is read-only. SQL cannot turn off its read-only setting."
     );
+    let write_keywords = if query {
+        NESTED_WRITE_KEYWORDS
+    } else {
+        WRITE_KEYWORDS
+    };
     if let Some(word) = words
         .iter()
-        .find(|word| WRITE_KEYWORDS.contains(&word.as_str()))
+        .find(|word| write_keywords.contains(&word.as_str()))
     {
         anyhow::bail!(
             "The connection is read-only, and {word} can change data or settings. {TURN_OFF}"
@@ -403,7 +451,7 @@ fn check_statement(
                 .windows(3)
                 .any(|triple| triple[0] == "FOR" && triple[1] == "KEY" && triple[2] == "SHARE"))
     {
-        anyhow::bail!("Row-locking clauses (FOR SHARE / FOR KEY SHARE) require approval.");
+        anyhow::bail!("FOR SHARE and FOR KEY SHARE lock rows. Remove the locking clause.");
     }
     Ok(())
 }
@@ -449,6 +497,86 @@ mod tests {
             ] {
                 assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
             }
+        }
+    }
+
+    #[test]
+    fn words_that_only_start_a_statement_are_names_in_a_query() {
+        for database_type in [
+            DatabaseType::Kyuubi,
+            DatabaseType::Postgres,
+            DatabaseType::Trino,
+        ] {
+            for sql in [
+                "SELECT count(*) copy FROM t",
+                "WITH call AS (SELECT 1 AS drop) SELECT call.drop FROM call",
+                "SELECT truncate(1.5), t.create, t.grant FROM t",
+                "EXPLAIN SELECT 1 AS copy",
+            ] {
+                assert!(allowed(sql, database_type), "{database_type:?}: {sql}");
+                assert!(check_auto_run(sql, database_type).is_ok(), "{sql}");
+            }
+            for sql in [
+                "BEGIN DROP TABLE t; END",
+                "BEGIN TRUNCATE TABLE t",
+                "EXPLAIN (DROP TABLE t)",
+                "EXPLAIN DROP TABLE t",
+                "SELECT 1 AS copy; DROP TABLE t",
+                "WITH d AS (SELECT 1 AS copy) INSERT INTO t SELECT * FROM d",
+                "WITH d AS (SELECT 1) DELETE FROM t",
+                "WITH d AS (SELECT 1) UPDATE t SET a = 1",
+                "WITH d AS (SELECT 1) MERGE INTO t USING d ON true",
+            ] {
+                assert!(!allowed(sql, database_type), "{database_type:?}: {sql}");
+                assert!(check_auto_run(sql, database_type).is_err(), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_session_allows_backslashes_and_keeps_the_other_rules() {
+        let postgres = DatabaseType::Postgres;
+        for sql in [
+            r"SELECT * FROM t WHERE a LIKE 'x\_y%'",
+            r"SELECT '\x00'::bytea",
+            r"SELECT split_part(a, '\', 1) FROM t",
+        ] {
+            assert!(check_auto_run(sql, postgres).is_err(), "{sql}");
+            assert_eq!(check_new_session(sql, postgres), Ok(()), "{sql}");
+        }
+        for sql in [
+            // With standard strings, the first string ends before the comma.
+            r"SELECT 'x\', set_config('a', 'b', false)",
+            r"SELECT 'x\'; DROP TABLE t",
+            r"SELECT name'\', 1",
+            "COMMIT",
+            "SET standard_conforming_strings = off",
+            "SELECT 1 FOR SHARE",
+        ] {
+            assert!(check_new_session(sql, postgres).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_new_session_gives_the_reason_without_settings_advice() {
+        for (sql, reason) in [
+            (
+                "drop table t",
+                "The connection is read-only. Qrow cannot confirm that DROP only reads data.",
+            ),
+            (
+                "WITH d AS (delete from t) SELECT 1",
+                "The connection is read-only, and DELETE can change data or settings.",
+            ),
+            (
+                "EXPLAIN ANALYZE SELECT 1",
+                "EXPLAIN ANALYZE runs its statement. Use EXPLAIN without ANALYZE.",
+            ),
+        ] {
+            assert_eq!(
+                check_new_session(sql, DatabaseType::Postgres),
+                Err(reason.into())
+            );
         }
     }
 
