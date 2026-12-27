@@ -35,7 +35,8 @@ use transport::{Client, Server};
 use uuid::Uuid;
 
 /// The result of a tool call. Clients read the error text, so it must not
-/// contain secrets, server messages, or local paths.
+/// contain secrets or local paths. The only server messages in it are errors
+/// of the client's own statement.
 pub type Reply = Result<Value, Error>;
 pub type Error = Cow<'static, str>;
 /// Asks the host to call [`Service::tick`] soon. Any thread can call it.
@@ -100,11 +101,12 @@ struct Submission {
     connection: Uuid,
     sql: String,
     started: Instant,
+    timeout: Duration,
 }
 
 impl Submission {
     fn deadline(&self) -> Instant {
-        self.started + query::TIMEOUT
+        self.started + self.timeout
     }
 
     /// The record of an outcome, with the time that the query took.
@@ -138,9 +140,6 @@ impl Running {
         if !self.job.client.connected() {
             return Some(Err("Client disconnected.".into()));
         }
-        if self.job.deadline() <= Instant::now() {
-            return Some(Err("Query timed out.".into()));
-        }
         for event in self.worker.events.try_iter() {
             // Once connected, SQL may have reached the server. Never replay it.
             if matches!(event, Event::Connected) {
@@ -151,6 +150,10 @@ impl Running {
                 Ok(true) => return Some(Ok(())),
                 Err(message) => return Some(Err(message)),
             }
+        }
+        // After the events, so that the stage is current.
+        if self.job.deadline() <= Instant::now() {
+            return Some(Err(self.preview.stage.timed_out().into()));
         }
         self.worker
             .is_finished()
@@ -332,6 +335,7 @@ fn bridge_endpoint(path: Option<std::ffi::OsString>) -> PathBuf {
 struct Query {
     connection_id: Uuid,
     sql: String,
+    timeout_seconds: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -566,7 +570,9 @@ impl Service {
             let job = wait.job;
             let result: Result<Profile, Error> = match ended {
                 _ if !job.client.connected() => Err("Client disconnected.".into()),
-                _ if job.deadline() <= Instant::now() => Err("Sign-in timed out.".into()),
+                _ if job.deadline() <= Instant::now() => {
+                    Err(query::Stage::SigningIn.timed_out().into())
+                }
                 _ if !self.allowed.contains(&job.connection) => Err("Access revoked.".into()),
                 Err(Some(_)) => Err("Sign-in failed. Check the Sign-ins sidebar in Qrow.".into()),
                 Err(None) => Err("Sign-in cancelled.".into()),
@@ -683,7 +689,7 @@ impl Service {
                 continue;
             }
             if wait.job.deadline() <= now {
-                let message = "Sign-in timed out.";
+                let message = query::Stage::SigningIn.timed_out();
                 self.record(&wait.job.record(Severity::Error, message), host);
                 wait.job
                     .client
@@ -794,6 +800,7 @@ impl Service {
         match name {
             "run_query" => {
                 let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
+                let timeout = query::timeout(query.timeout_seconds)?;
                 let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
                     let message = "Blocked a query by the read-only rule";
                     let record = Record {
@@ -813,6 +820,7 @@ impl Service {
                     connection: query.connection_id,
                     sql: query.sql,
                     started: Instant::now(),
+                    timeout,
                 };
                 let record = Record {
                     sql: recorded_sql(&job.sql, query::MAX_SQL),
@@ -1255,6 +1263,7 @@ mod tests {
                 connection: Uuid::new_v4(),
                 sql: "SELECT 1".into(),
                 started,
+                timeout: Duration::from_secs(120),
             },
             worker,
             preview: Preview::new(Uuid::new_v4(), id),
@@ -1277,15 +1286,15 @@ mod tests {
             "Query completed: 1,000+ rows (1.42 s)"
         );
         assert_eq!(
-            with_duration("Query timed out.", Duration::from_secs(120)),
-            "Query timed out (120.00 s)"
+            with_duration("Query cancelled.", Duration::from_secs(120)),
+            "Query cancelled (120.00 s)"
         );
         assert_eq!(
             with_duration(
-                "Query failed. Check the connection and SQL in Qrow.",
+                "Could not connect. Check the connection in Qrow.",
                 Duration::from_millis(450),
             ),
-            "Query failed. Check the connection and SQL in Qrow. (0.45 s)"
+            "Could not connect. Check the connection in Qrow. (0.45 s)"
         );
         assert_eq!(truncate_utf8("SELECT 1", 100), "SELECT 1");
         assert_eq!(truncate_utf8("SELECT '長い'", 11), "SELECT '長");

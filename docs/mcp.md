@@ -90,7 +90,12 @@ of the connection. You cannot turn this off. Qrow applies the
 each query.
 
 If Qrow blocks a query, the client receives the reason, for example the keyword
-that can change data. The client can then correct the SQL.
+that can change data. If the database reports an error in the statement, the
+client receives the message of the database, for example the name of an unknown
+column. Qrow removes stack traces and the credentials and parameters of URLs.
+A message can still contain names and values from your data. The client can
+then correct the SQL. For errors of the connection or the sign-in, the client
+receives only general text, because the details can contain secrets.
 
 Each query uses a separate session with the connection's credentials. It
 cannot use a tab's transaction or change the editor. Use a database account
@@ -153,11 +158,15 @@ the app first.
 | `list_connections` | Read connection IDs, names, dialects, notes and dbt availability. |
 | `catalog_list_schemas`, `catalog_search`, `catalog_describe_table` | Read cached schemas, tables, views and columns. Refresh missing data in Qrow. |
 | `dbt_search`, `dbt_describe`, `dbt_lineage` | Read the index of the attached manifest. |
-| `run_query` | Send a connection ID and one read-only SQL statement of up to 64 KiB. |
+| `run_query` | Send a connection ID and one read-only SQL statement of up to 64 KiB. Optionally send `timeout_seconds`. |
 | `read_results` | Send the connection ID, result ID and next offset to read another page from the same client session. |
 
-Qrow accepts up to eight clients and four concurrent queries. After two
-minutes, or if the client cancels or disconnects, Qrow requests cancellation.
+Qrow accepts up to eight clients and four concurrent queries. A query has two
+minutes, which include the connection and the sign-in. The client can set
+`timeout_seconds` from 1 to 600. After this time, the client receives an error
+that tells what the query waited for: the connection, the sign-in, the database,
+or the rows. The client can have its own, shorter limit. After the time limit,
+or if the client cancels or disconnects, Qrow requests cancellation.
 The database can take longer to stop. See [Review queries in
 Activity](#review-queries-in-activity) to inspect the SQL, row count, and
 duration of MCP queries.

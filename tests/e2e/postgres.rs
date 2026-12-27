@@ -872,5 +872,24 @@ fn mcp_enforces_read_only_on_a_writable_postgres_profile(cx: &mut TestAppContext
         .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
         .unwrap();
     assert_eq!(result["rows"], json!([["t", "1"]]));
+    let sql = "SELECT relnam FROM pg_class";
+    let error = client
+        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "Query failed: 42703: column \"relnam\" does not exist\nAt character 8 of the SQL.\n\
+         Hint: Perhaps you meant to reference the column \"pg_class.relname\"."
+    );
+    let sql = "SELECT pg_sleep(30)";
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id":id,"sql":sql,"timeout_seconds":2}),
+        )
+        .unwrap_err();
+    assert!(error.contains("finish the query"), "{error}");
     assert!(!app.saved().profiles[0].read_only);
 }

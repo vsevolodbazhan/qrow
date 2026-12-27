@@ -280,7 +280,7 @@ impl Operation {
                 self.cancelled = true;
                 return Ok(());
             }
-            return Err(QueryError(format!("{}: {}", error.error_name, error.message)).into());
+            return Err(QueryError::new(format!("{}: {}", error.error_name, error.message)).into());
         }
         if self.cancel.requested.load(Ordering::SeqCst) {
             self.cancelled = true;

@@ -136,7 +136,7 @@ impl Session for FakeSession {
         self.progress_polls = (sql == "SELECT progress").then_some(0);
         self.cancelled.store(false, Ordering::SeqCst);
         if sql == "broken" {
-            return Err(qrow::connector::QueryError("syntax error".into()).into());
+            return Err(qrow::connector::QueryError::new("syntax error".into()).into());
         }
         Ok(Arc::new(Cancel(
             self.cancelled.clone(),
@@ -1479,9 +1479,11 @@ fn a_missing_sign_in_fails_before_connecting_and_never_submits_sql() {
                 message,
                 disconnected,
                 sign_in_required,
+                statement_error,
             } => {
                 assert_eq!(message, "Sign in again");
                 assert!(disconnected && sign_in_required);
+                assert_eq!(statement_error, None);
                 break;
             }
             Event::Running | Event::Connected => panic!("SQL must not run"),
@@ -2193,7 +2195,7 @@ impl Session for ScriptedSession {
             .pop_front()
             .expect("scripted reply for statement");
         if let ScriptedReply::Error(message) = reply {
-            return Err(qrow::connector::QueryError(message).into());
+            return Err(qrow::connector::QueryError::new(message).into());
         }
         self.current = Some(reply);
         Ok(Arc::new(Cancel(
@@ -2256,7 +2258,7 @@ impl Session for ScriptedSession {
                     self.offset = end;
                     Ok(Batch { rows: slice })
                 } else {
-                    Err(qrow::connector::QueryError(error.clone()).into())
+                    Err(qrow::connector::QueryError::new(error.clone()).into())
                 }
             }
             _ => Ok(Batch { rows: vec![] }),

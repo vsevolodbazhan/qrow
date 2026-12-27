@@ -24,6 +24,17 @@ fn external_query_uses_saved_credentials_and_leaves_the_editor_alone(cx: &mut Te
         )
         .unwrap();
     assert_eq!(result["rows"], json!([["42"]]));
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id":id,"sql":"SELECT missing FROM VALUES (1) AS t(present)"}),
+        )
+        .unwrap_err();
+    assert!(error.contains("missing"), "{error}");
+    assert!(error.contains("present"), "{error}");
+    assert!(!error.contains("\tat "), "{error}");
     assert_eq!(app.saved().tabs[0].sql, "SELECT 'unchanged'");
     let log = app.activity(cx, id);
     assert!(

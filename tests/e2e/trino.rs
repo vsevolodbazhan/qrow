@@ -744,4 +744,10 @@ fn mcp_uses_the_trino_catalog_and_schema(cx: &mut TestAppContext) {
         .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
         .unwrap();
     assert_eq!(result["rows"], json!([["tpch", "tiny"]]));
+    let sql = "SELECT missing FROM nation";
+    let error = client
+        .tool(&app, cx, "run_query", json!({"connection_id":id,"sql":sql}))
+        .unwrap_err();
+    assert!(error.contains("COLUMN_NOT_FOUND"), "{error}");
+    assert!(error.contains("'missing'"), "{error}");
 }

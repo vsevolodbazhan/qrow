@@ -189,7 +189,7 @@ impl Session for FakeSession {
                     .unwrap()
                     .contains(schema)
                 {
-                    return Err(QueryError("Table list is unavailable".into()).into());
+                    return Err(QueryError::new("Table list is unavailable".into()).into());
                 }
                 self.columns = names(&[
                     "TABLE_CAT",
@@ -229,7 +229,7 @@ impl Session for FakeSession {
                         .contains(relation),
                 };
                 if broken {
-                    return Err(QueryError("View definition is invalid".into()).into());
+                    return Err(QueryError::new("View definition is invalid".into()).into());
                 }
                 self.columns = names(&[
                     "TABLE_SCHEM",

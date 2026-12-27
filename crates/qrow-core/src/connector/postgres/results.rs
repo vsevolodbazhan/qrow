@@ -16,21 +16,21 @@ pub(super) enum Mode {
 
 #[derive(Clone)]
 enum Failure {
-    Query(String),
+    Query(QueryError),
     Other(String),
 }
 
 impl Failure {
     fn of(error: &anyhow::Error) -> Self {
         if let Some(error) = error.downcast_ref::<QueryError>() {
-            Self::Query(error.0.clone())
+            Self::Query(error.clone())
         } else {
             Self::Other(format!("{error:#}"))
         }
     }
     fn error(self) -> anyhow::Error {
         match self {
-            Self::Query(message) => QueryError(message).into(),
+            Self::Query(error) => error.into(),
             Self::Other(message) => anyhow::anyhow!(message),
         }
     }
