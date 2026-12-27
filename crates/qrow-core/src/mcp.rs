@@ -93,8 +93,20 @@ pub trait Host {
         started: Option<&StartedRefresh>,
     ) -> Metadata;
     fn record(&mut self, connection: Uuid, entry: ActivityEntry);
+    /// Adds a query tab with the SQL of a client. It must not run the SQL or
+    /// change the selected tab. The error says why the host refuses the tab.
+    fn open_tab(&mut self, tab: NewTab) -> Result<(), Error>;
     /// The state that a user interface shows changed.
     fn changed(&mut self);
+}
+
+/// A query tab that a client asks for.
+pub struct NewTab {
+    pub connection: Uuid,
+    pub sql: String,
+    pub title: Option<String>,
+    /// The name that the client reported. Nothing proves it.
+    pub client: Option<String>,
 }
 
 /// The MCP access of one workspace. The default service is unavailable.
@@ -408,6 +420,13 @@ struct Query {
     connection_id: Uuid,
     sql: String,
     timeout_seconds: Option<u64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenTab {
+    connection_id: Uuid,
+    sql: String,
+    title: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -935,6 +954,25 @@ impl Service {
                 host.changed();
                 Ok(None)
             }
+            "tab_open" => {
+                let tab: OpenTab = serde_json::from_value(args).map_err(|_| INVALID)?;
+                query::check_text(&tab.sql)?;
+                if tab.sql.trim().is_empty() {
+                    return Err("The SQL is empty.".into());
+                }
+                let record = Record {
+                    sql: recorded_sql(&tab.sql, query::MAX_SQL),
+                    ..Record::new(id, client, Severity::Info, "Opened a query tab")
+                };
+                host.open_tab(NewTab {
+                    connection: tab.connection_id,
+                    sql: tab.sql,
+                    title: tab.title,
+                    client: client.info().map(|info| info.label().to_owned()),
+                })?;
+                self.record(&record, host);
+                Ok(Some(json!({"opened": true})))
+            }
             "query_read_results" => {
                 let page: Page = serde_json::from_value(args).map_err(|_| INVALID)?;
                 self.results
@@ -1056,9 +1094,9 @@ fn with_duration(message: &str, duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivityEntry, Arc, Authentication, Client, Duration, Host, Instant, Metadata, PathBuf,
-        Preview, Profile, Reply, Running, Service, StartedRefresh, Uuid, Value, Wake, Worker,
-        format_completed, json, truncate_utf8, with_duration,
+        ActivityEntry, Arc, Authentication, Client, Duration, Error, Host, Instant, Metadata,
+        NewTab, PathBuf, Preview, Profile, Reply, Running, Service, StartedRefresh, Uuid, Value,
+        Wake, Worker, format_completed, json, truncate_utf8, with_duration,
     };
     use crate::connector::DatabaseConnector;
     #[cfg(unix)]
@@ -1080,6 +1118,7 @@ mod tests {
         background: Option<mpsc::Receiver<Reply>>,
         refreshes: usize,
         activity: Vec<(Uuid, ActivityEntry)>,
+        tabs: Vec<NewTab>,
     }
 
     impl Host for TestHost {
@@ -1113,6 +1152,10 @@ mod tests {
         fn record(&mut self, connection: Uuid, entry: ActivityEntry) {
             self.activity.push((connection, entry));
         }
+        fn open_tab(&mut self, tab: NewTab) -> Result<(), Error> {
+            self.tabs.push(tab);
+            Ok(())
+        }
         fn changed(&mut self) {}
     }
 
@@ -1140,6 +1183,7 @@ mod tests {
                 background: None,
                 refreshes: 0,
                 activity: Vec::new(),
+                tabs: Vec::new(),
             };
             let mut service = Service::new(Some(dir.path()));
             service.restore(Some(dir.path()), &mut host);
@@ -1232,6 +1276,39 @@ mod tests {
             name: name.into(),
             ..Profile::default()
         }
+    }
+
+    #[test]
+    fn a_client_opens_a_tab_only_on_an_allowed_connection() {
+        let (shared, private) = (profile("shared"), profile("private"));
+        let (id, other) = (shared.id, private.id);
+        let mut mcp = Harness::new(vec![shared, private]);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.connect();
+        // Qrow does not run the SQL, so the read-only rule does not apply.
+        let sql = "UPDATE t SET a = 1";
+        for arguments in [
+            json!({"connection_id":other,"sql":sql}),
+            json!({"connection_id":id,"sql":" \n"}),
+            json!({"connection_id":id,"sql":"SELECT '\0'"}),
+            json!({"connection_id":id,"sql":"x".repeat(super::query::MAX_SQL + 1)}),
+            json!({"connection_id":id,"sql":sql,"run":true}),
+        ] {
+            mcp.call("tab_open", arguments).unwrap_err();
+        }
+        assert!(mcp.host.tabs.is_empty() && mcp.host.activity.is_empty());
+        let reply = mcp.call(
+            "tab_open",
+            json!({"connection_id":id,"sql":sql,"title":"Fix"}),
+        );
+        assert_eq!(reply, Ok(json!({"opened":true})));
+        let tab = &mcp.host.tabs[0];
+        assert_eq!((tab.connection, tab.sql.as_str()), (id, sql));
+        assert_eq!(tab.title.as_deref(), Some("Fix"));
+        assert_eq!(tab.client.as_deref(), Some("test"));
+        assert_eq!(mcp.host.activity.len(), 1);
+        assert!(!mcp.service.busy());
     }
 
     #[test]

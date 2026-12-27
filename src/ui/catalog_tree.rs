@@ -1917,26 +1917,7 @@ impl Qrow {
         }
         // The new tab must show, so the maximized assistant steps aside.
         self.uncover_workspace(window, cx);
-        let title: String = relation
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(MAX_TAB_TITLE)
-            .collect();
-        let title = if title.trim().is_empty() {
-            "Query"
-        } else {
-            title.trim()
-        };
-        let mut saved = SavedTab::new(1, Some(profile));
-        saved.title = unique_tab_title(title, |candidate| {
-            self.tabs
-                .iter()
-                .any(|tab| tab.saved.profile == Some(profile) && tab.saved.title == candidate)
-        });
-        saved.sql = sql.clone();
-        let tab = self.make_tab(saved, window, cx);
-        self.tabs.push(tab);
-        let index = self.tabs.len() - 1;
+        let index = self.add_titled_tab(profile, relation, sql.clone(), window, cx);
         self.activate(index, window, cx);
         self.run_tab_sql(index, sql, false, cx);
     }

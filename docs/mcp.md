@@ -101,10 +101,23 @@ then correct the SQL. For errors of the connection or the sign-in, the client
 receives only general text, because the details can contain secrets.
 
 Each query uses a separate session with the connection's credentials. It
-cannot use a tab's transaction or change the editor. Use a database account
+cannot use a tab's transaction or change the SQL of a tab. Use a database account
 with read-only permissions. SQL checks cannot detect all functions with side
 effects. A query can still read sensitive data or use substantial server
 resources.
+
+## Get SQL from a client
+
+A client can put SQL in a new query tab, for example a query that you asked it
+to write. Ask it to open the query in Qrow. The tab opens under the
+connection, behind the tab that you use. Your tab and the keyboard focus do not
+change. A notification shows the client and the title of the tab. Select **Show
+tab** to go to it.
+
+Qrow does not run this SQL. You run it, with the rules of your connection. The
+SQL can change data if the connection is not read-only, so read it first. A
+client cannot read, change, or close your tabs. It cannot add a tab to a
+connection that has 100 tabs.
 
 ## Review queries in Activity
 
@@ -115,6 +128,7 @@ if the client sent no name. Entries have:
 
 - The submitted SQL, with **Copy query** and **Open query in new tab**.
 - Blocked read-only statements (up to 4 KiB), with **Copy query**.
+- SQL that a client opened in a query tab.
 - The outcome, row count, and duration, without result rows.
 
 While an MCP query runs, the connection and the **Activity** button show the
@@ -163,6 +177,7 @@ the app first.
 | `dbt_search_models`, `dbt_describe_model`, `dbt_read_lineage` | Read the index of the attached manifest. |
 | `dbt_read_sql` | Read the compiled or raw SQL of a dbt model from the manifest. |
 | `query_run` | Send a connection ID and one read-only SQL statement of up to 64 KiB. Optionally send `timeout_seconds`. |
+| `tab_open` | Send a connection ID, SQL of up to 64 KiB, and optionally a title, to add a query tab. See [Get SQL from a client](#get-sql-from-a-client). |
 | `query_read_results` | Send the connection ID, result ID and next offset to read another page from the same client session. |
 
 The catalog tools read the cache of Qrow. If the cache does not have the data,

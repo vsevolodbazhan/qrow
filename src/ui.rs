@@ -991,6 +991,8 @@ struct PendingQuit {
 
 pub struct Qrow {
     mcp: crate::mcp::Service,
+    /// The tabs that MCP clients asked for since the last tick.
+    mcp_tabs: Vec<crate::mcp::NewTab>,
     settings: Settings,
     assistant: AssistantWorkspace,
     assistant_state: assistant_view::AssistantState,
@@ -1466,6 +1468,7 @@ impl Qrow {
                     .map(std::path::PathBuf::as_path)
                     .filter(|_| saver.is_some()),
             ),
+            mcp_tabs: Vec::new(),
             settings: workspace.settings,
             assistant: workspace.assistant,
             assistant_state,
@@ -2283,7 +2286,7 @@ impl Qrow {
     /// the next timed step (autosave, window bounds, quit, connection form
     /// save, or catalog tool call), or `None` when idle.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Duration> {
-        let mcp_delay = self.tick_mcp(cx);
+        let mcp_delay = self.tick_mcp(window, cx);
         let mut changed = self.drain_workers(cx);
         let catalog_changed = self.drain_catalogs(cx);
         if catalog_changed {
@@ -3223,6 +3226,36 @@ impl Qrow {
             .unwrap_or(0)
             + 1;
         let mut saved = SavedTab::new(number, profile);
+        saved.sql = sql;
+        let tab = self.make_tab(saved, window, cx);
+        self.tabs.push(tab);
+        self.tabs.len() - 1
+    }
+    /// Adds a tab on `profile` with a cleaned, unique form of `title`.
+    fn add_titled_tab(
+        &mut self,
+        profile: Uuid,
+        title: &str,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let title: String = title
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_TAB_TITLE)
+            .collect();
+        let title = if title.trim().is_empty() {
+            "Query"
+        } else {
+            title.trim()
+        };
+        let mut saved = SavedTab::new(1, Some(profile));
+        saved.title = unique_tab_title(title, |candidate| {
+            self.tabs
+                .iter()
+                .any(|tab| tab.saved.profile == Some(profile) && tab.saved.title == candidate)
+        });
         saved.sql = sql;
         let tab = self.make_tab(saved, window, cx);
         self.tabs.push(tab);

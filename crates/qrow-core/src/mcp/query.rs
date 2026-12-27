@@ -20,14 +20,20 @@ const MAX_ERROR: usize = 4 * 1024;
 pub(super) const RETENTION: Duration = Duration::from_secs(300);
 pub(super) const SIGN_IN_REQUIRED: &str = "Sign in to this connection in Qrow first.";
 
-/// The profile of a read-only session for `sql`, or why Qrow blocks the query.
-pub(super) fn prepare(mut profile: Profile, sql: &str) -> Result<Profile, Error> {
+/// Refuses SQL that is too long, or that an editor or a server cannot show.
+pub(super) fn check_text(sql: &str) -> Result<(), Error> {
     if sql.len() > MAX_SQL {
         return Err("The SQL is longer than 64 KiB. Shorten it.".into());
     }
     if sql.contains('\0') {
         return Err("The SQL contains a NUL character. Remove it.".into());
     }
+    Ok(())
+}
+
+/// The profile of a read-only session for `sql`, or why Qrow blocks the query.
+pub(super) fn prepare(mut profile: Profile, sql: &str) -> Result<Profile, Error> {
+    check_text(sql)?;
     match sql::statement_ranges_for(sql, profile.database_type).len() {
         1 => {}
         0 => return Err("The SQL has no statement. Send one read-only statement.".into()),

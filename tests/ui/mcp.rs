@@ -58,10 +58,10 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     let mut client = Client::enable(&app, cx, id);
     let tools = client.request(&app, cx, "tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     assert!(tools.iter().all(|t| {
         t["inputSchema"]["additionalProperties"] == false
-            && t["annotations"]["readOnlyHint"] == true
+            && t["annotations"]["readOnlyHint"] == (t["name"] != "tab_open")
             && t["annotations"]["destructiveHint"] == false
             && !t.to_string().contains("tab-edit")
     }));
@@ -614,6 +614,71 @@ fn mcp_trino_external_signs_in_reuses_and_renews(cx: &mut TestAppContext) {
         );
         assert_eq!(opens.load(Ordering::SeqCst), expected);
     }
+}
+
+#[gpui_kit::test]
+fn a_client_opens_a_tab_that_waits_for_the_user(cx: &mut TestAppContext) {
+    use crate::support::{assistant::editor_text, labelled};
+
+    let server = Server::new(false, vec![]);
+    let id = server.profile.id;
+    let credentials = MemoryCredentials::default();
+    credentials.set_password(id, "").unwrap();
+    let app = TestApp::launch_with(
+        cx,
+        Workspace {
+            profiles: vec![server.profile.clone()],
+            ..Workspace::default()
+        },
+        credentials,
+    );
+    let mut client = Client::enable(&app, cx, id);
+    app.type_sql(cx, "SELECT mine");
+    let before = app.saved().tabs.len();
+    let sql = "UPDATE orders\nSET total = 0";
+    for _ in 0..2 {
+        client
+            .tool(
+                &app,
+                cx,
+                "tab_open",
+                json!({"connection_id":id,"sql":sql,"title":"Reset\u{7} totals"}),
+            )
+            .unwrap();
+    }
+    app.wait_for(cx, "mcp-tab-opened");
+    app.wait_until(
+        cx,
+        "both tabs saved",
+        std::time::Duration::from_secs(5),
+        |_, _| app.saved().tabs.len() == before + 2,
+    );
+    // The selected tab and its text stay, and the second title is unique.
+    assert_eq!(
+        app.update(cx, |window, _| editor_text(window)).as_deref(),
+        Some("SELECT mine")
+    );
+    let tabs = app.saved().tabs;
+    assert_eq!(tabs[before].title, "Reset totals");
+    assert_ne!(tabs[before + 1].title, tabs[before].title);
+    assert!(tabs[before..].iter().all(|tab| tab.sql == sql));
+    app.update(cx, |window, _| {
+        assert!(labelled(window, "test opened a query tab").is_some());
+    });
+    app.click(cx, "show-mcp-tab");
+    app.wait_until(
+        cx,
+        "the tab of the client",
+        std::time::Duration::from_secs(5),
+        |window, _| editor_text(window).as_deref() == Some(sql),
+    );
+    app.wait_gone(cx, "mcp-tab-opened");
+    let activity = app.activity(cx, id);
+    assert!(
+        activity.contains("MCP (test): Opened a query tab"),
+        "{activity}"
+    );
+    assert!(server.requests().is_empty(), "Qrow must not run the SQL");
 }
 
 #[gpui_kit::test]

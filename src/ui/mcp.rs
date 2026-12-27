@@ -3,10 +3,16 @@
 use super::*;
 use crate::{
     activity::ActivityEntry,
-    mcp::{Host, Metadata, Service, StartedRefresh, Wake},
+    mcp::{Error, Host, Metadata, NewTab, Service, StartedRefresh, Wake},
 };
 use serde_json::Value;
 use std::path::Path;
+
+/// More tabs than a user opens. It stops a client that opens tabs in a loop.
+const MAX_CONNECTION_TABS: usize = 100;
+
+/// The toast about the last tab of a client. A new one replaces it.
+struct TabNotice;
 
 struct WindowHost<'a, 'b> {
     qrow: &'a mut Qrow,
@@ -48,6 +54,24 @@ impl Host for WindowHost<'_, '_> {
 
     fn record(&mut self, connection: Uuid, entry: ActivityEntry) {
         self.qrow.record_activity(connection, entry, self.cx);
+    }
+
+    fn open_tab(&mut self, tab: NewTab) -> Result<(), Error> {
+        let open = self
+            .qrow
+            .tabs
+            .iter()
+            .filter_map(|open| open.saved.profile)
+            .chain(self.qrow.mcp_tabs.iter().map(|waiting| waiting.connection))
+            .filter(|connection| *connection == tab.connection)
+            .count();
+        if open >= MAX_CONNECTION_TABS {
+            return Err(
+                "The connection has too many query tabs. Ask the user to close some.".into(),
+            );
+        }
+        self.qrow.mcp_tabs.push(tab);
+        Ok(())
     }
 
     fn changed(&mut self) {
@@ -100,7 +124,55 @@ impl Qrow {
         self.with_mcp(cx, |service, host| service.finish_sign_in(id, ended, host));
     }
 
-    pub(super) fn tick_mcp(&mut self, cx: &mut Context<Self>) -> Option<Duration> {
-        self.with_mcp(cx, |service, host| service.tick(host))
+    pub(super) fn tick_mcp(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Duration> {
+        let delay = self.with_mcp(cx, |service, host| service.tick(host));
+        for tab in std::mem::take(&mut self.mcp_tabs) {
+            self.add_mcp_tab(tab, window, cx);
+        }
+        delay
+    }
+
+    /// Adds the tab of a client behind the selected tab, so that the user can
+    /// continue to type. A toast tells about it.
+    fn add_mcp_tab(&mut self, tab: NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        let title = tab.title.as_deref().unwrap_or_default();
+        let index = self.add_titled_tab(tab.connection, title, tab.sql, window, cx);
+        self.changed(cx);
+        let saved = &self.tabs[index].saved;
+        let id = saved.id;
+        let owner = cx.weak_entity();
+        let show = toast::ToastAction {
+            id: "show-mcp-tab",
+            label: "Show tab",
+            primary: false,
+            on_click: std::rc::Rc::new(move |window, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    if !this.dialog_open() {
+                        this.activity_event(
+                            &activity_view::ActivityViewEvent::ShowTab(id),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }),
+        };
+        let client = tab.client.as_deref().unwrap_or("An MCP client");
+        window.push_notification(
+            toast::notice_with_actions(
+                toast::NotificationType::Info,
+                "mcp-tab-opened",
+                format!("{client} opened a query tab"),
+                None,
+                Some(saved.title.clone().into()),
+                vec![show],
+            )
+            .id::<TabNotice>(),
+            cx,
+        );
     }
 }
