@@ -106,6 +106,29 @@ with read-only permissions. SQL checks cannot detect all functions with side
 effects. A query can still read sensitive data or use substantial server
 resources.
 
+## Profile a table or a view
+
+A client can ask what the columns of a table contain: the number of NULLs, the
+number of distinct values, the lowest and highest value, and frequent values.
+
+By default, Qrow reads only the first rows, at most 1,000, and computes the
+profile on this computer. The values describe these rows. They are not a random
+sample. The result tells the client if these are all rows. This is cheap for
+most tables. It can be expensive for a view, which runs its own query, and with
+a filter that few rows match. The time limit is thus one minute.
+
+A client can ask for a full scan. The database then reads all rows that match
+the filter, which can be slow and expensive. The client must name the columns,
+at most 20. The profile then has the exact number of rows and NULLs, but no
+frequent values. Trino and Kyuubi estimate the number of distinct values;
+Postgres counts them. Some types, for example arrays and JSON, have only the
+number of NULLs. The time limit is two minutes. Both time limits include the
+connection, and the client can change them.
+
+Qrow does not estimate the cost before a scan. To limit the cost, set limits
+for the database account. [Activity](#review-queries-in-activity) shows the SQL
+of each profile.
+
 ## Get SQL from a client
 
 A client can put SQL in a new query tab, for example a query that you asked it
@@ -174,6 +197,7 @@ the app first.
 | --- | --- |
 | `connection_list` | Read connection IDs, names, dialects, notes and dbt availability. |
 | `catalog_list_schemas`, `catalog_list_relations`, `catalog_search`, `catalog_describe_relation` | Read schemas, tables, views and columns from the schema catalog. |
+| `catalog_profile_relation` | Send a connection ID, a schema and a table or view, and optionally `columns`, `filter`, `full_scan` and `timeout_seconds`. See [Profile a table or a view](#profile-a-table-or-a-view). |
 | `dbt_search_models`, `dbt_describe_model`, `dbt_read_lineage` | Read the index of the attached manifest. |
 | `dbt_read_sql` | Read the compiled or raw SQL of a dbt model from the manifest. |
 | `query_run` | Send a connection ID and one read-only SQL statement of up to 64 KiB. Optionally send `timeout_seconds`. |

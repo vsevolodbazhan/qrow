@@ -750,4 +750,32 @@ fn mcp_uses_the_trino_catalog_and_schema(cx: &mut TestAppContext) {
         .unwrap_err();
     assert!(error.contains("COLUMN_NOT_FOUND"), "{error}");
     assert!(error.contains("'missing'"), "{error}");
+    let mut profile = |arguments: serde_json::Value| {
+        client
+            .tool(&app, cx, "catalog_profile_relation", arguments)
+            .unwrap()
+    };
+    let sample = profile(json!({"connection_id":id,"schema":"tiny","relation":"nation"}));
+    assert_eq!(
+        (&sample["rows"], &sample["complete"]),
+        (&json!(25), &json!(true))
+    );
+    let scan = profile(
+        json!({"connection_id":id,"schema":"tiny","relation":"orders",
+        "columns":["orderkey", "orderdate", "orderstatus"],"full_scan":true}),
+    );
+    assert_eq!(
+        (&scan["rows"], &scan["approximate_distinct"]),
+        (&json!(15000), &json!(true))
+    );
+    let columns = &scan["columns"];
+    assert_eq!(
+        (&columns[0]["min"], &columns[0]["max"]),
+        (&json!("1"), &json!("60000"))
+    );
+    assert_eq!(columns[1]["min"], "1992-01-01");
+    assert_eq!(
+        (&columns[2]["distinct"], &columns[2]["nulls"]),
+        (&json!(3), &json!(0))
+    );
 }

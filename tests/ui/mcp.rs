@@ -58,7 +58,7 @@ fn mcp_exposes_only_granted_connections_and_revokes_pages(cx: &mut TestAppContex
     let mut client = Client::enable(&app, cx, id);
     let tools = client.request(&app, cx, "tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     assert!(tools.iter().all(|t| {
         t["inputSchema"]["additionalProperties"] == false
             && t["annotations"]["readOnlyHint"] == (t["name"] != "tab_open")

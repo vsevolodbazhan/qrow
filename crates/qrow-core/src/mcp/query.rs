@@ -181,6 +181,10 @@ impl Preview {
         self.rows.len()
     }
 
+    pub(super) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
     pub(super) fn truncated(&self) -> bool {
         self.truncated
     }

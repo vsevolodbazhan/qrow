@@ -6,6 +6,7 @@
 //! metadata, and calls [`Service::tick`] after each wake.
 mod audit;
 mod clients;
+mod profile;
 mod protocol;
 mod query;
 mod transport;
@@ -48,6 +49,8 @@ const MAX_LOOKUPS: usize = 32;
 /// Shorter than the tool time limit of common clients. A refresh continues
 /// after it, so a later call finds the data.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(45);
+/// The longest arguments of a metadata call, in bytes of JSON.
+const MAX_LOOKUP_ARGUMENTS: usize = 8 * 1024;
 const LOOKUP_POLL: Duration = Duration::from_millis(50);
 /// Cap the SQL of a blocked query in the audit log and in Activity so repeated
 /// rejected calls cannot quickly evict their history.
@@ -145,6 +148,8 @@ struct Submission {
     sql: String,
     started: Instant,
     timeout: Duration,
+    /// Set when the rows become a profile instead of a result.
+    profile: Option<profile::Job>,
 }
 
 impl Submission {
@@ -188,9 +193,16 @@ struct Lookup {
     deadline: Instant,
     refresh: Option<StartedRefresh>,
     background: Option<mpsc::Receiver<Reply>>,
+    /// The profile that starts after the catalog has the columns.
+    profile: Option<profile::Request>,
 }
 
 impl Lookup {
+    fn answer(&self, reply: Reply) {
+        self.client
+            .send(protocol::reply(self.request.clone(), reply));
+    }
+
     /// The reply, or `None` while the call waits.
     fn poll(&mut self, host: &mut dyn Host) -> Option<Reply> {
         if self.background.is_none() {
@@ -417,7 +429,9 @@ fn bridge_endpoint(path: Option<std::ffi::OsString>) -> PathBuf {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
-    connection_id: Uuid,
+    /// The call checks it for all tools.
+    #[serde(rename = "connection_id")]
+    _connection: Uuid,
     sql: String,
     timeout_seconds: Option<u64>,
 }
@@ -825,7 +839,10 @@ impl Service {
                 host.changed();
                 continue;
             }
-            let reply = outcome.and_then(|()| query.preview.page(0));
+            let reply = outcome.and_then(|()| match &query.job.profile {
+                Some(profile) => profile.reply(&query.preview),
+                None => query.preview.page(0),
+            });
             match &reply {
                 Ok(_) => {
                     let message = format_completed(
@@ -835,11 +852,14 @@ impl Service {
                     );
                     let record = query.job.exact_record(Severity::Info, &message);
                     self.record(&record, host);
-                    if self.results.len() >= MAX_RESULTS {
-                        self.results.remove(0);
+                    // The client does not know the rows of a profile.
+                    if query.job.profile.is_none() {
+                        if self.results.len() >= MAX_RESULTS {
+                            self.results.remove(0);
+                        }
+                        query.preview.expires = Instant::now() + query::RETENTION;
+                        self.results.push(query.preview);
                     }
-                    query.preview.expires = Instant::now() + query::RETENTION;
-                    self.results.push(query.preview);
                 }
                 Err(message) => self.record(&query.job.record(Severity::Error, message), host),
             }
@@ -867,9 +887,11 @@ impl Service {
                 continue;
             }
             match lookup.poll(host) {
-                Some(reply) => lookup
-                    .client
-                    .send(protocol::reply(lookup.request, clean_metadata(reply))),
+                Some(reply) => match self.finish_lookup(&lookup, reply, host) {
+                    Ok(None) => {}
+                    Ok(Some(value)) => lookup.answer(Ok(value)),
+                    Err(message) => lookup.answer(Err(message)),
+                },
                 None => self.lookups.push(lookup),
             }
         }
@@ -918,41 +940,39 @@ impl Service {
             "query_run" => {
                 let query: Query = serde_json::from_value(args).map_err(|_| INVALID)?;
                 let timeout = query::timeout(query.timeout_seconds)?;
-                let profile = query::prepare(profile.clone(), &query.sql).inspect_err(|_| {
-                    let message = "Blocked a query by the read-only rule";
-                    let record = Record {
-                        sql: recorded_sql(&query.sql, MAX_BLOCKED_SQL),
-                        blocked: true,
-                        ..Record::new(id, client, Severity::Info, message)
-                    };
-                    self.record(&record, host);
-                })?;
-                if self.active_count() >= MAX_RUNNING {
-                    return Err("Too many active queries. Try again later.".into());
-                }
-                let job = Submission {
-                    id: Uuid::new_v4(),
-                    client: client.clone(),
-                    request: request.clone(),
-                    connection: query.connection_id,
-                    sql: query.sql,
-                    started: Instant::now(),
+                self.submit(
+                    client,
+                    request,
+                    profile.clone(),
+                    query.sql,
                     timeout,
-                };
-                let record = Record {
-                    sql: recorded_sql(&job.sql, query::MAX_SQL),
-                    ..job.exact_record(Severity::Info, "Submitted query")
-                };
-                self.record(&record, host);
-                if let Authentication::Oidc { sign_in } = profile.authentication
-                    && host.sign_in_pending(sign_in)
-                {
-                    self.waiting.push(WaitingSignIn { job, sign_in });
-                } else {
-                    self.start_worker(job, profile, true, host);
-                }
-                host.changed();
+                    None,
+                    host,
+                )?;
                 Ok(None)
+            }
+            "catalog_profile_relation" => {
+                let profile: profile::Request =
+                    serde_json::from_value(args).map_err(|_| INVALID)?;
+                profile.check()?;
+                let arguments = profile.describe();
+                if arguments.to_string().len() > MAX_LOOKUP_ARGUMENTS {
+                    return Err(INVALID.into());
+                }
+                self.look_up(
+                    Lookup {
+                        client: client.clone(),
+                        request: request.clone(),
+                        connection: id,
+                        tool: "catalog-describe-relation",
+                        arguments,
+                        deadline: Instant::now() + LOOKUP_TIMEOUT,
+                        refresh: None,
+                        background: None,
+                        profile: Some(profile),
+                    },
+                    host,
+                )
             }
             "tab_open" => {
                 let tab: OpenTab = serde_json::from_value(args).map_err(|_| INVALID)?;
@@ -993,30 +1013,121 @@ impl Service {
                 if args.get("version").is_some()
                     || args["patterns"].as_array().is_some_and(|v| v.len() > 20)
                     || args["columns"].as_array().is_some_and(|v| v.len() > 50)
-                    || args.to_string().len() > 8192
+                    || args.to_string().len() > MAX_LOOKUP_ARGUMENTS
                 {
                     return Err(INVALID.into());
                 }
-                let mut lookup = Lookup {
-                    client: client.clone(),
-                    request: request.clone(),
-                    connection: id,
-                    tool: source,
-                    arguments: args,
-                    deadline: Instant::now() + LOOKUP_TIMEOUT,
-                    refresh: None,
-                    background: None,
-                };
-                if let Some(reply) = lookup.poll(host) {
-                    return clean_metadata(reply).map(Some);
-                }
-                if self.lookups.len() >= MAX_LOOKUPS {
-                    return Err("Too many metadata calls wait. Try again later.".into());
-                }
-                self.lookups.push(lookup);
-                Ok(None)
+                self.look_up(
+                    Lookup {
+                        client: client.clone(),
+                        request: request.clone(),
+                        connection: id,
+                        tool: source,
+                        arguments: args,
+                        deadline: Instant::now() + LOOKUP_TIMEOUT,
+                        refresh: None,
+                        background: None,
+                        profile: None,
+                    },
+                    host,
+                )
             }
         }
+    }
+
+    /// Answers the call now, or keeps it until the metadata is ready.
+    fn look_up(&mut self, mut lookup: Lookup, host: &mut dyn Host) -> Result<Option<Value>, Error> {
+        if let Some(reply) = lookup.poll(host) {
+            return self.finish_lookup(&lookup, reply, host);
+        }
+        if self.lookups.len() >= MAX_LOOKUPS {
+            return Err("Too many metadata calls wait. Try again later.".into());
+        }
+        self.lookups.push(lookup);
+        Ok(None)
+    }
+
+    /// The reply to the client, or `None` when a query of the call started.
+    fn finish_lookup(
+        &mut self,
+        lookup: &Lookup,
+        reply: Reply,
+        host: &mut dyn Host,
+    ) -> Result<Option<Value>, Error> {
+        let value = clean_metadata(reply)?;
+        let Some(request) = &lookup.profile else {
+            return Ok(Some(value));
+        };
+        let profile = host
+            .profiles()
+            .iter()
+            .find(|p| p.id == lookup.connection && self.allowed.contains(&p.id))
+            .cloned()
+            .ok_or("Connection not available.")?;
+        let (sql, job) = request.plan(&value, profile.database_type)?;
+        let timeout = request.timeout()?;
+        self.submit(
+            &lookup.client,
+            &lookup.request,
+            profile,
+            sql,
+            timeout,
+            Some(job),
+            host,
+        )?;
+        Ok(None)
+    }
+
+    /// Starts the SQL of a client in its own read-only session. `job` tells
+    /// what the rows mean when the client did not write the SQL.
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &mut self,
+        client: &Client,
+        request: &Value,
+        profile: Profile,
+        sql: String,
+        timeout: Duration,
+        job: Option<profile::Job>,
+        host: &mut dyn Host,
+    ) -> Result<(), Error> {
+        let connection = profile.id;
+        let profile = query::prepare(profile, &sql).inspect_err(|_| {
+            let message = "Blocked a query by the read-only rule";
+            let record = Record {
+                sql: recorded_sql(&sql, MAX_BLOCKED_SQL),
+                blocked: true,
+                ..Record::new(connection, client, Severity::Info, message)
+            };
+            self.record(&record, host);
+        })?;
+        if self.active_count() >= MAX_RUNNING {
+            return Err("Too many active queries. Try again later.".into());
+        }
+        let job = Submission {
+            id: Uuid::new_v4(),
+            client: client.clone(),
+            request: request.clone(),
+            connection,
+            sql,
+            started: Instant::now(),
+            timeout,
+            profile: job,
+        };
+        let record = Record {
+            sql: recorded_sql(&job.sql, query::MAX_SQL),
+            ..job.exact_record(Severity::Info, "Submitted query")
+        };
+        self.record(&record, host);
+        if let Authentication::Oidc { sign_in } = profile.authentication
+            && host.sign_in_pending(sign_in)
+        {
+            self.waiting.push(WaitingSignIn { job, sign_in });
+        } else {
+            self.start_worker(job, profile, true, host);
+        }
+        host.changed();
+        Ok(())
     }
 }
 
@@ -1279,6 +1390,48 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_needs_known_columns_and_a_read_only_filter() {
+        let shared = profile("shared");
+        let id = shared.id;
+        let mut mcp = Harness::new(vec![shared]);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.connect();
+        mcp.host.metadata = json!({"schema":"s","relation":"t","kind":"table","column_count":1,
+            "columns":[{"name":"id","data_type":"int"}]});
+        let mut error = |extra: Value| {
+            let mut arguments = json!({"connection_id":id,"schema":"s","relation":"t"});
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            mcp.call("catalog_profile_relation", arguments).unwrap_err()
+        };
+        for (extra, expected) in [
+            (json!({"full_scan":true}), "Name 1 to 20 columns"),
+            (
+                json!({"full_scan":true,"columns":vec!["id"; 21]}),
+                "Name 1 to 20 columns",
+            ),
+            (json!({"columns":[]}), "Name 1 to 50 columns"),
+            (json!({"columns":["nope"]}), "no column nope"),
+            (json!({"timeout_seconds":601}), "from 1 to 600"),
+            (json!({"filter":"x".repeat(4097)}), "longer than 4 KiB"),
+            (
+                json!({"filter":"true); DELETE FROM t WHERE (true"}),
+                "one statement",
+            ),
+            (json!({"limit":5}), "Invalid tool arguments"),
+        ] {
+            let error = error(extra);
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(!mcp.service.busy());
+        // Only the SQL with the bad filter reached the read-only check.
+        assert_eq!(mcp.host.activity.len(), 1);
+    }
+
+    #[test]
     fn a_client_opens_a_tab_only_on_an_allowed_connection() {
         let (shared, private) = (profile("shared"), profile("private"));
         let (id, other) = (shared.id, private.id);
@@ -1522,6 +1675,7 @@ mod tests {
         let started = Instant::now();
         Running {
             job: super::Submission {
+                profile: None,
                 id: Uuid::new_v4(),
                 client: Client::new(id, mpsc::sync_channel(1).0),
                 request: json!(1),

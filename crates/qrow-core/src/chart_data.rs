@@ -524,8 +524,9 @@ pub fn classify_columns(columns: &[Column], rows: &Rows) -> Vec<ColumnRole> {
         .collect()
 }
 
-fn classify_column(column: &Column, col_ix: usize, rows: &Rows) -> ColumnRole {
-    let lower = column.data_type.trim().to_ascii_lowercase();
+/// The role that a server type declares, or `None` for text and other types.
+pub(crate) fn declared_role(data_type: &str) -> Option<ColumnRole> {
+    let lower = data_type.trim().to_ascii_lowercase();
     let base = lower
         .split(['(', '<', '['])
         .next()
@@ -556,7 +557,7 @@ fn classify_column(column: &Column, col_ix: usize, rows: &Rows) -> ColumnRole {
             | "uinteger"
             | "ubigint"
     ) {
-        return ColumnRole::Numeric;
+        return Some(ColumnRole::Numeric);
     }
     if matches!(
         base,
@@ -572,9 +573,15 @@ fn classify_column(column: &Column, col_ix: usize, rows: &Rows) -> ColumnRole {
             | "time with time zone"
             | "time without time zone"
     ) {
-        return ColumnRole::Temporal;
+        return Some(ColumnRole::Temporal);
     }
+    None
+}
 
+fn classify_column(column: &Column, col_ix: usize, rows: &Rows) -> ColumnRole {
+    if let Some(role) = declared_role(&column.data_type) {
+        return role;
+    }
     // Check up to 10 non-null sample values for ISO dates/timestamps in
     // string columns (common when queries format dates with `DATE_FORMAT`).
     let mut sampled = 0usize;

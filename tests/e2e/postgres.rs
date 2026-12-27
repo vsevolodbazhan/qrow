@@ -864,7 +864,14 @@ fn mcp_reads_a_catalog_that_qrow_never_loaded(cx: &mut TestAppContext) {
     let id = workspace.profiles[0].id;
     let app = TestApp::launch_with(cx, workspace, credentials);
     app.run_complete(cx, &format!("CREATE SCHEMA {schema}"));
-    app.run_complete(cx, &format!("CREATE TABLE {schema}.flights (fare INT)"));
+    app.run_complete(
+        cx,
+        &format!(
+            "CREATE TABLE {schema}.flights AS SELECT n % 3 AS fare, 'a' || n AS code, \
+             n % 2 = 0 AS direct, NULL::uuid AS missing, ARRAY[n] AS legs, \
+             now() + n * interval '1 day' AS leaves_at FROM (SELECT generate_series(1, 1500) AS n) s"
+        ),
+    );
     // After the restart, no tab has a session.
     let app = app.relaunch(cx);
     let mut client = Client::enable(&app, cx, id);
@@ -886,6 +893,46 @@ fn mcp_reads_a_catalog_that_qrow_never_loaded(cx: &mut TestAppContext) {
         )
         .unwrap();
     assert_eq!(tables["relations"][0]["name"], "flights");
+    let mut profile = |arguments: serde_json::Value| {
+        client
+            .tool(&app, cx, "catalog_profile_relation", arguments)
+            .unwrap()
+    };
+    let sample = profile(json!({"connection_id":id,"schema":schema,"relation":"flights"}));
+    assert_eq!(
+        (&sample["rows"], &sample["complete"]),
+        (&json!(1000), &json!(false))
+    );
+    assert_eq!(sample["columns"][0]["distinct"], 3);
+    assert_eq!(sample["columns"][0]["top_values"][0]["value"], "1");
+    let scan = profile(
+        json!({"connection_id":id,"schema":schema,"relation":"flights",
+        "columns":["fare", "code", "direct", "missing", "legs", "leaves_at"],
+        "full_scan":true,"filter":"fare > 0 -- all fares"}),
+    );
+    assert_eq!(
+        (&scan["rows"], &scan["complete"]),
+        (&json!(1000), &json!(true))
+    );
+    let columns = &scan["columns"];
+    assert_eq!(
+        columns[0],
+        json!({"name":"fare","data_type":"integer","nulls":0,"distinct":2,"min":"1","max":"2","top_values":[]})
+    );
+    assert_eq!(columns[1]["distinct"], 1000);
+    assert_eq!(
+        (&columns[2]["distinct"], &columns[2]["min"]),
+        (&json!(2), &json!(null))
+    );
+    assert_eq!(
+        (&columns[3]["nulls"], &columns[3]["distinct"]),
+        (&json!(1000), &json!(0))
+    );
+    assert_eq!(
+        (&columns[4]["nulls"], &columns[4]["distinct"]),
+        (&json!(0), &json!(null))
+    );
+    assert!(columns[5]["min"].is_string());
 }
 
 #[gpui_kit::test]

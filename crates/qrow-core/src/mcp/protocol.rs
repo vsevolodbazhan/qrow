@@ -1,5 +1,5 @@
 //! The public MCP surface is a closed subset of the assistant capabilities.
-use super::{Client, Reply, clients, query};
+use super::{Client, Reply, clients, profile, query};
 use crate::assistant::broker::MAX_TOOL_OUTPUT_BYTES;
 use serde_json::{Value, json};
 use std::{borrow::Cow, sync::OnceLock};
@@ -10,6 +10,7 @@ Start by calling connection_list to see available connection IDs, dialects (post
 connection notes, and whether a dbt project is attached. \
 Use catalog_list_schemas, catalog_list_relations, catalog_search, catalog_describe_relation, and dbt_* tools \
 to inspect schema and model metadata before writing SQL. \
+Use catalog_profile_relation to learn what the columns contain. \
 Use query_run for one read-only SQL statement; prefer LIMIT and selective columns because previews \
 are bounded to 1,000 rows and 4 MiB. Use query_read_results with next_offset to page through a completed \
 result without re-running the query. \
@@ -129,6 +130,14 @@ fn definitions() -> Vec<Value> {
         json!({"name":"query_read_results","description":"Read another page from this client's recent query without running it again. Skip omitted_row_offsets.",
             "inputSchema":{"type":"object","properties":{"connection_id":uuid,"result_id":uuid,"offset":offset},"required":["connection_id","result_id","offset"],"additionalProperties":false},
             "annotations":local_read_only}),
+        json!({"name":"catalog_profile_relation","description":"Profile the columns of a table or view: NULLs, distinct values, min, max and frequent values. By default it reads only the first rows, at most 1,000, so the values describe these rows and not the whole table; complete is true when they are all rows. full_scan makes the database read all rows that match filter, which can be slow and expensive on a large table: use it only when you need exact totals, name the columns, and filter by a partition or an index. filter is a SQL condition without WHERE. A view runs its own query.",
+            "inputSchema":{"type":"object","properties":{"connection_id":uuid,"schema":{"type":"string"},"relation":{"type":"string"},
+                "columns":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":profile::MAX_COLUMNS,"description":"Required for full_scan, with at most 20 names."},
+                "filter":{"type":"string","maxLength":4096},
+                "full_scan":{"type":"boolean","default":false},
+                "timeout_seconds":{"type":"integer","minimum":1,"maximum":query::MAX_TIMEOUT,"description":"The default is 60, or 120 for full_scan."}},
+                "required":["connection_id","schema","relation"],"additionalProperties":false},
+            "annotations":query_read_only}),
         json!({"name":"tab_open","description":"Open SQL in a new query tab of the user's Qrow window. Qrow does not run it: the user reviews it and decides. Use it for a query that the user wants to keep, edit or run, not for your own queries. The title is a few words.",
             "inputSchema":{"type":"object","properties":{"connection_id":uuid,"sql":{"type":"string","minLength":1,"maxLength":query::MAX_SQL},"title":{"type":"string","maxLength":crate::model::MAX_TAB_TITLE}},"required":["connection_id","sql"],"additionalProperties":false},
             "annotations":opens_tab}),
@@ -249,7 +258,11 @@ impl Session {
                 };
                 if !matches!(
                     name,
-                    "query_run" | "connection_list" | "query_read_results" | "tab_open"
+                    "query_run"
+                        | "connection_list"
+                        | "query_read_results"
+                        | "tab_open"
+                        | "catalog_profile_relation"
                 ) && metadata_tool(name).is_none()
                 {
                     error(id, -32602, "Unknown tool")

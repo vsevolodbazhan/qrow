@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod model;
 pub mod oidc;
 pub mod pagination;
+pub mod profile;
 pub mod sql;
 pub mod storage;
 #[doc(hidden)]
