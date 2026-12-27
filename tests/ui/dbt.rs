@@ -1338,16 +1338,17 @@ fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAp
     let relation = dbt_manifest::model_alias(1);
     let model = dbt_manifest::model_id(1);
     let base = json!({"connection_id":id});
-    let _ = client.tool(&app, cx, "catalog_list_schemas", base.clone());
-    app.wait_until(cx, "the MCP catalog", TIMEOUT, |_, cx| {
-        app.qrow.upgrade().unwrap().read(cx).catalog_loaded(id)
-    });
     for (name, args, expected) in [
         ("catalog_list_schemas", base.clone(), schema.as_str()),
         (
             "catalog_search",
             json!({"connection_id":id,"column_pattern":"booking*"}),
             "booking_id",
+        ),
+        (
+            "catalog_list_tables",
+            json!({"connection_id":id,"schema":schema,"pattern":relation}),
+            relation.as_str(),
         ),
         (
             "catalog_describe_table",
@@ -1361,6 +1362,11 @@ fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAp
             model.as_str(),
         ),
         (
+            "dbt_read_sql",
+            json!({"connection_id":id,"model":model,"code":"raw"}),
+            "\"code\":\"raw\"",
+        ),
+        (
             "dbt_lineage",
             json!({"connection_id":id,"model":model}),
             "resource_count",
@@ -1369,6 +1375,26 @@ fn mcp_reads_the_local_catalog_and_dbt_index_without_credentials(cx: &mut TestAp
         let value = client.tool(&app, cx, name, args).unwrap().to_string();
         assert!(value.contains(expected), "{name}: {value}");
         assert!(!value.contains(manifest.to_str().unwrap()));
+    }
+    for (name, args, expected) in [
+        (
+            "dbt_read_sql",
+            json!({"connection_id":id,"model":"missing"}),
+            "Find it with dbt_search.",
+        ),
+        (
+            "catalog_list_tables",
+            json!({"connection_id":id,"schema":"missing"}),
+            "Check the name with catalog_list_schemas.",
+        ),
+        (
+            "catalog_search",
+            json!({"connection_id":id}),
+            "Provide relation_pattern, column_pattern, or both.",
+        ),
+    ] {
+        let error = client.tool(&app, cx, name, args).unwrap_err();
+        assert!(error.contains(expected), "{name}: {error}");
     }
     assert_eq!(app.credentials.reads(), 0);
 }

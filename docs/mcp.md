@@ -36,7 +36,10 @@ the client.
 For OpenID Connect and Trino external authentication, a query can open
 your browser. Complete the sign-in there. The query waits and then runs
 automatically. You do not need to send it again. Qrow reuses valid tokens.
-Listing connections and reading cached metadata do not start a sign-in.
+Listing connections and reading metadata do not start a sign-in. If Qrow must
+read missing metadata and the connection is not signed in, the client receives
+an error that tells it to run a query first. If the server rejects a stored
+Trino token during this read, the browser can open.
 
 Only complete a sign-in that you expect. Any local process under your OS
 account can request one for an enabled connection. If you cancel the query,
@@ -156,10 +159,20 @@ the app first.
 | Tool | Use |
 | --- | --- |
 | `list_connections` | Read connection IDs, names, dialects, notes and dbt availability. |
-| `catalog_list_schemas`, `catalog_search`, `catalog_describe_table` | Read cached schemas, tables, views and columns. Refresh missing data in Qrow. |
+| `catalog_list_schemas`, `catalog_list_tables`, `catalog_search`, `catalog_describe_table` | Read schemas, tables, views and columns from the schema catalog. |
 | `dbt_search`, `dbt_describe`, `dbt_lineage` | Read the index of the attached manifest. |
+| `dbt_read_sql` | Read the compiled or raw SQL of a dbt model from the manifest. |
 | `run_query` | Send a connection ID and one read-only SQL statement of up to 64 KiB. Optionally send `timeout_seconds`. |
 | `read_results` | Send the connection ID, result ID and next offset to read another page from the same client session. |
+
+The catalog tools read the cache of Qrow. If the cache does not have the data,
+Qrow reads it from the database with the connection of the call, and saves it
+in the cache. This opens a session, also when no tab is connected, and can
+start a Spark engine. `catalog_search` does this only when Qrow never read the
+schemas. Qrow does not refresh old data for a client: `stale` is true for it.
+A call waits up to 45 seconds. The read continues after that, also if you turn
+off the connection in MCP, and a later call gets the data. The refresh shows in
+[Activity](activity.md), but not in the MCP history.
 
 Qrow accepts up to eight clients and four concurrent queries. A query has two
 minutes, which include the connection and the sign-in. The client can set

@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     activity::ActivityEntry,
-    mcp::{Host, Reply, Service, Wake},
+    mcp::{Host, Metadata, Service, StartedRefresh, Wake},
 };
 use serde_json::Value;
 use std::path::Path;
@@ -37,8 +37,13 @@ impl Host for WindowHost<'_, '_> {
         self.qrow.sign_in_changing(sign_in) || self.qrow.sign_in_needs_browser(sign_in)
     }
 
-    fn metadata(&mut self, tool: &str, arguments: Value) -> Reply {
-        self.qrow.mcp_metadata(tool, arguments)
+    fn metadata(
+        &mut self,
+        tool: &str,
+        arguments: &Value,
+        started: Option<&StartedRefresh>,
+    ) -> Metadata {
+        self.qrow.mcp_metadata(tool, arguments, started, self.cx)
     }
 
     fn record(&mut self, connection: Uuid, entry: ActivityEntry) {

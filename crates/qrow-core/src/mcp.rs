@@ -27,7 +27,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 pub use transport::bridge;
@@ -43,9 +43,31 @@ pub type Error = Cow<'static, str>;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 const MAX_RUNNING: usize = 4;
 const MAX_RESULTS: usize = 8;
+/// Metadata calls that wait for the cache, a refresh, or a file.
+const MAX_LOOKUPS: usize = 32;
+/// Shorter than the tool time limit of common clients. A refresh continues
+/// after it, so a later call finds the data.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(45);
+const LOOKUP_POLL: Duration = Duration::from_millis(50);
 /// Cap the SQL of a blocked query in the audit log and in Activity so repeated
 /// rejected calls cannot quickly evict their history.
 const MAX_BLOCKED_SQL: usize = 4 * 1024;
+
+/// The refresh that a catalog call started, to know when it ended.
+pub struct StartedRefresh {
+    /// The number of refresh batches that ended before it.
+    pub idle_reports: u64,
+    pub scope: crate::catalog::Scope,
+}
+
+/// The answer of [`Host::metadata`].
+pub enum Metadata {
+    Done(Reply),
+    /// Ask again soon. It has the refresh that this call started, if any.
+    Wait(Option<StartedRefresh>),
+    /// A background task sends the reply and wakes the host.
+    Background(mpsc::Receiver<Reply>),
+}
 
 /// What the service needs from the application that runs it.
 pub trait Host {
@@ -61,7 +83,15 @@ pub trait Host {
     fn sign_in_pending(&self, sign_in: Uuid) -> bool;
     /// Answers a catalog or dbt tool of the assistant from cached data only.
     /// The service checks the grant first and removes error details after.
-    fn metadata(&mut self, tool: &str, arguments: Value) -> Reply;
+    /// Data that is missing in the cache can be read from the database, only
+    /// with the connection of the call and without a browser sign-in.
+    /// `started` is the refresh that an earlier attempt of this call started.
+    fn metadata(
+        &mut self,
+        tool: &str,
+        arguments: &Value,
+        started: Option<&StartedRefresh>,
+    ) -> Metadata;
     fn record(&mut self, connection: Uuid, entry: ActivityEntry);
     /// The state that a user interface shows changed.
     fn changed(&mut self);
@@ -77,6 +107,7 @@ pub struct Service {
     failed: bool,
     running: Vec<Running>,
     waiting: Vec<WaitingSignIn>,
+    lookups: Vec<Lookup>,
     stopping: Vec<Worker>,
     results: Vec<Preview>,
     /// The clients that reported a name and are still connected.
@@ -135,6 +166,42 @@ struct WaitingSignIn {
     sign_in: Uuid,
 }
 
+/// A metadata call that waits.
+struct Lookup {
+    client: Client,
+    request: Value,
+    connection: Uuid,
+    tool: &'static str,
+    arguments: Value,
+    deadline: Instant,
+    refresh: Option<StartedRefresh>,
+    background: Option<mpsc::Receiver<Reply>>,
+}
+
+impl Lookup {
+    /// The reply, or `None` while the call waits.
+    fn poll(&mut self, host: &mut dyn Host) -> Option<Reply> {
+        if self.background.is_none() {
+            match host.metadata(self.tool, &self.arguments, self.refresh.as_ref()) {
+                Metadata::Done(reply) => return Some(reply),
+                Metadata::Wait(Some(refresh)) => self.refresh = Some(refresh),
+                Metadata::Wait(None) => {}
+                Metadata::Background(receiver) => self.background = Some(receiver),
+            }
+        }
+        match self.background.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(reply)) => return Some(reply),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                return Some(Err("Qrow could not read the metadata.".into()));
+            }
+            _ => {}
+        }
+        (self.deadline <= Instant::now()).then(|| {
+            Err("Qrow is still reading the metadata. Call the tool again in a minute.".into())
+        })
+    }
+}
+
 impl Running {
     fn poll(&mut self) -> Option<Result<(), Error>> {
         if !self.job.client.connected() {
@@ -179,6 +246,7 @@ impl Service {
         }
         self.allowed.clear();
         self.results.clear();
+        self.lookups.clear();
         let waiting = std::mem::take(&mut self.waiting);
         let running = std::mem::take(&mut self.running);
         for job in waiting
@@ -227,6 +295,10 @@ impl Service {
                 .waiting
                 .iter()
                 .any(|w| w.job.client.id == client && &w.job.request == request)
+            || self
+                .lookups
+                .iter()
+                .any(|l| l.client.id == client && &l.request == request)
     }
 
     pub fn enabled(&self) -> bool {
@@ -520,6 +592,12 @@ impl Service {
             return;
         }
         self.results.retain(|r| r.connection != id);
+        for lookup in self.lookups.extract_if(.., |l| l.connection == id) {
+            lookup.client.send(protocol::reply(
+                lookup.request,
+                Err("Access revoked.".into()),
+            ));
+        }
         for query in self
             .running
             .extract_if(.., |q| q.job.connection == id)
@@ -664,6 +742,9 @@ impl Service {
                     let record = wait.job.record(Severity::Info, "Query cancelled.");
                     self.record(&record, host);
                     host.changed();
+                } else {
+                    self.lookups
+                        .retain(|l| l.client.id != client.id || &l.request != target);
                 }
                 continue;
             }
@@ -680,6 +761,7 @@ impl Service {
                 Err(message) => client.send(protocol::reply(id, Err(message))),
             }
         }
+        self.answer_lookups(host);
         let now = Instant::now();
         for wait in std::mem::take(&mut self.waiting) {
             if !wait.job.client.connected() {
@@ -754,8 +836,24 @@ impl Service {
             .map(|q| q.job.deadline())
             .chain(self.waiting.iter().map(|w| w.job.deadline()))
             .chain(self.results.iter().map(|p| p.expires))
+            .chain((!self.lookups.is_empty()).then(|| Instant::now() + LOOKUP_POLL))
             .min()
             .map(|t| t.saturating_duration_since(Instant::now()))
+    }
+
+    /// Answers the metadata calls that are ready or whose time ended.
+    fn answer_lookups(&mut self, host: &mut dyn Host) {
+        for mut lookup in std::mem::take(&mut self.lookups) {
+            if !lookup.client.connected() {
+                continue;
+            }
+            match lookup.poll(host) {
+                Some(reply) => lookup
+                    .client
+                    .send(protocol::reply(lookup.request, clean_metadata(reply))),
+                None => self.lookups.push(lookup),
+            }
+        }
     }
 
     fn call(
@@ -864,10 +962,24 @@ impl Service {
                 {
                     return Err(INVALID.into());
                 }
-                host.metadata(source, args).map(|mut value| {
-                    redact_errors(&mut value);
-                    Some(value)
-                })
+                let mut lookup = Lookup {
+                    client: client.clone(),
+                    request: request.clone(),
+                    connection: id,
+                    tool: source,
+                    arguments: args,
+                    deadline: Instant::now() + LOOKUP_TIMEOUT,
+                    refresh: None,
+                    background: None,
+                };
+                if let Some(reply) = lookup.poll(host) {
+                    return clean_metadata(reply).map(Some);
+                }
+                if self.lookups.len() >= MAX_LOOKUPS {
+                    return Err("Too many metadata calls wait. Try again later.".into());
+                }
+                self.lookups.push(lookup);
+                Ok(None)
             }
         }
     }
@@ -883,6 +995,15 @@ fn recorded_sql(sql: &str, max_bytes: usize) -> Option<String> {
 fn report(host: &mut dyn Host, error: String) {
     let entry = ActivityEntry::new(Severity::Error, error).with_source("MCP");
     host.record(APPLICATION, entry);
+}
+
+fn clean_metadata(reply: Reply) -> Reply {
+    reply
+        .map(|mut value| {
+            redact_errors(&mut value);
+            value
+        })
+        .map_err(|error| protocol::public_tool_names(&error).into())
 }
 
 /// Catalog errors can include authentication details from the last refresh.
@@ -938,9 +1059,9 @@ fn with_duration(message: &str, duration: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivityEntry, Arc, Authentication, Client, Duration, Host, Instant, PathBuf, Preview,
-        Profile, Reply, Running, Service, Uuid, Value, Wake, Worker, format_completed, json,
-        truncate_utf8, with_duration,
+        ActivityEntry, Arc, Authentication, Client, Duration, Host, Instant, Metadata, PathBuf,
+        Preview, Profile, Reply, Running, Service, StartedRefresh, Uuid, Value, Wake, Worker,
+        format_completed, json, truncate_utf8, with_duration,
     };
     use crate::connector::DatabaseConnector;
     #[cfg(unix)]
@@ -958,6 +1079,9 @@ mod tests {
         wake: Wake,
         pending: Option<Uuid>,
         metadata: Value,
+        metadata_ready: bool,
+        background: Option<mpsc::Receiver<Reply>>,
+        refreshes: usize,
         activity: Vec<(Uuid, ActivityEntry)>,
     }
 
@@ -974,8 +1098,20 @@ mod tests {
         fn sign_in_pending(&self, sign_in: Uuid) -> bool {
             self.pending == Some(sign_in)
         }
-        fn metadata(&mut self, _: &str, _: Value) -> Reply {
-            Ok(self.metadata.clone())
+        fn metadata(&mut self, _: &str, _: &Value, started: Option<&StartedRefresh>) -> Metadata {
+            if let Some(receiver) = self.background.take() {
+                return Metadata::Background(receiver);
+            }
+            if self.metadata_ready {
+                return Metadata::Done(Ok(self.metadata.clone()));
+            }
+            Metadata::Wait(started.is_none().then(|| {
+                self.refreshes += 1;
+                StartedRefresh {
+                    idle_reports: 0,
+                    scope: crate::catalog::Scope::Connection,
+                }
+            }))
         }
         fn record(&mut self, connection: Uuid, entry: ActivityEntry) {
             self.activity.push((connection, entry));
@@ -1003,6 +1139,9 @@ mod tests {
                 }),
                 pending: None,
                 metadata: Value::Null,
+                metadata_ready: true,
+                background: None,
+                refreshes: 0,
                 activity: Vec::new(),
             };
             let mut service = Service::new(Some(dir.path()));
@@ -1145,6 +1284,58 @@ mod tests {
         assert_eq!(mcp.call("catalog_list_schemas", schemas), unavailable);
         mcp.service.set_enabled(false, &mut mcp.host);
         assert!(!mcp.dir.path().join(super::ENDPOINT).exists());
+    }
+
+    #[test]
+    fn a_metadata_call_waits_for_one_refresh_and_ends_with_the_access() {
+        let connection = profile("warehouse");
+        let id = connection.id;
+        let mut mcp = Harness::new(vec![connection]);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.connect();
+        let arguments = json!({"connection_id":id});
+        mcp.host.metadata_ready = false;
+        mcp.host.metadata = json!({"schemas":[]});
+        mcp.request("catalog_list_schemas", arguments.clone());
+        mcp.tick_until(|mcp| !mcp.service.lookups.is_empty());
+        for _ in 0..3 {
+            let delay = mcp.service.tick(&mut mcp.host).unwrap();
+            assert!(delay <= super::LOOKUP_POLL);
+        }
+        assert_eq!(mcp.host.refreshes, 1);
+        assert!(!mcp.service.busy(), "a lookup must not hold a quit");
+        mcp.host.metadata_ready = true;
+        mcp.service.tick(&mut mcp.host);
+        assert_eq!(tool_result(&mcp.receive()), Ok(json!({"schemas":[]})));
+
+        // A background reply, with the public name of a tool in its error.
+        let (reply, receiver) = mpsc::channel();
+        mcp.host.background = Some(receiver);
+        mcp.request("dbt_read_sql", arguments.clone());
+        mcp.tick_until(|mcp| !mcp.service.lookups.is_empty());
+        reply
+            .send(Err("Find it with dbt-search-models.".into()))
+            .unwrap();
+        mcp.service.tick(&mut mcp.host);
+        assert_eq!(
+            tool_result(&mcp.receive()),
+            Err("Find it with dbt_search.".into())
+        );
+
+        mcp.host.metadata_ready = false;
+        mcp.request("catalog_list_tables", arguments.clone());
+        mcp.tick_until(|mcp| !mcp.service.lookups.is_empty());
+        mcp.service.lookups[0].deadline = Instant::now();
+        mcp.service.tick(&mut mcp.host);
+        let error = tool_result(&mcp.receive()).unwrap_err();
+        assert!(error.contains("still reading"), "{error}");
+
+        mcp.request("catalog_list_tables", arguments);
+        mcp.tick_until(|mcp| !mcp.service.lookups.is_empty());
+        mcp.service.revoke(id, &mut mcp.host);
+        assert_eq!(tool_result(&mcp.receive()), Err("Access revoked.".into()));
+        assert!(mcp.service.lookups.is_empty());
     }
 
     #[test]

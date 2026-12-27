@@ -8,8 +8,8 @@ const INSTRUCTIONS: &str = "\
 Qrow provides read-only access to connections explicitly enabled in the active Qrow workspace. \
 Start by calling list_connections to see available connection IDs, dialects (postgres, trino, kyuubi), \
 connection notes, and whether a dbt project is attached. \
-Use catalog_list_schemas, catalog_search, catalog_describe_table, and dbt_* tools to inspect cached \
-schema and model metadata before writing SQL. \
+Use catalog_list_schemas, catalog_list_tables, catalog_search, catalog_describe_table, and dbt_* tools \
+to inspect schema and model metadata before writing SQL. \
 Use run_query for one read-only SQL statement; prefer LIMIT and selective columns because previews \
 are bounded to 1,000 rows and 4 MiB. Use read_results with next_offset to page through a completed \
 result without re-running the query. \
@@ -39,7 +39,12 @@ pub(super) const METADATA: &[(&str, &str, &str)] = &[
     (
         "catalog_list_schemas",
         "catalog-list-schemas",
-        "List cached schemas. Use next_offset for the next page.",
+        "List cached schemas. Qrow reads a missing list from the database first. Use next_offset for the next page.",
+    ),
+    (
+        "catalog_list_tables",
+        "catalog-list-relations",
+        "List the tables and views of a schema. Qrow reads a missing list from the database first. pattern accepts * and ?. Use next_offset for the next page.",
     ),
     (
         "catalog_search",
@@ -49,7 +54,7 @@ pub(super) const METADATA: &[(&str, &str, &str)] = &[
     (
         "catalog_describe_table",
         "catalog-describe-relation",
-        "Read a cached table or view, its columns, comments and matching dbt model.",
+        "Read a table or view, its columns, comments and matching dbt model. Qrow reads missing columns from the database first.",
     ),
     (
         "dbt_search",
@@ -62,11 +67,28 @@ pub(super) const METADATA: &[(&str, &str, &str)] = &[
         "Describe a dbt model by name or unique ID. Supply columns as a list of glob patterns for column details.",
     ),
     (
+        "dbt_read_sql",
+        "dbt-read-sql",
+        "Read the SQL of a dbt model by name or unique ID. code is compiled (default) or raw. Use next_offset for the next part.",
+    ),
+    (
         "dbt_lineage",
         "dbt-read-lineage",
         "Read upstream or downstream resources for a dbt model by name or unique ID.",
     ),
 ];
+
+/// Replaces the names of assistant tools in `text`, for example in an error
+/// that says which tool to use.
+pub(super) fn public_tool_names(text: &str) -> String {
+    METADATA
+        .iter()
+        .map(|&(name, source, _)| (source, name))
+        .chain([("query-run", "run_query")])
+        .fold(text.to_owned(), |text, (source, name)| {
+            text.replace(source, name)
+        })
+}
 
 fn definitions() -> Vec<Value> {
     let uuid = json!({"type":"string","format":"uuid"});

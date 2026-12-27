@@ -854,6 +854,42 @@ fn autocomplete_on_pause_completes_live_postgres_schema_table_and_keyword(cx: &m
 
 #[gpui_kit::test]
 #[ignore = "needs the server fixture: ./qtest run postgres"]
+fn mcp_reads_a_catalog_that_qrow_never_loaded(cx: &mut TestAppContext) {
+    use crate::support::mcp::Client;
+    use serde_json::json;
+    let schema = format!("qrow_mcp_{}", uuid::Uuid::new_v4().simple());
+    let (mut workspace, credentials) = workspace("");
+    workspace.profiles[0].catalog.include = vec![schema.clone()];
+    workspace.profiles[0].catalog.refresh = qrow::model::CatalogRefresh::Manual;
+    let id = workspace.profiles[0].id;
+    let app = TestApp::launch_with(cx, workspace, credentials);
+    app.run_complete(cx, &format!("CREATE SCHEMA {schema}"));
+    app.run_complete(cx, &format!("CREATE TABLE {schema}.flights (fare INT)"));
+    // After the restart, no tab has a session.
+    let app = app.relaunch(cx);
+    let mut client = Client::enable(&app, cx, id);
+    let table = client
+        .tool(
+            &app,
+            cx,
+            "catalog_describe_table",
+            json!({"connection_id":id,"schema":schema,"relation":"flights"}),
+        )
+        .unwrap();
+    assert_eq!(table["columns"][0]["name"], "fare");
+    let tables = client
+        .tool(
+            &app,
+            cx,
+            "catalog_list_tables",
+            json!({"connection_id":id,"schema":schema}),
+        )
+        .unwrap();
+    assert_eq!(tables["relations"][0]["name"], "flights");
+}
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run postgres"]
 fn mcp_enforces_read_only_on_a_writable_postgres_profile(cx: &mut TestAppContext) {
     use crate::support::mcp::Client;
     use serde_json::json;
