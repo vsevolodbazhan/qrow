@@ -54,10 +54,11 @@ fn mcp_profiles_a_relation(cx: &mut TestAppContext) {
     let id = workspace.profiles[0].id;
     let app = TestApp::launch_with(cx, workspace, credentials);
     app.run_complete(cx, &format!("CREATE DATABASE {schema}"));
+    // The executors do not share a disk with the driver, so a table is empty.
     app.run_complete(
         cx,
         &format!(
-            "CREATE TABLE {schema}.flights USING parquet AS SELECT id % 3 AS fare, \
+            "CREATE VIEW {schema}.flights AS SELECT id % 3 AS fare, \
              CAST(id AS STRING) AS code, id % 2 = 0 AS direct, map('a', id) AS extra, \
              CAST(id AS DECIMAL(10,2)) AS total, timestamp_seconds(id) AS at FROM range(1500)"
         ),
