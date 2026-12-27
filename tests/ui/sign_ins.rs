@@ -1694,6 +1694,6 @@ fn mcp_renews_a_rejected_oidc_refresh_before_connecting(cx: &mut TestAppContext)
             serde_json::json!({"connection_id":id,"sql":"SELECT 1"}),
         )
         .unwrap_err();
-    assert!(error.contains("Query failed"), "{error}");
+    assert!(error.contains("Could not connect"), "{error}");
     assert_eq!(provider.authorization_grants(), 2);
 }
