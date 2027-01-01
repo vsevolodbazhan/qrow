@@ -107,8 +107,6 @@ pub struct Service {
     failed: bool,
     running: Vec<Running>,
     waiting: Vec<WaitingSignIn>,
-    /// Sign-ins that a new MCP query started waiting on since the last host check.
-    started_sign_ins: HashSet<Uuid>,
     /// Sign-ins whose waiting MCP query ended before the sign-in finished.
     abandoned_sign_ins: HashSet<Uuid>,
     lookups: Vec<Lookup>,
@@ -168,6 +166,8 @@ struct Running {
 struct WaitingSignIn {
     job: Submission,
     sign_in: Uuid,
+    /// True until the host consumes newly started sign-in waits.
+    fresh: bool,
 }
 
 /// A metadata call that waits.
@@ -251,7 +251,6 @@ impl Service {
         self.allowed.clear();
         self.results.clear();
         self.lookups.clear();
-        self.started_sign_ins.clear();
         self.abandoned_sign_ins.clear();
         let waiting = std::mem::take(&mut self.waiting);
         let running = std::mem::take(&mut self.running);
@@ -289,9 +288,15 @@ impl Service {
         self.waiting.iter().map(|w| w.sign_in)
     }
 
-    /// Sign-ins that a new MCP query started waiting on since the last call.
+    /// Sign-ins with a newly started MCP query still waiting since the last call.
     pub fn take_started_sign_ins(&mut self) -> HashSet<Uuid> {
-        std::mem::take(&mut self.started_sign_ins)
+        let mut started = HashSet::new();
+        for wait in &mut self.waiting {
+            if std::mem::replace(&mut wait.fresh, false) {
+                started.insert(wait.sign_in);
+            }
+        }
+        started
     }
 
     /// Sign-ins whose waiting MCP query ended without the sign-in finishing
@@ -301,8 +306,11 @@ impl Service {
     }
 
     fn wait_for_sign_in(&mut self, job: Submission, sign_in: Uuid) {
-        self.waiting.push(WaitingSignIn { job, sign_in });
-        self.started_sign_ins.insert(sign_in);
+        self.waiting.push(WaitingSignIn {
+            job,
+            sign_in,
+            fresh: true,
+        });
     }
 
     fn active_count(&self) -> usize {
@@ -666,7 +674,6 @@ impl Service {
         ended: &Result<(), Option<String>>,
         host: &mut dyn Host,
     ) {
-        self.started_sign_ins.remove(&id);
         self.abandoned_sign_ins.remove(&id);
         let waiting: Vec<_> = self.waiting.extract_if(.., |w| w.sign_in == id).collect();
         for wait in waiting {
@@ -1431,10 +1438,23 @@ mod tests {
         mcp.tick_until(|mcp| !mcp.service.busy_for(id));
         assert_eq!(mcp.service.take_abandoned_sign_ins(), [sign_in].into());
 
-        // Finishing the sign-in clears any unconsumed signals for it.
+        // A request submitted and cancelled in one tick while an older request
+        // still waits must not report a newly started wait.
         mcp.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
             "params":{"name":"run_query","arguments":query}}));
         mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        assert_eq!(mcp.service.take_started_sign_ins(), [sign_in].into());
+        assert!(mcp.service.take_abandoned_sign_ins().is_empty());
+        mcp.send(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{"name":"run_query","arguments":query}}));
+        mcp.send(
+            &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
+        );
+        mcp.tick_until(|mcp| mcp.service.abandoned_sign_ins.contains(&sign_in));
+        assert!(mcp.service.take_started_sign_ins().is_empty());
+        assert_eq!(mcp.service.take_abandoned_sign_ins(), [sign_in].into());
+
+        // Finishing the sign-in clears any unconsumed signals for it.
         mcp.service
             .finish_sign_in(sign_in, &Err(None), &mut mcp.host);
         assert_eq!(

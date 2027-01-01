@@ -666,12 +666,11 @@ impl Qrow {
             }
         }
         for id in self.mcp.take_started_sign_ins() {
-            if self.mcp.waiting_sign_ins().any(|waiting| waiting == id)
-                && self
-                    .sign_in_ui
-                    .pending
-                    .get_mut(&id)
-                    .is_some_and(|pending| std::mem::replace(&mut pending.reopen, false))
+            if self
+                .sign_in_ui
+                .pending
+                .get_mut(&id)
+                .is_some_and(|pending| std::mem::replace(&mut pending.reopen, false))
                 && !opened_this_tick.contains(&id)
             {
                 self.reopen_sign_in(id, cx);

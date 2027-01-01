@@ -228,13 +228,22 @@ impl Attempt {
         cancel: &AtomicBool,
         deadline: &Mutex<Option<Instant>>,
     ) -> Result<Zeroizing<String>> {
+        self.wait_until_with(cancel, deadline, Instant::now)
+    }
+
+    fn wait_until_with(
+        &self,
+        cancel: &AtomicBool,
+        deadline: &Mutex<Option<Instant>>,
+        now: impl Fn() -> Instant,
+    ) -> Result<Zeroizing<String>> {
         loop {
             if cancel.load(Ordering::SeqCst) {
                 return Err(SignInError::new(Failure::Cancelled, "Sign-in was cancelled").into());
             }
             {
                 let mut guard = deadline.lock_unpoisoned();
-                if guard.is_none_or(|limit| Instant::now() >= limit) {
+                if guard.is_none_or(|limit| now() >= limit) {
                     *guard = None;
                     return Err(SignInError::new(
                         Failure::Other,
@@ -693,23 +702,29 @@ mod tests {
 
     #[test]
     fn extending_the_wait_deadline_keeps_accepting_the_callback() {
+        use std::sync::atomic::AtomicU64;
         let attempt = Attempt::prepare(&config(0), &discovery()).unwrap();
         let port = attempt.listener.local_addr().unwrap().port();
         let state = attempt.state.to_string();
-        let deadline = Arc::new(Mutex::new(Some(
-            Instant::now() + Duration::from_millis(250),
-        )));
+        let start = Instant::now();
+        let elapsed_secs = Arc::new(AtomicU64::new(0));
+        let deadline = Arc::new(Mutex::new(Some(start + Duration::from_secs(5))));
         let waiter = {
             let deadline = deadline.clone();
+            let elapsed_secs = elapsed_secs.clone();
             thread::spawn(move || {
                 attempt
-                    .wait_until(&AtomicBool::new(false), &deadline)
+                    .wait_until_with(&AtomicBool::new(false), &deadline, || {
+                        start + Duration::from_secs(elapsed_secs.load(Ordering::SeqCst))
+                    })
                     .map(|code| code.to_string())
             })
         };
-        thread::sleep(Duration::from_millis(80));
-        *deadline.lock_unpoisoned() = Some(Instant::now() + Duration::from_secs(10));
-        thread::sleep(Duration::from_millis(250));
+        // Extend the deadline, advance past the original limit, and verify the
+        // wait loop stays alive across another request before accepting the code.
+        *deadline.lock_unpoisoned() = Some(start + Duration::from_secs(60));
+        elapsed_secs.store(30, Ordering::SeqCst);
+        assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
         let accepted = get(port, &format!("/callback?code=extended-code&state={state}"));
         assert!(accepted.starts_with("HTTP/1.1 200"));
         assert_eq!(waiter.join().unwrap().unwrap(), "extended-code");
