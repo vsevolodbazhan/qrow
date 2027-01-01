@@ -107,6 +107,10 @@ pub struct Service {
     failed: bool,
     running: Vec<Running>,
     waiting: Vec<WaitingSignIn>,
+    /// Sign-ins that a new MCP query started waiting on since the last host check.
+    started_sign_ins: HashSet<Uuid>,
+    /// Sign-ins whose waiting MCP query ended before the sign-in finished.
+    abandoned_sign_ins: HashSet<Uuid>,
     lookups: Vec<Lookup>,
     stopping: Vec<Worker>,
     results: Vec<Preview>,
@@ -247,6 +251,8 @@ impl Service {
         self.allowed.clear();
         self.results.clear();
         self.lookups.clear();
+        self.started_sign_ins.clear();
+        self.abandoned_sign_ins.clear();
         let waiting = std::mem::take(&mut self.waiting);
         let running = std::mem::take(&mut self.running);
         for job in waiting
@@ -281,6 +287,22 @@ impl Service {
 
     pub fn waiting_sign_ins(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.waiting.iter().map(|w| w.sign_in)
+    }
+
+    /// Sign-ins that a new MCP query started waiting on since the last call.
+    pub fn take_started_sign_ins(&mut self) -> HashSet<Uuid> {
+        std::mem::take(&mut self.started_sign_ins)
+    }
+
+    /// Sign-ins whose waiting MCP query ended without the sign-in finishing
+    /// (timeout, cancellation, disconnect, or access revocation).
+    pub fn take_abandoned_sign_ins(&mut self) -> HashSet<Uuid> {
+        std::mem::take(&mut self.abandoned_sign_ins)
+    }
+
+    fn wait_for_sign_in(&mut self, job: Submission, sign_in: Uuid) {
+        self.waiting.push(WaitingSignIn { job, sign_in });
+        self.started_sign_ins.insert(sign_in);
     }
 
     fn active_count(&self) -> usize {
@@ -616,6 +638,7 @@ impl Service {
             .extract_if(.., |w| w.job.connection == id)
             .collect::<Vec<_>>()
         {
+            self.abandoned_sign_ins.insert(wait.sign_in);
             let record = wait.job.record(Severity::Info, CANCELLED);
             self.record(&record, host);
             wait.job.client.send(protocol::reply(
@@ -643,6 +666,8 @@ impl Service {
         ended: &Result<(), Option<String>>,
         host: &mut dyn Host,
     ) {
+        self.started_sign_ins.remove(&id);
+        self.abandoned_sign_ins.remove(&id);
         let waiting: Vec<_> = self.waiting.extract_if(.., |w| w.sign_in == id).collect();
         for wait in waiting {
             let job = wait.job;
@@ -739,6 +764,7 @@ impl Service {
                     .position(|w| w.job.client.id == client.id && &w.job.request == target)
                 {
                     let wait = self.waiting.swap_remove(index);
+                    self.abandoned_sign_ins.insert(wait.sign_in);
                     let record = wait.job.record(Severity::Info, "Query cancelled.");
                     self.record(&record, host);
                     host.changed();
@@ -765,12 +791,14 @@ impl Service {
         let now = Instant::now();
         for wait in std::mem::take(&mut self.waiting) {
             if !wait.job.client.connected() {
+                self.abandoned_sign_ins.insert(wait.sign_in);
                 let record = wait.job.record(Severity::Info, "Client disconnected.");
                 self.record(&record, host);
                 host.changed();
                 continue;
             }
             if wait.job.deadline() <= now {
+                self.abandoned_sign_ins.insert(wait.sign_in);
                 let message = query::Stage::SigningIn.timed_out();
                 self.record(&wait.job.record(Severity::Error, message), host);
                 wait.job
@@ -799,10 +827,7 @@ impl Service {
                 && host.sign_in_pending(sign_in)
             {
                 self.retire(query.worker);
-                self.waiting.push(WaitingSignIn {
-                    job: query.job,
-                    sign_in,
-                });
+                self.wait_for_sign_in(query.job, sign_in);
                 host.changed();
                 continue;
             }
@@ -928,7 +953,7 @@ impl Service {
                 if let Authentication::Oidc { sign_in } = profile.authentication
                     && host.sign_in_pending(sign_in)
                 {
-                    self.waiting.push(WaitingSignIn { job, sign_in });
+                    self.wait_for_sign_in(job, sign_in);
                 } else {
                     self.start_worker(job, profile, true, host);
                 }
@@ -1357,6 +1382,8 @@ mod tests {
         );
         // No worker uses the sign-in yet, so it can start.
         assert!(!mcp.service.sign_in_busy(sign_in, &mcp.host.profiles));
+        assert_eq!(mcp.service.take_started_sign_ins(), [sign_in].into());
+        assert!(mcp.service.take_abandoned_sign_ins().is_empty());
         mcp.service
             .finish_sign_in(sign_in, &Err(None), &mut mcp.host);
         assert_eq!(
@@ -1364,6 +1391,58 @@ mod tests {
             Err("Sign-in cancelled.".into())
         );
         assert!(!mcp.service.busy());
+    }
+
+    #[test]
+    fn abandoned_sign_in_waits_signal_reopen_until_the_sign_in_finishes() {
+        let sign_in = Uuid::new_v4();
+        let mut connection = profile("warehouse");
+        connection.authentication = Authentication::Oidc { sign_in };
+        let id = connection.id;
+        let mut mcp = Harness::new(vec![connection]);
+        mcp.host.pending = Some(sign_in);
+        mcp.service.set_enabled(true, &mut mcp.host);
+        mcp.service.allow(id, &mut mcp.host);
+        mcp.connect();
+        let query = json!({"connection_id":id,"sql":"SELECT 1"});
+
+        // Timeout abandons the wait so a later query can reopen the browser.
+        mcp.request("run_query", query.clone());
+        mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        assert_eq!(mcp.service.take_started_sign_ins(), [sign_in].into());
+        assert!(mcp.service.take_abandoned_sign_ins().is_empty());
+        mcp.service.waiting[0].job.started = Instant::now() - Duration::from_secs(300);
+        mcp.service.tick(&mut mcp.host);
+        assert!(
+            tool_result(&mcp.receive())
+                .unwrap_err()
+                .contains("browser sign-in")
+        );
+        assert_eq!(mcp.service.take_abandoned_sign_ins(), [sign_in].into());
+
+        // Client cancellation also abandons the wait.
+        mcp.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"run_query","arguments":query}}));
+        mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        assert_eq!(mcp.service.take_started_sign_ins(), [sign_in].into());
+        mcp.send(
+            &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+        );
+        mcp.tick_until(|mcp| !mcp.service.busy_for(id));
+        assert_eq!(mcp.service.take_abandoned_sign_ins(), [sign_in].into());
+
+        // Finishing the sign-in clears any unconsumed signals for it.
+        mcp.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"run_query","arguments":query}}));
+        mcp.tick_until(|mcp| mcp.service.busy_for(id));
+        mcp.service
+            .finish_sign_in(sign_in, &Err(None), &mut mcp.host);
+        assert_eq!(
+            tool_result(&mcp.receive()),
+            Err("Sign-in cancelled.".into())
+        );
+        assert!(mcp.service.take_started_sign_ins().is_empty());
+        assert!(mcp.service.take_abandoned_sign_ins().is_empty());
     }
 
     #[test]

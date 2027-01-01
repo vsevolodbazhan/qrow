@@ -1697,3 +1697,83 @@ fn mcp_renews_a_rejected_oidc_refresh_before_connecting(cx: &mut TestAppContext)
     assert!(error.contains("Could not connect"), "{error}");
     assert_eq!(provider.authorization_grants(), 2);
 }
+
+#[gpui_kit::test]
+fn mcp_reopens_pending_oidc_after_timeout_and_cancellation(cx: &mut TestAppContext) {
+    use crate::support::mcp::Client;
+    use serde_json::json;
+    let provider = Provider::start();
+    let (workspace, sign_in) = unreachable_workspace(&provider);
+    let id = workspace.profiles[0].id;
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let browser_urls = opened.clone();
+    let finish = provider.browser("alice");
+    let browser = move |url: &str| {
+        let count = {
+            let mut urls = browser_urls.lock().unwrap();
+            urls.push(url.to_owned());
+            urls.len()
+        };
+        if count == 3 { finish(url) } else { Ok(()) }
+    };
+    let app = TestApp::launch_with_sign_ins(
+        cx,
+        workspace,
+        MemoryCredentials::default(),
+        SignIns::new(trust(), Some(Arc::new(browser))),
+    );
+    let mut client = Client::enable(&app, cx, id);
+
+    // First MCP query starts OIDC sign-in and times out while the browser sign-in stays pending.
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id": id, "sql": "SELECT 1", "timeout_seconds": 1}),
+        )
+        .unwrap_err();
+    assert!(error.contains("browser sign-in"), "{error}");
+    assert_eq!(opened.lock().unwrap().len(), 1);
+
+    // Two parallel retries reopen the pending sign-in once, sharing the same attempt.
+    for request in [20, 21] {
+        client.send(json!({"jsonrpc":"2.0","id":request,"method":"tools/call",
+            "params":{"name":"run_query","arguments":{"connection_id":id,"sql":"SELECT 1"}}}));
+    }
+    app.wait_until(cx, "reopened browser after timeout", WAIT, |_, _| {
+        opened.lock().unwrap().len() == 2
+    });
+    app.settle(cx);
+    assert_eq!(opened.lock().unwrap().len(), 2);
+
+    // Cancelling the waiting queries marks the pending sign-in to reopen on the next retry.
+    for request in [20, 21] {
+        client.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+            "params":{"requestId":request}}));
+    }
+    client
+        .tool(&app, cx, "list_connections", json!({}))
+        .unwrap();
+    assert_eq!(opened.lock().unwrap().len(), 2);
+
+    // Next retry reopens the active page (3rd open finishes sign-in) and runs the query.
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id": id, "sql": "SELECT 1"}),
+        )
+        .unwrap_err();
+    assert!(error.contains("Could not connect"), "{error}");
+    open_sign_ins(&app, cx);
+    wait_row(&app, cx, &sign_in, "alice@qrow.test");
+    let urls = opened.lock().unwrap();
+    assert_eq!(urls.len(), 3);
+    assert!(
+        urls.iter().all(|url| url == &urls[0]),
+        "one shared sign-in attempt"
+    );
+    assert_eq!(provider.authorization_grants(), 1);
+}

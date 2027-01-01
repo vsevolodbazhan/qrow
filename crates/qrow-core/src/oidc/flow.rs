@@ -1,7 +1,7 @@
 //! The authorization-code flow with PKCE for a native client (RFC 8252),
 //! and token refresh.
 use super::{Failure, SignInError, http, jwt::BASE64URL};
-use crate::{model::SignIn, tls::Trust};
+use crate::{model::SignIn, sync::LockExt as _, tls::Trust};
 use anyhow::{Context, Result};
 use base64::Engine;
 use ring::{digest, rand::SecureRandom};
@@ -9,7 +9,10 @@ use serde::Deserialize;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -212,17 +215,33 @@ impl Attempt {
     /// code. Requests with another path or state get an error page, and the
     /// wait continues.
     pub fn wait(&self, cancel: &AtomicBool, timeout: Duration) -> Result<Zeroizing<String>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Mutex::new(Some(Instant::now() + timeout));
+        self.wait_until(cancel, &deadline)
+    }
+
+    /// Waits for the callback of this attempt until `*deadline` (which the
+    /// caller can extend when reopening the browser), `cancel`, or a callback
+    /// result. Clears `*deadline` to `None` when the wait times out so callers
+    /// do not reopen a finished attempt.
+    pub fn wait_until(
+        &self,
+        cancel: &AtomicBool,
+        deadline: &Mutex<Option<Instant>>,
+    ) -> Result<Zeroizing<String>> {
         loop {
             if cancel.load(Ordering::SeqCst) {
                 return Err(SignInError::new(Failure::Cancelled, "Sign-in was cancelled").into());
             }
-            if Instant::now() >= deadline {
-                return Err(SignInError::new(
-                    Failure::Other,
-                    "The browser did not finish the sign-in in time",
-                )
-                .into());
+            {
+                let mut guard = deadline.lock_unpoisoned();
+                if guard.is_none_or(|limit| Instant::now() >= limit) {
+                    *guard = None;
+                    return Err(SignInError::new(
+                        Failure::Other,
+                        "The browser did not finish the sign-in in time",
+                    )
+                    .into());
+                }
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -662,12 +681,38 @@ mod tests {
             .wait(&AtomicBool::new(true), Duration::from_secs(10))
             .unwrap_err();
         assert_eq!(super::super::failure(&error), Failure::Cancelled);
+        let deadline = Mutex::new(Some(Instant::now()));
         let error = attempt
-            .wait(&AtomicBool::new(false), Duration::ZERO)
+            .wait_until(&AtomicBool::new(false), &deadline)
             .unwrap_err();
         assert!(error.to_string().contains("in time"));
+        assert!(deadline.lock_unpoisoned().is_none());
         drop(attempt);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn extending_the_wait_deadline_keeps_accepting_the_callback() {
+        let attempt = Attempt::prepare(&config(0), &discovery()).unwrap();
+        let port = attempt.listener.local_addr().unwrap().port();
+        let state = attempt.state.to_string();
+        let deadline = Arc::new(Mutex::new(Some(
+            Instant::now() + Duration::from_millis(250),
+        )));
+        let waiter = {
+            let deadline = deadline.clone();
+            thread::spawn(move || {
+                attempt
+                    .wait_until(&AtomicBool::new(false), &deadline)
+                    .map(|code| code.to_string())
+            })
+        };
+        thread::sleep(Duration::from_millis(80));
+        *deadline.lock_unpoisoned() = Some(Instant::now() + Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(250));
+        let accepted = get(port, &format!("/callback?code=extended-code&state={state}"));
+        assert!(accepted.starts_with("HTTP/1.1 200"));
+        assert_eq!(waiter.join().unwrap().unwrap(), "extended-code");
     }
 
     #[test]

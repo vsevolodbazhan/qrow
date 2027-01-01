@@ -44,6 +44,10 @@ enum Outcome {
 struct PendingSignIn {
     cancel: Arc<AtomicBool>,
     url: Arc<Mutex<Option<String>>>,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    /// Set when a waiting query ends without the sign-in finishing (or when
+    /// reopening fails) so the next waiting query opens the page again.
+    reopen: bool,
 }
 
 /// The form of the Sign-in Settings dialog, which adds or edits a sign-in.
@@ -369,11 +373,16 @@ impl Qrow {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let authorization_url = Arc::new(Mutex::new(None));
+        let deadline = Arc::new(Mutex::new(Some(
+            Instant::now() + oidc::flow::SIGN_IN_TIMEOUT,
+        )));
         self.sign_in_ui.pending.insert(
             id,
             PendingSignIn {
                 cancel: cancel.clone(),
                 url: authorization_url.clone(),
+                deadline: deadline.clone(),
+                reopen: false,
             },
         );
         self.sign_in_ui.clear_error(id);
@@ -402,7 +411,7 @@ impl Qrow {
                 }
             };
             let result = service
-                .sign_in(id, &cancel, &open)
+                .sign_in_with_deadline(id, &cancel, &deadline, &open)
                 .map_err(|error| (oidc::failure(&error), format!("{error:#}")));
             let _ = outcomes.send(Outcome::SignedIn(id, result));
             let _ = wake.try_send(());
@@ -417,13 +426,21 @@ impl Qrow {
         cx.notify();
     }
 
-    /// Opens the page of an existing attempt after a cancelled query is run again.
+    /// Opens the page of an existing attempt and extends its callback timeout
+    /// after an earlier waiting query ended.
     fn reopen_sign_in(&self, id: Uuid, cx: &mut Context<Self>) {
         let Some(pending) = self.sign_in_ui.pending.get(&id) else {
             return;
         };
         if pending.cancel.load(Ordering::SeqCst) {
             return;
+        }
+        {
+            let mut deadline = pending.deadline.lock_unpoisoned();
+            let Some(limit) = deadline.as_mut() else {
+                return;
+            };
+            *limit = Instant::now() + oidc::flow::SIGN_IN_TIMEOUT;
         }
         let Some(url) = pending.url.lock_unpoisoned().clone() else {
             return;
@@ -511,15 +528,15 @@ impl Qrow {
     /// status from a refresh. Returns whether something changed.
     pub(super) fn tick_sign_ins(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
+        let mut opened_this_tick = HashSet::new();
         let urls: Vec<BrowserPage> = self.sign_in_ui.urls.1.try_iter().collect();
         for (id, cancel, url) in urls {
-            if self
-                .sign_in_ui
-                .pending
-                .get(&id)
-                .is_some_and(|pending| Arc::ptr_eq(&pending.cancel, &cancel))
+            if let Some(pending) = self.sign_in_ui.pending.get_mut(&id)
+                && Arc::ptr_eq(&pending.cancel, &cancel)
                 && !cancel.load(Ordering::SeqCst)
             {
+                pending.reopen = false;
+                opened_this_tick.insert(id);
                 cx.open_url(&url);
             }
         }
@@ -529,11 +546,6 @@ impl Qrow {
             match outcome {
                 Outcome::SignedIn(id, result) => {
                     self.sign_in_ui.pending.remove(&id);
-                    for tab in &mut self.tabs {
-                        if tab.cancelled_sign_in == Some(id) {
-                            tab.cancelled_sign_in = None;
-                        }
-                    }
                     let ended = match &result {
                         Ok(_) => Ok(()),
                         Err((Failure::Cancelled, _)) => Err(None),
@@ -613,13 +625,11 @@ impl Qrow {
                     }
                 }
                 Outcome::BrowserFailed(id, cancel) => {
-                    if self
-                        .sign_in_ui
-                        .pending
-                        .get(&id)
-                        .is_some_and(|pending| Arc::ptr_eq(&pending.cancel, &cancel))
+                    if let Some(pending) = self.sign_in_ui.pending.get_mut(&id)
+                        && Arc::ptr_eq(&pending.cancel, &cancel)
                         && !cancel.load(Ordering::SeqCst)
                     {
+                        pending.reopen = true;
                         let message = "Could not open the sign-in page. Cancel the sign-in in the Sign-ins sidebar, then try again.";
                         self.message = Some(message.into());
                         for tab in &mut self.tabs {
@@ -649,6 +659,23 @@ impl Qrow {
         if external_statuses != self.sign_in_ui.external_statuses {
             self.sign_in_ui.external_statuses = external_statuses;
             changed = true;
+        }
+        for id in self.mcp.take_abandoned_sign_ins() {
+            if let Some(pending) = self.sign_in_ui.pending.get_mut(&id) {
+                pending.reopen = true;
+            }
+        }
+        for id in self.mcp.take_started_sign_ins() {
+            if self.mcp.waiting_sign_ins().any(|waiting| waiting == id)
+                && self
+                    .sign_in_ui
+                    .pending
+                    .get_mut(&id)
+                    .is_some_and(|pending| std::mem::replace(&mut pending.reopen, false))
+                && !opened_this_tick.contains(&id)
+            {
+                self.reopen_sign_in(id, cx);
+            }
         }
         // A query of another tab that blocked a browser sign-in can end.
         self.start_waiting_sign_ins(cx);
@@ -798,8 +825,12 @@ impl Qrow {
                 .or_default()
                 .insert(connection);
         }
+        let reopen = self
+            .sign_in_ui
+            .pending
+            .get_mut(&sign_in)
+            .is_some_and(|pending| std::mem::replace(&mut pending.reopen, false));
         let tab = &mut self.tabs[index];
-        let reopen = tab.cancelled_sign_in.take() == Some(sign_in);
         tab.sign_in_wait = Some(SignInWait { sign_in, sql });
         tab.busy = true;
         tab.cancelling = false;
@@ -916,7 +947,6 @@ impl Qrow {
         let Some(wait) = tab.sign_in_wait.take() else {
             return;
         };
-        tab.cancelled_sign_in = Some(wait.sign_in);
         tab.busy = false;
         tab.started = None;
         tab.set_status_detail("Cancelled", "Sign-in not finished");
@@ -926,6 +956,9 @@ impl Qrow {
             LogKind::SignIn,
             "Cancelled the query before the sign-in finished. The query did not run.",
         );
+        if let Some(pending) = self.sign_in_ui.pending.get_mut(&wait.sign_in) {
+            pending.reopen = true;
+        }
         cx.notify();
     }
 
