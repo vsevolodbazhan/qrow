@@ -96,3 +96,71 @@ fn mcp_opens_oidc_once_and_runs_pending_sql_over_tls(cx: &mut TestAppContext) {
     }
     assert_eq!(app.credentials.reads(), 0);
 }
+
+#[gpui_kit::test]
+#[ignore = "needs the server fixture: ./qtest run e2e/mcp"]
+fn mcp_reopens_pending_oidc_after_timeout_over_tls(cx: &mut TestAppContext) {
+    use crate::support::{MemoryCredentials, SignIns, oidc::FixtureProvider};
+    use qrow::model::{Authentication, Workspace};
+    use std::sync::{Arc, Mutex};
+    let fixture = FixtureProvider::get();
+    let sign_in = fixture.sign_in("Fixture");
+    let mut profile = Kyuubi::get().profile("Analytics");
+    profile.port = fixture.tls_port;
+    profile.tls = true;
+    profile.authentication = Authentication::Oidc {
+        sign_in: sign_in.id,
+    };
+    let id = profile.id;
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let urls = opened.clone();
+    let finish = fixture.browser("alice", &[]);
+    let app = TestApp::launch_with_sign_ins(
+        cx,
+        Workspace {
+            profiles: vec![profile],
+            sign_ins: vec![sign_in],
+            ..Workspace::default()
+        },
+        MemoryCredentials::default(),
+        SignIns::new(
+            fixture.trust.clone(),
+            Some(Arc::new(move |url| {
+                let count = {
+                    let mut urls = urls.lock().unwrap();
+                    urls.push(url.to_owned());
+                    urls.len()
+                };
+                if count == 2 { finish(url) } else { Ok(()) }
+            })),
+        ),
+    );
+    let mut client = Client::enable(&app, cx, id);
+    let error = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({
+                "connection_id": id,
+                "sql": "SELECT current_user() AS account",
+                "timeout_seconds": 1
+            }),
+        )
+        .unwrap_err();
+    assert!(error.contains("browser sign-in"), "{error}");
+    assert_eq!(opened.lock().unwrap().len(), 1);
+
+    let result = client
+        .tool(
+            &app,
+            cx,
+            "run_query",
+            json!({"connection_id": id, "sql": "SELECT current_user() AS account"}),
+        )
+        .unwrap();
+    assert_eq!(result["rows"], json!([["qrow"]]));
+    let urls = opened.lock().unwrap();
+    assert_eq!(urls.len(), 2);
+    assert_eq!(urls[0], urls[1]);
+}

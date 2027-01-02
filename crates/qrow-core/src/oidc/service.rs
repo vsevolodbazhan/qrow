@@ -22,7 +22,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -269,6 +269,19 @@ impl Service {
         cancel: &AtomicBool,
         open: &dyn Fn(&str) -> Result<()>,
     ) -> Result<Identity> {
+        let deadline = Mutex::new(Some(Instant::now() + SIGN_IN_TIMEOUT));
+        self.sign_in_with_deadline(id, cancel, &deadline, open)
+    }
+
+    /// Runs a browser sign-in whose callback wait uses `deadline`, so the
+    /// caller can extend the wait when reopening the browser page.
+    pub fn sign_in_with_deadline(
+        &self,
+        id: Uuid,
+        cancel: &AtomicBool,
+        deadline: &Mutex<Option<Instant>>,
+        open: &dyn Fn(&str) -> Result<()>,
+    ) -> Result<Identity> {
         let record = self.record(id)?;
         let config = record.config.lock_unpoisoned().clone();
         config.validate()?;
@@ -276,7 +289,13 @@ impl Service {
         let discovery = flow::discover(&self.trust, &config.issuer)?;
         let attempt = Attempt::prepare(&config, &discovery)?;
         open(attempt.url().as_str())?;
-        let code = attempt.wait(cancel, SIGN_IN_TIMEOUT)?;
+        {
+            let mut guard = deadline.lock_unpoisoned();
+            if let Some(limit) = guard.as_mut() {
+                *limit = (*limit).max(Instant::now() + SIGN_IN_TIMEOUT);
+            }
+        }
+        let code = attempt.wait_until(cancel, deadline)?;
         let tokens = flow::exchange_code(&self.trust, &config, &discovery, &attempt, &code)?;
         let keys = flow::fetch_keys(&self.trust, &discovery)?;
         let id_token = tokens.id_token.as_deref().map_or("", String::as_str);

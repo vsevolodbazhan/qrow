@@ -1,7 +1,7 @@
 //! The authorization-code flow with PKCE for a native client (RFC 8252),
 //! and token refresh.
 use super::{Failure, SignInError, http, jwt::BASE64URL};
-use crate::{model::SignIn, tls::Trust};
+use crate::{model::SignIn, sync::LockExt as _, tls::Trust};
 use anyhow::{Context, Result};
 use base64::Engine;
 use ring::{digest, rand::SecureRandom};
@@ -9,7 +9,10 @@ use serde::Deserialize;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -212,17 +215,42 @@ impl Attempt {
     /// code. Requests with another path or state get an error page, and the
     /// wait continues.
     pub fn wait(&self, cancel: &AtomicBool, timeout: Duration) -> Result<Zeroizing<String>> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Mutex::new(Some(Instant::now() + timeout));
+        self.wait_until(cancel, &deadline)
+    }
+
+    /// Waits for the callback of this attempt until `*deadline` (which the
+    /// caller can extend when reopening the browser), `cancel`, or a callback
+    /// result. Clears `*deadline` to `None` when the wait times out so callers
+    /// do not reopen a finished attempt.
+    pub fn wait_until(
+        &self,
+        cancel: &AtomicBool,
+        deadline: &Mutex<Option<Instant>>,
+    ) -> Result<Zeroizing<String>> {
+        self.wait_until_with(cancel, deadline, Instant::now)
+    }
+
+    fn wait_until_with(
+        &self,
+        cancel: &AtomicBool,
+        deadline: &Mutex<Option<Instant>>,
+        now: impl Fn() -> Instant,
+    ) -> Result<Zeroizing<String>> {
         loop {
             if cancel.load(Ordering::SeqCst) {
                 return Err(SignInError::new(Failure::Cancelled, "Sign-in was cancelled").into());
             }
-            if Instant::now() >= deadline {
-                return Err(SignInError::new(
-                    Failure::Other,
-                    "The browser did not finish the sign-in in time",
-                )
-                .into());
+            {
+                let mut guard = deadline.lock_unpoisoned();
+                if guard.is_none_or(|limit| now() >= limit) {
+                    *guard = None;
+                    return Err(SignInError::new(
+                        Failure::Other,
+                        "The browser did not finish the sign-in in time",
+                    )
+                    .into());
+                }
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -662,12 +690,44 @@ mod tests {
             .wait(&AtomicBool::new(true), Duration::from_secs(10))
             .unwrap_err();
         assert_eq!(super::super::failure(&error), Failure::Cancelled);
+        let deadline = Mutex::new(Some(Instant::now()));
         let error = attempt
-            .wait(&AtomicBool::new(false), Duration::ZERO)
+            .wait_until(&AtomicBool::new(false), &deadline)
             .unwrap_err();
         assert!(error.to_string().contains("in time"));
+        assert!(deadline.lock_unpoisoned().is_none());
         drop(attempt);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn extending_the_wait_deadline_keeps_accepting_the_callback() {
+        use std::sync::atomic::AtomicU64;
+        let attempt = Attempt::prepare(&config(0), &discovery()).unwrap();
+        let port = attempt.listener.local_addr().unwrap().port();
+        let state = attempt.state.to_string();
+        let start = Instant::now();
+        let elapsed_secs = Arc::new(AtomicU64::new(0));
+        let deadline = Arc::new(Mutex::new(Some(start + Duration::from_secs(5))));
+        let waiter = {
+            let deadline = deadline.clone();
+            let elapsed_secs = elapsed_secs.clone();
+            thread::spawn(move || {
+                attempt
+                    .wait_until_with(&AtomicBool::new(false), &deadline, || {
+                        start + Duration::from_secs(elapsed_secs.load(Ordering::SeqCst))
+                    })
+                    .map(|code| code.to_string())
+            })
+        };
+        // Extend the deadline, advance past the original limit, and verify the
+        // wait loop stays alive across another request before accepting the code.
+        *deadline.lock_unpoisoned() = Some(start + Duration::from_secs(60));
+        elapsed_secs.store(30, Ordering::SeqCst);
+        assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
+        let accepted = get(port, &format!("/callback?code=extended-code&state={state}"));
+        assert!(accepted.starts_with("HTTP/1.1 200"));
+        assert_eq!(waiter.join().unwrap().unwrap(), "extended-code");
     }
 
     #[test]

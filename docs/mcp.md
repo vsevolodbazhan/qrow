@@ -44,7 +44,9 @@ Trino token during this read, the browser can open.
 Only complete a sign-in that you expect. Any local process under your OS
 account can request one for an enabled connection. If you cancel the query,
 it will not run after sign-in. A shared OpenID Connect sign-in can continue
-for other requests. You can cancel it in **Sign-ins**. If you change accounts,
+for other requests. If a waiting query times out or is cancelled while that
+sign-in stays open, the next query opens the sign-in page again and extends
+the wait. You can cancel the sign-in in **Sign-ins**. If you change accounts,
 enable the affected connections again.
 
 ## See connected clients
